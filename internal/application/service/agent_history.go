@@ -646,14 +646,16 @@ func finalAnswerReasoningStep(steps types.AgentSteps) *types.AgentStep {
 const legacyFinalAnswerToolName = "final_answer"
 
 // filterNonTerminalToolCalls drops legacy final_answer entries from historical
-// tool calls (see legacyFinalAnswerToolName), plus the pipeline stages a
-// fast-answer turn records for its own timeline (see
-// types.PipelineToolCallIDPrefix): the model never issued those, so replaying
-// them would attribute calls to it that it cannot answer for.
+// tool calls (see legacyFinalAnswerToolName), plus the calls the runtime
+// synthesized rather than the model (see types.IsSyntheticToolCallID): the
+// pipeline stages a fast-answer turn records for its own timeline, and the
+// rulings the engine made on a mastery card before the tutor was asked
+// anything. The model never issued those, so replaying them would attribute
+// calls to it that it cannot answer for.
 func filterNonTerminalToolCalls(calls []types.ToolCall) []types.ToolCall {
 	out := make([]types.ToolCall, 0, len(calls))
 	for _, tc := range calls {
-		if tc.Name == legacyFinalAnswerToolName || types.IsPipelineToolCallID(tc.ID) {
+		if tc.Name == legacyFinalAnswerToolName || types.IsSyntheticToolCallID(tc.ID) {
 			continue
 		}
 		out = append(out, tc)

@@ -169,6 +169,12 @@ type AgentConfig struct {
 	// PageContext is the page the user has open, already narrowed to this
 	// turn's search targets (runtime only; rendered into runtime_context).
 	PageContext *PageContext `json:"-"`
+	// MasteryAnswer and MasterySkip are the card the learner answered or
+	// declined on a mastery path. Both are ruled on before the tutor starts
+	// (runtime only; never read from an agent record, and not carried into a
+	// resumed run, whose card was ruled on when it began).
+	MasteryAnswer *MasteryCardAnswer `json:"-"`
+	MasterySkip   *MasteryCardSkip   `json:"-"`
 	// SharedAgentReadOnly prevents a shared agent from mutating resources in
 	// its source workspace. It is set from the verified share relation, never
 	// inferred from a client-provided tenant ID.
@@ -468,6 +474,40 @@ const PipelineToolCallIDPrefix = "ragpipe-"
 // fast-answer pipeline rather than requested by the model.
 func IsPipelineToolCallID(id string) bool {
 	return strings.HasPrefix(id, PipelineToolCallIDPrefix)
+}
+
+// MasteryToolCallIDPrefix marks a persisted tool call the engine made on a
+// mastery path before the tutor was asked anything — the ruling on the answer
+// or the skip the learner submitted on their card. It is published and kept
+// so the card shows the verdict at once and again after a reload; history
+// replay skips it for the same reason it skips the pipeline's.
+const MasteryToolCallIDPrefix = "mastery-"
+
+// IsMasteryToolCallID reports whether a tool call was the engine's own ruling
+// rather than the model's call.
+func IsMasteryToolCallID(id string) bool {
+	return strings.HasPrefix(id, MasteryToolCallIDPrefix)
+}
+
+// IsSyntheticToolCallID reports whether a tool call was synthesized by the
+// runtime rather than requested by the model: no replay may hand it back to
+// the model as its own.
+func IsSyntheticToolCallID(id string) bool {
+	return IsPipelineToolCallID(id) || IsMasteryToolCallID(id)
+}
+
+// MasteryTurnOpening is what a turn on a mastery path opens with: the path's
+// status as this turn reads it, and whatever the engine already ruled before
+// the tutor was asked anything.
+type MasteryTurnOpening struct {
+	// Snapshot is the status as this turn reads it: its header line, then JSON.
+	// It goes into this turn's runtime context and is not persisted.
+	Snapshot string
+	// Seed states the rulings as fact, and what is left for the tutor to do.
+	Seed string
+	// Steps are those rulings as tool results, published when the turn starts
+	// and kept with it. The model never issued them.
+	Steps AgentSteps
 }
 
 // BackgroundInjection is one background-work message the engine put in front

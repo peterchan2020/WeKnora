@@ -600,6 +600,16 @@ func escapeXMLAttr(s string) string {
 	return s
 }
 
+// escapeXMLText escapes a string for safe inclusion as text content. Unlike an
+// attribute value, text keeps its quotes: the mastery snapshot is JSON, and
+// the model reads it as such.
+func escapeXMLText(s string) string {
+	s = strings.ReplaceAll(s, "&", "&amp;")
+	s = strings.ReplaceAll(s, "<", "&lt;")
+	s = strings.ReplaceAll(s, ">", "&gt;")
+	return s
+}
+
 // buildRuntimeContextBlock builds a metadata block with current time, session
 // info, and the *active retrieval scope for this turn only*. It is injected
 // into the current user message for the LLM call and is not persisted into
@@ -616,6 +626,7 @@ func buildRuntimeContextBlock(
 	origin *QuestionOriginInfo,
 	page *PageContextInfo,
 	assistantName string,
+	mastery *types.MasteryTurnOpening,
 ) string {
 	var sb strings.Builder
 	sb.WriteString("<runtime_context scope=\"this_turn\">\n")
@@ -665,9 +676,33 @@ func buildRuntimeContextBlock(
 
 	writeQuestionOrigin(&sb, origin)
 	writePageContext(&sb, page)
+	writeMasteryTurn(&sb, mastery)
 
 	sb.WriteString("</runtime_context>")
 	return sb.String()
+}
+
+// writeMasteryTurn tells the model what a turn on a mastery path opens with:
+// the path's status as this turn reads it, and whatever the engine already
+// ruled on the learner's card before the model was asked anything. The status
+// is the working brief — how to read it is stated once in the system prompt —
+// and a ruling is stated as fact, since the engine has nothing left to grade.
+func writeMasteryTurn(sb *strings.Builder, turn *types.MasteryTurnOpening) {
+	if turn == nil || (turn.Snapshot == "" && turn.Seed == "") {
+		return
+	}
+	sb.WriteString("  <mastery scope=\"this_turn\">\n")
+	if turn.Snapshot != "" {
+		sb.WriteString("    <status_snapshot>\n")
+		sb.WriteString(indentLines(escapeXMLText(turn.Snapshot), "      "))
+		sb.WriteString("\n    </status_snapshot>\n")
+	}
+	if turn.Seed != "" {
+		sb.WriteString("    <engine_ruling>\n")
+		sb.WriteString(indentLines(escapeXMLText(turn.Seed), "      "))
+		sb.WriteString("\n    </engine_ruling>\n")
+	}
+	sb.WriteString("  </mastery>\n")
 }
 
 // writeQuestionOrigin tells the model which source a picked suggested
@@ -943,7 +978,8 @@ func commonStringPrefix(a, b string) string {
 func (e *AgentEngine) RenderUserTurnContent(sessionID, query string) string {
 	e.registerRuntimeReferences()
 	runtimeCtx := buildRuntimeContextBlock(
-		sessionID, e.knowledgeBasesInfo, e.selectedDocs, e.questionOrigin, e.pageContext, e.assistantName)
+		sessionID, e.knowledgeBasesInfo, e.selectedDocs, e.questionOrigin, e.pageContext, e.assistantName,
+		e.masteryTurn)
 	runtimeCtx = e.modelContext.EncodeKnownIssues(e.modelContext.CompactKnownText(runtimeCtx))
 	mustUse := buildMustUseBlock(e.pinnedMCPServices, e.pinnedSkills)
 	return composeUserTurnContent(runtimeCtx, mustUse, query)
@@ -1123,11 +1159,18 @@ func (e *AgentEngine) appendToolResults(
 	return messages
 }
 
-// countTotalToolCalls counts total tool calls across all steps
+// countTotalToolCalls counts the tool calls the model's rounds produced. A
+// ruling the engine made before the turn started is on the record from its
+// first moment; it is no result a failing round could synthesize an answer
+// from, so it is not counted.
 func countTotalToolCalls(steps []types.AgentStep) int {
 	total := 0
 	for _, step := range steps {
-		total += len(step.ToolCalls)
+		for _, call := range step.ToolCalls {
+			if !types.IsMasteryToolCallID(call.ID) {
+				total++
+			}
+		}
 	}
 	return total
 }

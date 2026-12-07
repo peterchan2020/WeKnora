@@ -545,8 +545,13 @@ func GradeToolPayload(progress *LearningProgress, now float64, interaction *Inte
 	if learnerAnswer == "" {
 		learnerAnswer = answer
 	}
+	// True, false, or nil when the gate issued no verdict.
+	var isCorrect any
+	if value, ok := result["is_correct"].(bool); ok {
+		isCorrect = value
+	}
 	return map[string]any{
-		"is_correct":         resultBoolPtr(result, "is_correct"),
+		"is_correct":         isCorrect,
 		"replayed":           replayed,
 		"path_revision":      progress.Version,
 		"knowledge_point_id": pending.KnowledgePointID,

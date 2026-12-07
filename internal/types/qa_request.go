@@ -59,6 +59,52 @@ type QuestionOrigin struct {
 	KnowledgeID     string `json:"knowledge_id,omitempty"`
 }
 
+// MasteryCardAnswer is an answer submitted from a mastery question card. The
+// card outlives the turn that posed it — posing a question ends that turn —
+// so the answer arrives as the next turn's message. This names the question
+// the message answers, letting the engine rule on it before the tutor's first
+// token instead of asking the model to recover the pairing from prose.
+type MasteryCardAnswer struct {
+	QuestionID string `json:"question_id"`
+	Text       string `json:"text"`
+}
+
+// Normalize is the answer as the engine takes it: trimmed, and nil when it
+// names no question or carries no text — a blank field is an absent one.
+func (a *MasteryCardAnswer) Normalize() *MasteryCardAnswer {
+	if a == nil {
+		return nil
+	}
+	answer := &MasteryCardAnswer{
+		QuestionID: strings.TrimSpace(a.QuestionID), Text: strings.TrimSpace(a.Text),
+	}
+	if answer.QuestionID == "" || answer.Text == "" {
+		return nil
+	}
+	return answer
+}
+
+// MasteryCardSkip is a mastery question the learner dropped instead of
+// answering it. It arrives the same way, and for the same reason: naming the
+// question is what keeps the engine from abandoning whatever happens to be
+// open by the time the turn starts.
+type MasteryCardSkip struct {
+	QuestionID string `json:"question_id"`
+}
+
+// Normalize is the skip as the engine takes it, or nil when it names no
+// question.
+func (s *MasteryCardSkip) Normalize() *MasteryCardSkip {
+	if s == nil {
+		return nil
+	}
+	skip := &MasteryCardSkip{QuestionID: strings.TrimSpace(s.QuestionID)}
+	if skip.QuestionID == "" {
+		return nil
+	}
+	return skip
+}
+
 // MaxPageContextIssues bounds how many Wiki issues one page context names.
 const MaxPageContextIssues = 20
 
@@ -189,6 +235,11 @@ type QARequest struct {
 	Attachments         MessageAttachments // File attachments (processed and ready for prompt injection)
 	QuestionOrigin      *QuestionOrigin    // Source of a picked suggested question; a retrieval hint only
 	PageContext         *PageContext       // Page the user has open; a hint inside the resolved scope only
+	// MasteryAnswer and MasterySkip ride with a turn on a mastery path: the
+	// answer the learner submitted on the question's card, and a question they
+	// declined instead. The engine rules on both before the tutor starts.
+	MasteryAnswer *MasteryCardAnswer
+	MasterySkip   *MasteryCardSkip
 	// AssistantAccess is the access level the user picked for the WeKnora
 	// assistant; the workspace ceiling still caps it. Ignored by other agents.
 	AssistantAccess AssistantAccessLevel

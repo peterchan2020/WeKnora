@@ -33,30 +33,9 @@ const (
 	masteryJudgeTemperature = 0.1
 )
 
-// GradeSemantic grades the path's open question, or the one params names.
-// What the exact grader cannot settle goes to the judge, outside the unit of
-// work, and is committed under the fence. modelID is the chat model that
-// judges; empty is the workspace's utility model.
-func (s *masteryService) GradeSemantic(ctx context.Context, tenantID uint64, pathID string,
-	params mastery.GradeInteractionParams, modelID string,
-) (*mastery.Interaction, bool, error) {
-	if params.Scheduler == nil {
-		params.Scheduler = mastery.NewScheduler()
-	}
-	store := pathStore{ctx: ctx, paths: s.paths, tenantID: tenantID, pathID: pathID}
-	return mastery.GradeInteractionSemantic(ctx, store, params, s.judge(modelID))
-}
-
-// AssessQualitative is the qualitative gate on one objective: the learner's
-// explanation goes to the judge, and a final verdict is recorded.
-func (s *masteryService) AssessQualitative(ctx context.Context, tenantID uint64, pathID string,
-	params mastery.AssessQualitativeParams, modelID string,
-) (map[string]any, error) {
-	if params.Scheduler == nil {
-		params.Scheduler = mastery.NewScheduler()
-	}
-	store := pathStore{ctx: ctx, paths: s.paths, tenantID: tenantID, pathID: pathID}
-	return mastery.AssessQualitativeSemantic(ctx, store, params, s.judge(modelID))
+// store is one path's storage as the tool pipelines see it.
+func (s *masteryService) store(ctx context.Context, tenantID uint64, pathID string) pathStore {
+	return pathStore{ctx: ctx, paths: s.paths, tenantID: tenantID, pathID: pathID}
 }
 
 // pathStore is one path's storage as the semantic pipelines see it.

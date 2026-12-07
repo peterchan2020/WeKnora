@@ -88,6 +88,11 @@ type CreateKnowledgeQARequest struct {
 	QuestionOrigin *types.QuestionOrigin `json:"question_origin,omitempty"`
 	// PageContext is the WeKnora page the user has open (agent mode only).
 	PageContext *types.PageContext `json:"page_context,omitempty"`
+	// MasteryAnswer is the answer the learner submitted on a mastery question's
+	// card; MasterySkip a mastery question they declined. The engine rules on
+	// both before the tutor starts.
+	MasteryAnswer *types.MasteryCardAnswer `json:"mastery_answer,omitempty"`
+	MasterySkip   *types.MasteryCardSkip   `json:"mastery_skip,omitempty"`
 	// AssistantAccess is the WeKnora assistant access level: read_only,
 	// confirm or auto_write. The workspace ceiling caps it; other agents
 	// ignore it.

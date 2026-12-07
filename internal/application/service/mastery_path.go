@@ -29,24 +29,26 @@ var (
 const masteryPathNameMaxLen = 255
 
 type masteryService struct {
-	paths    interfaces.MasteryPathRepository
-	sessions interfaces.SessionRepository
-	models   interfaces.ModelService
+	paths          interfaces.MasteryPathRepository
+	sessions       interfaces.SessionRepository
+	models         interfaces.ModelService
+	knowledgeBases interfaces.KnowledgeBaseService
 	// now is the engine's clock, in seconds; a test pins it.
 	now   func() float64
 	wall  func() time.Time
 	newID func() string
 }
 
-// NewMasteryService keeps the paths, the sessions bound to them and the model
-// that judges their answers together. The session is written through the
-// repository rather than the session service, which depends on the agent
-// service the tutor's tools sit under.
+// NewMasteryService keeps the paths, the sessions bound to them, the model
+// that judges their answers and the knowledge bases they draw on together.
+// The session is written through the repository rather than the session
+// service, which depends on the agent service the tutor's tools sit under.
 func NewMasteryService(paths interfaces.MasteryPathRepository,
 	sessions interfaces.SessionRepository, models interfaces.ModelService,
+	knowledgeBases interfaces.KnowledgeBaseService,
 ) interfaces.MasteryService {
 	return &masteryService{
-		paths: paths, sessions: sessions, models: models,
+		paths: paths, sessions: sessions, models: models, knowledgeBases: knowledgeBases,
 		now:   func() float64 { return float64(time.Now().UnixNano()) / 1e9 },
 		wall:  time.Now,
 		newID: uuid.NewString,

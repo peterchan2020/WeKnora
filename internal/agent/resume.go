@@ -98,8 +98,12 @@ func (e *AgentEngine) Resume(
 		}
 		e.replayCollaborationDeliveries(&messages, i, false)
 		appendBackground(step)
-		messages = e.appendToolResults(messages, step)
-		messages = e.appendToolImages(ctx, messages, step)
+		// A ruling the engine made before the turn started stays on the
+		// record, but is never handed back as a call the model made.
+		if !isOpeningRuling(step) {
+			messages = e.appendToolResults(messages, step)
+			messages = e.appendToolImages(ctx, messages, step)
+		}
 	}
 	e.replayCollaborationDeliveries(&messages, len(state.RoundSteps), true)
 	if err := appendUsers(p.Step); err != nil {

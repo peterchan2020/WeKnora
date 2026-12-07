@@ -241,6 +241,10 @@ type agentService struct {
 	// mcpRevalidator re-lists saved MCP tool directories that may be out of
 	// date. It is shared by every agent engine so its cooldown spans turns.
 	mcpRevalidator *tools.MCPDirectoryRevalidator
+
+	// masteryService opens a turn on a mastery path: the path's status as the
+	// turn reads it, and the rulings on the learner's card.
+	masteryService interfaces.MasteryService
 }
 
 // shellJobSource is the part of *ShellJobService the agent asks about
@@ -283,6 +287,7 @@ func NewAgentService(
 	operationDispatcher *operations.HandlerDispatcher,
 	customAgentService interfaces.CustomAgentService,
 	collaboration *AgentCollaboration,
+	masteryService interfaces.MasteryService,
 ) interfaces.AgentService {
 	svc := &agentService{
 		customAgentService:   customAgentService,
@@ -292,6 +297,7 @@ func NewAgentService(
 		graphRepo:            graphRepo,
 		cfg:                  cfg,
 		mcpRevalidator:       newMCPDirectoryRevalidator(cfg),
+		masteryService:       masteryService,
 		modelService:         modelService,
 		knowledgeBaseService: knowledgeBaseService,
 		knowledgeService:     knowledgeService,
@@ -414,6 +420,7 @@ func (s *agentService) CreateAgentEngine(
 	engine.SetPageContext(s.resolvePageContextInfo(
 		ctx, config.PageContext, config.SearchTargets, kbInfos, config.OperationsAgentID != ""))
 	engine.SetAssistantName(config.AssistantName)
+	s.openMasteryTurn(ctx, engine, config, sessionID, assistantMessageID, chatModel)
 
 	// Non-vision chat models use the configured VLM to describe tool images.
 	// Vision chat models receive the original images after the tool replies.

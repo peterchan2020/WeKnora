@@ -104,6 +104,10 @@ type AgentEngine struct {
 	progress turnProgress
 	// Hold speculative parent prose until delegated work has been reviewed.
 	holdCollaborationAnswer bool
+	// masteryTurn is what a turn on a mastery path opens with, if any: the
+	// path's status as the turn reads it, and the rulings the engine made on
+	// the learner's card before the model was asked anything.
+	masteryTurn *types.MasteryTurnOpening
 }
 
 // maxSteerOverruns caps loop-end injects past MaxIterations. One extra round
@@ -167,6 +171,13 @@ func NewAgentEngine(
 // user picked for this turn; nil clears it.
 func (e *AgentEngine) SetQuestionOrigin(origin *QuestionOriginInfo) {
 	e.questionOrigin = origin
+}
+
+// SetMasteryTurn records what a turn on a mastery path opens with: the path's
+// status as this turn reads it, and the rulings the engine made on the
+// learner's card before the model was asked anything; nil clears it.
+func (e *AgentEngine) SetMasteryTurn(turn *types.MasteryTurnOpening) {
+	e.masteryTurn = turn
 }
 
 // SetPageContext records the WeKnora page the user has open for this turn;
@@ -442,6 +453,9 @@ func (e *AgentEngine) Execute(
 		// never has to look past its first page for one.
 		TurnUsage: types.TokenUsage{ContextTokenScale: e.config.ContextTokenScale},
 	}
+	// What the engine ruled before the model was asked anything belongs to the
+	// turn's record from its first moment.
+	e.recordOpeningRulings(ctx, state, sessionID)
 
 	// Build system prompt using progressive RAG prompt
 	// If skills are enabled, include skills metadata (Level 1 - Progressive Disclosure)
@@ -498,6 +512,52 @@ func (e *AgentEngine) Execute(
 	})
 	finishAgentSpan(agentSpan, state, nil)
 	return state, nil
+}
+
+// recordOpeningRulings puts the rulings the engine made before this turn
+// started on the turn's record, and publishes them as the tool results they
+// are: the card the learner answered shows its verdict at once, and again
+// after a reload, since the record is what persists. They are not the model's
+// calls — nothing here hands them to the model, whose briefing states the
+// ruling instead — and no round of the loop counts them as work it did.
+func (e *AgentEngine) recordOpeningRulings(ctx context.Context, state *types.AgentState, sessionID string) {
+	if e.masteryTurn == nil {
+		return
+	}
+	for _, step := range e.masteryTurn.Steps {
+		state.RoundSteps = append(state.RoundSteps, step)
+		for _, call := range step.ToolCalls {
+			e.eventBus.Emit(ctx, event.Event{
+				ID:        call.ID + "-tool-hint",
+				Type:      event.EventAgentToolCall,
+				SessionID: sessionID,
+				Data: event.AgentToolCallData{
+					ToolCallID: call.ID,
+					ToolName:   call.ExecutionName(),
+					Arguments: agenttools.SanitizeToolCallArgsForClient(
+						call.ExecutionName(), call.ExecutionArgs()),
+					Iteration: step.Iteration,
+					Hint:      formatToolHint(call.ExecutionName(), call.ExecutionArgs()),
+				},
+			})
+			e.emitToolOutcome(ctx, call, step.Iteration, sessionID)
+		}
+	}
+}
+
+// isOpeningRuling reports a step that holds only rulings the engine made
+// before the model was asked anything: the turn's record, never the model's
+// work, so it is not handed back as calls the model made.
+func isOpeningRuling(step types.AgentStep) bool {
+	if len(step.ToolCalls) == 0 {
+		return false
+	}
+	for _, call := range step.ToolCalls {
+		if !types.IsMasteryToolCallID(call.ID) {
+			return false
+		}
+	}
+	return true
 }
 
 // finishAgentSpan records the final outcome of an agent execution onto the

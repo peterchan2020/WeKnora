@@ -675,6 +675,10 @@ func (s *sessionService) buildAgentConfig(
 	}
 	agentConfig.QuestionOrigin = questionOriginInTargets(ctx, req.QuestionOrigin, searchTargets)
 	agentConfig.PageContext = pageContextInTargets(ctx, req.PageContext, searchTargets)
+	// The card the learner answered or declined is the engine's to rule on
+	// before the tutor starts.
+	agentConfig.MasteryAnswer = req.MasteryAnswer.Normalize()
+	agentConfig.MasterySkip = req.MasterySkip.Normalize()
 	agentConfig.ProductDocs = types.GrantsProductDocs(req.CustomAgent)
 	// Document tags are stored in knowledge_tag_relations, so document-KB tag
 	// scopes are resolved to concrete knowledge IDs before retrieval. Preserve

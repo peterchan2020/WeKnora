@@ -1,7 +1,8 @@
 package service
 
-// The tutor's judge over the real repository: what the model is asked, what
-// is graded, and what is kept when no verdict can be made.
+// The tutor's tools over the real repository, with the judge's model
+// scripted: what the model is asked, what is graded, what is kept when no
+// verdict can be made — and what a turn on a path opens with.
 
 import (
 	"context"
@@ -77,6 +78,16 @@ func (f *fakeMasteryModels) GetChatModel(_ context.Context, id string) (chat.Cha
 	return f.chat, nil
 }
 
+// fakeMasteryKnowledgeBases names the one knowledge base a path draws on.
+type fakeMasteryKnowledgeBases struct {
+	interfaces.KnowledgeBaseService
+}
+
+func (f *fakeMasteryKnowledgeBases) GetKnowledgeBaseByID(_ context.Context, id string,
+) (*types.KnowledgeBase, error) {
+	return &types.KnowledgeBase{ID: id, Name: "Linear algebra notes"}, nil
+}
+
 // judgeFixture is a path with one memory and one concept objective.
 type judgeFixture struct {
 	*masteryServiceFixture
@@ -86,7 +97,7 @@ type judgeFixture struct {
 func newJudgeFixture(t *testing.T) *judgeFixture {
 	t.Helper()
 	fixture := newMasteryServiceFixture(t)
-	fixture.chat().chat = &fakeMasteryChat{}
+	fixture.models.chat = &fakeMasteryChat{}
 	path := fixture.create(context.Background(), "learner", "", "Diagonalise a matrix")
 	require.NoError(t, fixture.service.Mutate(context.Background(), 7, path.ID,
 		func(tx interfaces.MasteryPathTx) error {
@@ -108,8 +119,13 @@ func newJudgeFixture(t *testing.T) *judgeFixture {
 	return &judgeFixture{masteryServiceFixture: fixture, ctx: context.Background()}
 }
 
-func (f *masteryServiceFixture) chat() *fakeMasteryModels {
-	return f.models
+// bind puts a chat session on the path, as starting one does.
+func (f *judgeFixture) bind(sessionID string) {
+	f.t.Helper()
+	require.NoError(f.t, f.service.(*masteryService).paths.BindSession(f.ctx,
+		&types.MasteryPathSession{
+			SessionID: sessionID, TenantID: 7, UserID: "learner", PathID: f.path().ID,
+		}))
 }
 
 // pose registers a question on the path and puts it on the learner's card.
@@ -142,6 +158,30 @@ func (f *judgeFixture) path() *types.MasteryPath {
 	return paths[0]
 }
 
+// grade is the tutor's mastery_grade call, on the learner's own message.
+func (f *judgeFixture) grade(questionID, text, turn, modelID string) (*mastery.ToolOutcome, error) {
+	return f.service.Grade(f.ctx, 7, f.path().ID, mastery.ToolArgs{
+		"question_id": questionID, "answer": text, "_session_id": "s1", "_turn_id": turn,
+	}, modelID)
+}
+
+// assess is the tutor's mastery_assess call, on the learner's explanation.
+func (f *judgeFixture) assess(knowledgePointID, explanation, turn string) (*mastery.ToolOutcome, error) {
+	return f.service.Assess(f.ctx, 7, f.path().ID, mastery.ToolArgs{
+		"knowledge_point_id": knowledgePointID, "_learner_message": explanation,
+		"_session_id": "s1", "_turn_id": turn,
+	}, "")
+}
+
+// payloadOf is what a successful tool handed back under its own name.
+func payloadOf(t *testing.T, outcome *mastery.ToolOutcome, tool string) map[string]any {
+	t.Helper()
+	require.True(t, outcome.Success, "%s did not succeed: %s", tool, outcome.Content)
+	payload, ok := outcome.Metadata[tool].(map[string]any)
+	require.True(t, ok, "a %s payload", tool)
+	return payload
+}
+
 var masteryCarry = &mastery.PendingQuestion{
 	QuestionID: "q-carry", KnowledgePointID: "kp_mem", ModuleID: "m1",
 	Prompt: "Why do we carry?", QuestionType: "open",
@@ -151,6 +191,12 @@ var masteryCarry = &mastery.PendingQuestion{
 func masteryVerdictReply(row string) string {
 	return "Here is my assessment:\n```json\n" + `{"verdicts":[` + row + `]}` + "\n```"
 }
+
+// gradedAlreadyNotice is what mastery_grade appends to an engine refusal: the
+// usual way there is grading what the turn already ruled on.
+const gradedAlreadyNotice = " — if the learner answered on their card, the engine graded it when " +
+	"this turn began and the verdict is in your briefing above. Give them feedback and carry " +
+	"on; do not grade it again."
 
 // askedItem is the one question, or objective, a judge request was about: the
 // payload is the list of the items it was given.
@@ -170,13 +216,19 @@ func TestMasteryServiceGradeSettledWithoutAModel(t *testing.T) {
 	})
 	f.answer("4")
 
-	graded, replayed, err := f.service.GradeSemantic(f.ctx, 7, f.path().ID, mastery.GradeInteractionParams{
-		Answer: "4", QuestionID: "q-sum", SessionID: "s1", TurnID: "t2",
-	}, "")
+	outcome, err := f.grade("q-sum", "4", "t2", "")
 	require.NoError(t, err)
-	require.False(t, replayed)
-	require.Equal(t, mastery.InteractionGraded, graded.Status)
-	require.Equal(t, true, graded.Result["is_correct"])
+	grade := payloadOf(t, outcome, "mastery_grade")
+	require.Equal(t, true, grade["is_correct"])
+	require.Equal(t, false, grade["replayed"])
+	result := grade["result"].(map[string]any)
+	require.Equal(t, "correct", result["result"])
+	require.Equal(t, "4", result["learner_answer"])
+	require.Equal(t, "quantitative", grade["gate"])
+	// The objective is below its gate: the tutor goes on with it.
+	next := grade["next"].(map[string]any)
+	require.Equal(t, "kp_mem", next["knowledge_point_id"])
+	require.Contains(t, grade["instruction"], "Say what this attempt tells you")
 	// An answer the exact grader settles never reaches a model.
 	require.Empty(t, f.models.chat.requests)
 	require.Zero(t, f.models.listed, "the model is not even looked for")
@@ -192,17 +244,19 @@ func TestMasteryServiceGradeJudged(t *testing.T) {
 				`"missing":"the nine limit"}`),
 	}
 
-	graded, replayed, err := f.service.GradeSemantic(f.ctx, 7, f.path().ID, mastery.GradeInteractionParams{
-		Answer: "because columns overflow", QuestionID: "q-carry", SessionID: "s1", TurnID: "t2",
-	}, "model-judge")
+	outcome, err := f.grade("q-carry", "because columns overflow", "t2", "model-judge")
 	require.NoError(t, err)
-	require.False(t, replayed)
-	require.Equal(t, mastery.InteractionGraded, graded.Status)
-	require.Equal(t, "partial", graded.Result["result"])
-	require.Equal(t, true, graded.Result["final"])
-	require.Equal(t, "the nine limit", graded.Result["missing"])
-	require.Equal(t, "Half of it.", graded.Result["feedback"])
-	require.Equal(t, nil, graded.Result["is_correct"])
+	grade := payloadOf(t, outcome, "mastery_grade")
+	require.Equal(t, nil, grade["is_correct"])
+	require.Equal(t, false, grade["replayed"])
+	result := grade["result"].(map[string]any)
+	require.Equal(t, "partial", result["result"])
+	require.Equal(t, true, result["final"])
+	require.Equal(t, "Half of it.", result["feedback"])
+	// The key stays withheld: a non-final-looking field is not on the card,
+	// and the explanation is released only as the card's own.
+	// The text the model reads is the same payload as JSON.
+	require.Contains(t, outcome.Content, `"result":"partial"`)
 
 	// What the model was asked: the judge's instruction over the question
 	// and the answer it committed, with the model the turn named.
@@ -234,12 +288,10 @@ func TestMasteryServiceGradeRetriesAnUnreadableReplyOnce(t *testing.T) {
 		masteryVerdictReply(`{"question_id":"q-carry","result":"correct","confidence":0.92,"feedback":"Sound."}`),
 	}
 
-	graded, _, err := f.service.GradeSemantic(f.ctx, 7, f.path().ID, mastery.GradeInteractionParams{
-		Answer: "because columns overflow", QuestionID: "q-carry", SessionID: "s1", TurnID: "t2",
-	}, "")
+	outcome, err := f.grade("q-carry", "because columns overflow", "t2", "")
 	require.NoError(t, err)
-	require.Equal(t, mastery.InteractionGraded, graded.Status)
-	require.Equal(t, "correct", graded.Result["result"])
+	grade := payloadOf(t, outcome, "mastery_grade")
+	require.Equal(t, "correct", grade["result"].(map[string]any)["result"])
 	// Asked again, with reasoning turned off.
 	require.Len(t, f.models.chat.requests, 2)
 	require.NotNil(t, f.models.chat.requests[1].options.Thinking)
@@ -247,25 +299,25 @@ func TestMasteryServiceGradeRetriesAnUnreadableReplyOnce(t *testing.T) {
 }
 
 func TestMasteryServiceGradeJudgesNothingWhenTheModelCannotRule(t *testing.T) {
-	const (
-		unavailable = "Assessment is unavailable; retry. No grade was saved."
-		invalid     = "Invalid assessment response; retry. No grade was saved."
-	)
-	// A reply that is no object at all leaves nothing to read, however many
-	// times it is asked for: that is the model being unavailable, not a bad
-	// response. An object whose rows do not rule on the question is invalid.
 	cases := []struct {
 		name     string
 		replies  []string
 		expected string
 	}{
-		{"never an object", []string{"no JSON here", "still none"}, unavailable},
+		// A reply that is no object at all leaves nothing to read, however
+		// many times it is asked for: the model being unavailable, not a bad
+		// response. Rows that do not rule on the question are invalid.
+		{"never an object", []string{"no JSON here", "still none"},
+			"Assessment is unavailable; retry. No grade was saved."},
 		{"an array, not a verdict", []string{
-			"[{\"question_id\":\"q-carry\"}]", "[{\"question_id\":\"q-carry\"}]"}, unavailable},
+			"[{\"question_id\":\"q-carry\"}]", "[{\"question_id\":\"q-carry\"}]"},
+			"Assessment is unavailable; retry. No grade was saved."},
 		{"another question's verdict", []string{masteryVerdictReply(
-			`{"question_id":"q-other","result":"correct","confidence":0.9,"feedback":"ok"}`)}, invalid},
+			`{"question_id":"q-other","result":"correct","confidence":0.9,"feedback":"ok"}`)},
+			"Invalid assessment response; retry. No grade was saved."},
 		{"no confidence", []string{masteryVerdictReply(
-			`{"question_id":"q-carry","result":"correct","feedback":"ok"}`)}, invalid},
+			`{"question_id":"q-carry","result":"correct","feedback":"ok"}`)},
+			"Invalid assessment response; retry. No grade was saved."},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -274,12 +326,10 @@ func TestMasteryServiceGradeJudgesNothingWhenTheModelCannotRule(t *testing.T) {
 			f.answer("because columns overflow")
 			f.models.chat.replies = c.replies
 
-			_, _, err := f.service.GradeSemantic(f.ctx, 7, f.path().ID, mastery.GradeInteractionParams{
-				Answer: "because columns overflow", QuestionID: "q-carry", SessionID: "s1", TurnID: "t2",
-			}, "")
-			var lifecycle *mastery.InteractionError
-			require.ErrorAs(t, err, &lifecycle)
-			require.EqualError(t, err, c.expected, "nothing was graded")
+			outcome, err := f.grade("q-carry", "because columns overflow", "t2", "")
+			require.NoError(t, err, "a refusal is the tool's result, not a failure of the service")
+			require.False(t, outcome.Success)
+			require.Equal(t, c.expected+gradedAlreadyNotice, outcome.Content)
 			// The answer stays committed on an open question, and no attempt
 			// was recorded against the learner.
 			require.NoError(t, f.service.Mutate(f.ctx, 7, f.path().ID,
@@ -301,22 +351,20 @@ func TestMasteryServiceGradeWhenTheModelFails(t *testing.T) {
 	f.answer("because columns overflow")
 	f.models.chat.fail = errors.New("the provider is down")
 
-	_, _, err := f.service.GradeSemantic(f.ctx, 7, f.path().ID, mastery.GradeInteractionParams{
-		Answer: "because columns overflow", QuestionID: "q-carry", SessionID: "s1", TurnID: "t2",
-	}, "")
-	var lifecycle *mastery.InteractionError
-	require.ErrorAs(t, err, &lifecycle)
-	require.EqualError(t, err, "Assessment is unavailable; retry. No grade was saved.")
+	outcome, err := f.grade("q-carry", "because columns overflow", "t2", "")
+	require.NoError(t, err)
+	require.False(t, outcome.Success)
+	require.Equal(t, "Assessment is unavailable; retry. No grade was saved."+gradedAlreadyNotice,
+		outcome.Content)
 }
 
 func TestMasteryServiceWithoutAJudgeModel(t *testing.T) {
 	f := newJudgeFixture(t)
 	f.pose(masteryCarry)
+	f.answer("because columns overflow")
 	f.models.none = true
 
-	_, _, err := f.service.GradeSemantic(f.ctx, 7, f.path().ID, mastery.GradeInteractionParams{
-		Answer: "because columns overflow", QuestionID: "q-carry", SessionID: "s1", TurnID: "t2",
-	}, "")
+	_, err := f.grade("q-carry", "because columns overflow", "t2", "")
 	require.ErrorIs(t, err, ErrMasteryNoJudgeModel)
 }
 
@@ -328,37 +376,37 @@ func TestMasteryServiceAssessKeepsTheExplanationForTheReply(t *testing.T) {
 		masteryVerdictReply(`{"question_id":"kp_con","result":"correct","confidence":0.95,` +
 			`"feedback":"Sound.","reference_answer":"An idea is an abstract concept."}`),
 	}
-	assess := func(turn, explanation string) (map[string]any, error) {
-		return f.service.AssessQualitative(f.ctx, 7, f.path().ID, mastery.AssessQualitativeParams{
-			KnowledgePointID: "kp_con", LearnerAnswer: explanation, SessionID: "s1", TurnID: turn,
-		}, "")
-	}
 
-	receipt, err := assess("t1", "a thing you think")
+	first, err := f.assess("kp_con", "a thing you think", "t1")
 	require.NoError(t, err)
+	receipt := payloadOf(t, first, "mastery_assess")
 	require.Equal(t, "partial", receipt["result"])
 	require.Equal(t, true, receipt["final"])
 	require.Equal(t, "abstraction", receipt["missing"])
 	// A partial verdict keeps what was graded, for the reply that completes it.
 	require.Len(t, f.models.chat.requests, 1)
-	firstItem := askedItem(t, f.models.chat.requests[0])
-	require.Equal(t, "a thing you think", firstItem["answer"])
-	require.Equal(t, "qualitative", firstItem["assessment_type"])
-	require.Equal(t, "Explain this objective in your own words: Idea", firstItem["prompt"])
-	require.Equal(t, []any{"Facts"}, firstItem["out_of_scope"])
+	item := askedItem(t, f.models.chat.requests[0])
+	require.Equal(t, "a thing you think", item["answer"])
+	require.Equal(t, "qualitative", item["assessment_type"])
+	require.Equal(t, "Explain this objective in your own words: Idea", item["prompt"])
+	require.Equal(t, []any{"Facts"}, item["out_of_scope"])
 
 	// The reply is graded together with what was pending.
-	receipt, err = assess("t2", "something abstract")
+	second, err := f.assess("kp_con", "something abstract", "t2")
 	require.NoError(t, err)
-	require.Equal(t, "correct", receipt["result"])
+	final := payloadOf(t, second, "mastery_assess")
+	require.Equal(t, "correct", final["result"])
+	require.Equal(t, true, final["passed"])
+	require.Equal(t, true, final["mastered"])
+	require.Contains(t, final["instruction"], "This cleared the objective's gate")
 	require.Len(t, f.models.chat.requests, 2)
-	secondItem := askedItem(t, f.models.chat.requests[1])
-	require.Equal(t, "a thing you think\n\nsomething abstract", secondItem["answer"])
+	item = askedItem(t, f.models.chat.requests[1])
+	require.Equal(t, "a thing you think\n\nsomething abstract", item["answer"])
 
 	// The same turn asking again gets the verdict it already produced.
-	again, err := assess("t2", "anything else")
+	again, err := f.assess("kp_con", "anything else", "t2")
 	require.NoError(t, err)
-	require.Equal(t, receipt, again)
+	require.Equal(t, final, payloadOf(t, again, "mastery_assess"))
 	require.Len(t, f.models.chat.requests, 2, "no model was asked again")
 
 	// The assessment left nothing pending, and the objective's gate is cleared.
@@ -377,10 +425,12 @@ func TestMasteryServiceAssessKeepsTheExplanationWhenNoVerdictIsFinal(t *testing.
 	f := newJudgeFixture(t)
 	f.models.chat.fail = errors.New("the provider is down")
 
-	_, err := f.service.AssessQualitative(f.ctx, 7, f.path().ID, mastery.AssessQualitativeParams{
-		KnowledgePointID: "kp_con", LearnerAnswer: "a form with fields", SessionID: "s1", TurnID: "t1",
-	}, "")
-	require.EqualError(t, err, "Assessment is unavailable; retry. No grade was saved.")
+	outcome, err := f.assess("kp_con", "a form with fields", "t1")
+	require.NoError(t, err)
+	require.False(t, outcome.Success)
+	// The assessment's refusals carry no pointer to a card ruling: no turn
+	// opens by assessing anything.
+	require.Equal(t, "Assessment is unavailable; retry. No grade was saved.", outcome.Content)
 	// The explanation is kept for a retry, on the path row.
 	path := f.path()
 	var kept []map[string]any
@@ -396,21 +446,233 @@ func TestMasteryServiceAssessKeepsTheExplanationWhenNoVerdictIsFinal(t *testing.
 		masteryVerdictReply(`{"question_id":"kp_con","result":"correct","confidence":0.95,` +
 			`"feedback":"Sound.","reference_answer":"An idea is an abstract concept."}`),
 	}
-	_, err = f.service.AssessQualitative(f.ctx, 7, f.path().ID, mastery.AssessQualitativeParams{
-		KnowledgePointID: "kp_con", LearnerAnswer: "and validation", SessionID: "s1", TurnID: "t2",
-	}, "")
+	retried, err := f.assess("kp_con", "and validation", "t2")
 	require.NoError(t, err)
+	payloadOf(t, retried, "mastery_assess")
 	require.Len(t, f.models.chat.requests, 1)
 	item := askedItem(t, f.models.chat.requests[0])
 	require.Equal(t, "a form with fields\n\nand validation", item["answer"])
 
-	// An explanation that is not a real one is refused before any model is asked.
-	_, err = f.service.AssessQualitative(f.ctx, 7, f.path().ID, mastery.AssessQualitativeParams{
-		KnowledgePointID: "kp_con", LearnerAnswer: "  ", SessionID: "s1", TurnID: "t3",
-	}, "")
-	require.EqualError(t, err, "Assessment needs the actual learner explanation, at most 10000 characters.")
-	_, err = f.service.AssessQualitative(f.ctx, 7, f.path().ID, mastery.AssessQualitativeParams{
-		KnowledgePointID: "kp_con", LearnerAnswer: strings.Repeat("x", 10001), SessionID: "s1", TurnID: "t3",
-	}, "")
-	require.EqualError(t, err, "Assessment needs the actual learner explanation, at most 10000 characters.")
+	// An explanation that is not a real one is refused before any model is
+	// asked, and so is an objective the quiz grades.
+	refusals := []struct{ name, kp, text string }{
+		{"blank", "kp_con", "  "},
+		{"too long", "kp_con", strings.Repeat("x", 10001)},
+		{"unknown objective", "kp_missing", "anything"},
+		{"quiz-graded objective", "kp_mem", "a fact"},
+		{"no objective", "", "anything"},
+	}
+	for _, refusal := range refusals {
+		outcome, err := f.assess(refusal.kp, refusal.text, "t3")
+		require.NoError(t, err, refusal.name)
+		require.False(t, outcome.Success, refusal.name)
+		require.NotEmpty(t, outcome.Content, refusal.name)
+	}
+	require.Len(t, f.models.chat.requests, 1)
+}
+
+// ── what a turn opens with ──────────────────────────────────────────────────
+
+// theRuling is the one tool result a turn opened with.
+func theRuling(t *testing.T, opening *types.MasteryTurnOpening) types.ToolCall {
+	t.Helper()
+	require.NotNil(t, opening)
+	require.Len(t, opening.Steps, 1)
+	require.Len(t, opening.Steps[0].ToolCalls, 1)
+	call := opening.Steps[0].ToolCalls[0]
+	// The model never made this call: its id says so, and so it publishes and
+	// persists under that id.
+	require.True(t, types.IsMasteryToolCallID(call.ID), call.ID)
+	return call
+}
+
+func TestMasteryOpenTurnIsNothingOffAPath(t *testing.T) {
+	f := newJudgeFixture(t)
+	opening, err := f.service.OpenTurn(f.ctx, 7, "session-ordinary", "turn-1", nil, nil, "")
+	require.NoError(t, err)
+	require.Nil(t, opening, "a chat on no path opens with nothing")
+}
+
+func TestMasteryOpenTurnSnapshot(t *testing.T) {
+	f := newJudgeFixture(t)
+	f.bind("s1")
+	f.pose(masteryCarry)
+
+	opening, err := f.service.OpenTurn(f.ctx, 7, "s1", "turn-1", nil, nil, "")
+	require.NoError(t, err)
+	require.Empty(t, opening.Seed, "nothing was ruled on")
+	require.Empty(t, opening.Steps)
+	// The snapshot is the working brief as this turn reads it: the path by its
+	// goal, the objective being worked, the question the learner has open.
+	require.True(t, strings.HasPrefix(opening.Snapshot, mastery.SnapshotHeader), opening.Snapshot)
+	var state map[string]any
+	require.NoError(t, json.Unmarshal([]byte(strings.TrimPrefix(opening.Snapshot, mastery.SnapshotHeader)), &state))
+	require.Equal(t, "working_brief", state["state_scope"])
+	require.Equal(t, "Diagonalise a matrix", state["goal"])
+	require.Equal(t, f.path().ID, state["path_id"])
+	pending := state["pending_interaction"].(map[string]any)
+	require.Equal(t, "q-carry", pending["question_id"])
+	require.Equal(t, "awaiting_input", pending["status"])
+
+	// The full map names the path the way the learner knows it, the knowledge
+	// base it draws on included.
+	outcome, err := f.service.Status(f.ctx, 7, f.path().ID, mastery.StatusOptions{
+		Now: f.service.Now(), SessionID: "s1",
+	})
+	require.NoError(t, err)
+	status := payloadOf(t, outcome, "mastery_status")
+	require.Equal(t, "Diagonalise a matrix", status["goal"])
+	sources := status["sources"].([]map[string]any)
+	require.Len(t, sources, 1)
+	require.Equal(t, map[string]any{
+		"id": "kb-1", "kind": "knowledge_base", "label": "Linear algebra notes", "available": true,
+	}, sources[0])
+}
+
+func TestMasteryOpenTurnGradesTheCardAnswer(t *testing.T) {
+	f := newJudgeFixture(t)
+	f.bind("s1")
+	f.pose(&mastery.PendingQuestion{
+		QuestionID: "q-sum", KnowledgePointID: "kp_mem", ModuleID: "m1",
+		Prompt: "What is 2 + 2?", QuestionType: "short", ExpectedAnswer: "4",
+		Explanation: "Two and two make four.",
+	})
+
+	opening, err := f.service.OpenTurn(f.ctx, 7, "s1", "turn-1",
+		&types.MasteryCardAnswer{QuestionID: " q-sum ", Text: " 4 "}, nil, "")
+	require.NoError(t, err)
+	call := theRuling(t, opening)
+	require.Equal(t, "mastery_grade", call.Name)
+	require.Equal(t, map[string]any{"question_id": "q-sum", "answer": "4"}, call.Args)
+	require.Equal(t, "mastery-grade-turn-1-q-sum", call.ID)
+	require.True(t, call.Result.Success)
+	grade, ok := call.Result.Data["mastery_grade"].(map[string]any)
+	require.True(t, ok)
+	require.Equal(t, true, grade["is_correct"])
+	result := grade["result"].(map[string]any)
+	// The answer key is released with the verdict the card now shows.
+	require.Equal(t, "4", result["correct_label"])
+	require.Equal(t, "Two and two make four.", result["explanation"])
+	// The tutor is told the ruling as fact, and what is left for it.
+	require.Equal(t, mastery.GradeSeed(grade), opening.Seed)
+	require.Contains(t, opening.Seed, "The engine already graded this reply; do not call mastery_grade.")
+	// The snapshot the tutor opens on already shows the attempt: the objective
+	// is learning, and nothing waits for an answer any more.
+	require.Contains(t, opening.Snapshot, `"knowledge_point_id":"kp_mem","knowledge_point_name":"Facts"`)
+	require.Contains(t, opening.Snapshot, `"mastery":0.5`)
+	require.NotContains(t, opening.Snapshot, "pending_interaction")
+
+	// The question is graded once, whoever asks again: the tutor's own call
+	// replays the verdict.
+	outcome, err := f.grade("q-sum", "4", "turn-1", "")
+	require.NoError(t, err)
+	replayed := payloadOf(t, outcome, "mastery_grade")
+	require.Equal(t, true, replayed["replayed"])
+	require.Equal(t, grade["result"], replayed["result"])
+}
+
+func TestMasteryOpenTurnRejectsAStaleCard(t *testing.T) {
+	f := newJudgeFixture(t)
+	f.bind("s1")
+	f.pose(&mastery.PendingQuestion{
+		QuestionID: "q-sum", KnowledgePointID: "kp_mem", ModuleID: "m1",
+		Prompt: "What is 2 + 2?", QuestionType: "short", ExpectedAnswer: "4",
+	})
+	_, err := f.service.OpenTurn(f.ctx, 7, "s1", "turn-1",
+		&types.MasteryCardAnswer{QuestionID: "q-sum", Text: "4"}, nil, "")
+	require.NoError(t, err)
+
+	// A different reply to the card that was already completed is not shown
+	// the earlier attempt's verdict: it is rejected, and nothing is graded.
+	opening, err := f.service.OpenTurn(f.ctx, 7, "s1", "turn-2",
+		&types.MasteryCardAnswer{QuestionID: "q-sum", Text: "5"}, nil, "")
+	require.NoError(t, err)
+	call := theRuling(t, opening)
+	require.Equal(t, "mastery_grade", call.Name)
+	require.False(t, call.Result.Success)
+	require.Equal(t, mastery.StaleCardRejection, call.Result.Error)
+	detail, ok := call.Result.Data["mastery_answer_rejected"].(map[string]any)
+	require.True(t, ok)
+	require.Equal(t, map[string]any{
+		"question_id": "q-sum", "message": mastery.StaleCardRejection, "reason": "stale_card",
+	}, detail)
+	require.Equal(t, mastery.StaleCardSeed, opening.Seed)
+
+	// The same answer again is that earlier verdict, shown as it was stored.
+	repeat, err := f.service.OpenTurn(f.ctx, 7, "s1", "turn-3",
+		&types.MasteryCardAnswer{QuestionID: "q-sum", Text: "4"}, nil, "")
+	require.NoError(t, err)
+	require.True(t, theRuling(t, repeat).Result.Success)
+	require.Contains(t, repeat.Seed, "The engine already graded this reply")
+
+	// One attempt, however many cards were answered.
+	progress, err := f.service.LoadState(f.ctx, 7, f.path().ID)
+	require.NoError(t, err)
+	require.Len(t, progress.QuizAttempts, 1)
+}
+
+func TestMasteryOpenTurnDropsTheDeclinedQuestion(t *testing.T) {
+	f := newJudgeFixture(t)
+	f.bind("s1")
+	f.pose(masteryCarry)
+
+	opening, err := f.service.OpenTurn(f.ctx, 7, "s1", "turn-1", nil,
+		&types.MasteryCardSkip{QuestionID: " q-carry "}, "")
+	require.NoError(t, err)
+	call := theRuling(t, opening)
+	require.Equal(t, "mastery_skip_question", call.Name)
+	require.Equal(t, "mastery-skip-turn-1-q-carry", call.ID)
+	require.True(t, call.Result.Success)
+	payload, ok := call.Result.Data["mastery_skip_question"].(map[string]any)
+	require.True(t, ok)
+	require.Equal(t, true, payload["skipped"])
+	require.Equal(t, "q-carry", payload["question_id"])
+	require.Equal(t, mastery.SkipSeed, opening.Seed)
+	require.NotContains(t, opening.Snapshot, "pending_interaction")
+	require.NoError(t, f.service.Mutate(f.ctx, 7, f.path().ID, func(tx interfaces.MasteryPathTx) error {
+		require.Nil(t, tx.ActiveInteraction(), "the declined question is no longer open")
+		return nil
+	}))
+
+	// Nothing is dropped for a card whose question is already gone: the card
+	// shows a result of its own, and there is nothing to tell it.
+	opening, err = f.service.OpenTurn(f.ctx, 7, "s1", "turn-2", nil,
+		&types.MasteryCardSkip{QuestionID: masteryCarry.QuestionID}, "")
+	require.NoError(t, err)
+	require.Empty(t, opening.Steps)
+	require.Empty(t, opening.Seed)
+}
+
+func TestMasteryOpenTurnRefusesWhatItCannotRule(t *testing.T) {
+	f := newJudgeFixture(t)
+	f.bind("s1")
+
+	// A blank field is an absent one.
+	opening, err := f.service.OpenTurn(f.ctx, 7, "s1", "turn-1",
+		&types.MasteryCardAnswer{QuestionID: "q-sum", Text: "  "},
+		&types.MasteryCardSkip{QuestionID: " "}, "")
+	require.NoError(t, err)
+	require.Empty(t, opening.Steps)
+	require.Empty(t, opening.Seed)
+
+	// A card naming a question the path never held is refused, and the turn
+	// goes on: the tutor sorts out what the learner meant.
+	opening, err = f.service.OpenTurn(f.ctx, 7, "s1", "turn-2",
+		&types.MasteryCardAnswer{QuestionID: "q-missing", Text: "4"}, nil, "")
+	require.NoError(t, err)
+	call := theRuling(t, opening)
+	require.False(t, call.Result.Success)
+	require.Equal(t, mastery.UnsubmittedAnswerRejection, call.Result.Error)
+	require.Empty(t, opening.Seed, "nothing was ruled on, so nothing is stated")
+
+	// So is one the judge cannot rule on yet. The question stays open for the
+	// tutor's own call to ask the judge again.
+	f.pose(masteryCarry)
+	f.models.chat.fail = errors.New("the provider is down")
+	opening, err = f.service.OpenTurn(f.ctx, 7, "s1", "turn-3",
+		&types.MasteryCardAnswer{QuestionID: "q-carry", Text: "because columns overflow"}, nil, "")
+	require.NoError(t, err)
+	require.False(t, theRuling(t, opening).Result.Success)
+	require.Empty(t, opening.Seed)
+	require.Contains(t, opening.Snapshot, `"question_id":"q-carry"`)
 }

@@ -79,17 +79,42 @@ type MasteryService interface {
 	Mutate(ctx context.Context, tenantID uint64, pathID string, fn func(tx MasteryPathTx) error) error
 	// LoadState reads a path's aggregate without taking a lock.
 	LoadState(ctx context.Context, tenantID uint64, pathID string) (*mastery.LearningProgress, error)
-	// GradeSemantic grades the path's open question, or the one params
-	// names: what the exact grader cannot settle goes to the judge, outside
-	// the unit of work, and is committed under the fence. modelID is the
-	// chat model that judges; empty is the workspace's utility model.
-	GradeSemantic(ctx context.Context, tenantID uint64, pathID string,
-		params mastery.GradeInteractionParams, modelID string) (*mastery.Interaction, bool, error)
-	// AssessQualitative is the qualitative gate on one objective: the
-	// learner's explanation goes to the judge, and a final verdict is
-	// recorded.
-	AssessQualitative(ctx context.Context, tenantID uint64, pathID string,
-		params mastery.AssessQualitativeParams, modelID string) (map[string]any, error)
+	// Status is mastery_status: the path's map, the objective to work on now
+	// and the question the learner has open — the working brief when asked
+	// for.
+	Status(ctx context.Context, tenantID uint64, pathID string, options mastery.StatusOptions,
+	) (*mastery.ToolOutcome, error)
+	// Pose is mastery_quiz: one question and its answer key are registered
+	// with the server, and the question is put in front of the learner on
+	// its card. What the call cannot register is a failed outcome, never an
+	// error.
+	Pose(ctx context.Context, tenantID uint64, pathID string, args mastery.ToolArgs,
+	) (*mastery.ToolOutcome, error)
+	// Grade is mastery_grade: the learner's answer to the open question — or
+	// the one the call names — is ruled on, exactly where the stored key
+	// settles it and by the judge otherwise. modelID is the chat model that
+	// judges; empty is the workspace's utility model.
+	Grade(ctx context.Context, tenantID uint64, pathID string, args mastery.ToolArgs, modelID string,
+	) (*mastery.ToolOutcome, error)
+	// Assess is mastery_assess: the learner's explanation of a concept-type
+	// objective goes to the judge, and a final verdict is recorded on its
+	// gate.
+	Assess(ctx context.Context, tenantID uint64, pathID string, args mastery.ToolArgs, modelID string,
+	) (*mastery.ToolOutcome, error)
+	// Skip is mastery_skip_question: the open question is abandoned without an
+	// attempt or mastery credit.
+	Skip(ctx context.Context, tenantID uint64, pathID string) (*mastery.ToolOutcome, error)
+	// Defer is mastery_defer_objective: an objective is left for later,
+	// without being marked mastered.
+	Defer(ctx context.Context, tenantID uint64, pathID string, args mastery.ToolArgs,
+	) (*mastery.ToolOutcome, error)
+	// OpenTurn is what a turn on a mastery path opens with: the status as the
+	// turn reads it, and the engine's rulings on the card the learner answered
+	// or declined, made before the tutor is asked anything. nil when the
+	// session is on no path of the tenant.
+	OpenTurn(ctx context.Context, tenantID uint64, sessionID, turnID string,
+		answer *types.MasteryCardAnswer, skip *types.MasteryCardSkip, modelID string,
+	) (*types.MasteryTurnOpening, error)
 	// Now is the clock the engine's timestamps come from.
 	Now() float64
 }

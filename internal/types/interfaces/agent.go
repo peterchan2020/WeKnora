@@ -54,6 +54,12 @@ type AgentEngine interface {
 	// (ask_user, approvals). Must be called before Execute or Resume.
 	SetRunMode(mode types.RunMode)
 
+	// SetMasteryTurn records what a turn on a mastery path opens with: the
+	// path's status as this turn reads it, and the rulings the engine made on
+	// the learner's card before the model was asked anything. nil clears it.
+	// Must be called before Execute.
+	SetMasteryTurn(turn *types.MasteryTurnOpening)
+
 	// Resume continues a suspended run from its saved snapshot, delivering
 	// the answered prompt to the call it was blocked on. Use instead of
 	// Execute; EnableSuspension still applies.

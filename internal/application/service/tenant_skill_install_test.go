@@ -3263,6 +3263,8 @@ func (e *installAgentEngine) EnableSuspension(json.RawMessage) {}
 
 func (e *installAgentEngine) SetRunMode(types.RunMode) {}
 
+func (e *installAgentEngine) SetMasteryTurn(*types.MasteryTurnOpening) {}
+
 func (e *installAgentEngine) Resume(context.Context, string, string, []chat.Message,
 	[]byte, *types.AgentPrompt,
 ) (*types.AgentState, error) {

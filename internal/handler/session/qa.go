@@ -89,6 +89,8 @@ type qaRequestContext struct {
 	suggestionAttribution *types.SuggestionAttribution
 	questionOrigin        *types.QuestionOrigin
 	pageContext           *types.PageContext
+	masteryAnswer         *types.MasteryCardAnswer
+	masterySkip           *types.MasteryCardSkip
 	assistantAccess       types.AssistantAccessLevel
 	// resourceRewriter turns internal storage references in the outbound stream
 	// into directly loadable URLs when the caller asks for `resource_urls=public`.
@@ -161,6 +163,8 @@ func (rc *qaRequestContext) buildQARequest() *types.QARequest {
 		Attachments:         rc.attachments,
 		QuestionOrigin:      rc.questionOrigin,
 		PageContext:         rc.pageContext,
+		MasteryAnswer:       rc.masteryAnswer,
+		MasterySkip:         rc.masterySkip,
 		AssistantAccess:     rc.assistantAccess,
 		TurnLeaseHeld:       rc.turnLeaseHeld,
 		// Only a caller that can answer the prompt later may leave the run
@@ -540,6 +544,8 @@ func (h *Handler) parseQARequest(c *gin.Context, logPrefix string) (*qaRequestCo
 		suggestionAttribution: request.SuggestionAttribution,
 		questionOrigin:        request.QuestionOrigin,
 		pageContext:           request.PageContext,
+		masteryAnswer:         request.MasteryAnswer,
+		masterySkip:           request.MasterySkip,
 		assistantAccess:       request.AssistantAccess,
 		reqAgentEnabled:       request.AgentEnabled,
 		reqAgentID:            request.AgentID,

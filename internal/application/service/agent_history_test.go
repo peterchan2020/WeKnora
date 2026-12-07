@@ -409,6 +409,48 @@ func TestFilterNonTerminalToolCalls(t *testing.T) {
 	}
 }
 
+// The ruling the engine made on a mastery card before the tutor was asked
+// anything is on the turn's record, and stays there. The next turn must not
+// hand it back to the model as a call of its own: it never made it, and the
+// status it opens with states the ruling anyway.
+func TestHistoryLeavesTheOpeningRulingOut(t *testing.T) {
+	msg := &types.Message{
+		Role:    "assistant",
+		Content: "Right.",
+		AgentSteps: types.AgentSteps{{
+			ToolCalls: []types.ToolCall{{
+				ID:     types.MasteryToolCallIDPrefix + "grade-m1-q-sum",
+				Name:   agenttools.ToolMasteryGrade,
+				Args:   map[string]any{"answer": "4"},
+				Result: &types.ToolResult{Success: true, Output: `{"is_correct":true}`},
+			}},
+		}, {
+			Thought: "Let me look that up.",
+			ToolCalls: []types.ToolCall{{
+				ID:     "call-1",
+				Name:   agenttools.ToolSearchKnowledge,
+				Result: &types.ToolResult{Success: true, Output: "found"},
+			}},
+		}},
+	}
+
+	out := buildAssistantHistoryMessages(msg)
+	require.Len(t, out, 3, "the model's own round, its result, and the answer")
+	require.Equal(t, "assistant", out[0].Role)
+	require.Equal(t, "Let me look that up.", out[0].Content)
+	require.Len(t, out[0].ToolCalls, 1)
+	require.Equal(t, "call-1", out[0].ToolCalls[0].ID)
+	require.Equal(t, "tool", out[1].Role)
+	require.Equal(t, "call-1", out[1].ToolCallID)
+	require.Equal(t, "assistant", out[2].Role)
+	require.Equal(t, "Right.", out[2].Content)
+
+	// A turn whose only call was the ruling replays as its answer alone.
+	msg.AgentSteps = msg.AgentSteps[:1]
+	out = buildAssistantHistoryMessages(msg)
+	require.Equal(t, []chat.Message{{Role: "assistant", Content: "Right."}}, out)
+}
+
 // TestBuildAssistantHistoryMessages_ReplaysReasoningContent guards the
 // cross-turn replay path: AgentStep.ReasoningContent persisted on a prior turn
 // must be re-attached to the rebuilt assistant message, otherwise MiMo and

@@ -15,10 +15,16 @@ matching DeepTutor's sensitive-parameter marking on mastery_quiz
 
 import "strings"
 
-// ToolMasteryQuiz poses a mastery question and registers its answer key with
-// the server. Posing it ends the turn: the learner's answer arrives as the
-// next message.
-const ToolMasteryQuiz = "mastery_quiz"
+// The tutor's tools on a mastery path. mastery_quiz poses a question and
+// ends the turn; the others act on what the path holds.
+const (
+	ToolMasteryStatus         = "mastery_status"
+	ToolMasteryQuiz           = "mastery_quiz"
+	ToolMasteryGrade          = "mastery_grade"
+	ToolMasteryAssess         = "mastery_assess"
+	ToolMasterySkipQuestion   = "mastery_skip_question"
+	ToolMasteryDeferObjective = "mastery_defer_objective"
+)
 
 // rawCallArgsKey is where the engine keeps a provider's arguments that could
 // not be parsed (cut off mid-emission, malformed JSON): the raw text itself,

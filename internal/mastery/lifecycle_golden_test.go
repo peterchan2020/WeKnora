@@ -23,12 +23,6 @@ type replayEvent struct {
 	TurnID    string         `json:"turn_id"`
 }
 
-// replayTransitionError is the store refusing a status change the lifecycle
-// does not allow.
-type replayTransitionError struct{ Message string }
-
-func (e *replayTransitionError) Error() string { return e.Message }
-
 // replayStore is an in-memory path store shaped like the upstream one: one
 // revision per change, interaction rows that refuse an impossible transition,
 // and an event log. A unit of work that fails leaves nothing behind.
@@ -208,8 +202,7 @@ func (t *replayTx) PutInteraction(interaction *Interaction) error {
 				pyReprOf(interaction.InteractionID))
 		}
 		if !CanTransition(row.Status, interaction.Status) {
-			return &replayTransitionError{Message: fmt.Sprintf(
-				"Invalid mastery interaction transition: %s -> %s", row.Status, interaction.Status)}
+			return &TransitionError{From: row.Status, To: interaction.Status}
 		}
 		store.interactions[index] = stored
 		t.changed = true
@@ -394,7 +387,7 @@ func requireReplayError(t *testing.T, doc map[string]any, err error) {
 		var stale *StaleInteractionError
 		require.ErrorAs(t, err, &stale)
 	case "LearningStoreError":
-		var transition *replayTransitionError
+		var transition *TransitionError
 		require.ErrorAs(t, err, &transition)
 	default:
 		t.Fatalf("no Go type for %s", doc["error"])

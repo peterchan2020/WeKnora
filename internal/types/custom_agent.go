@@ -33,6 +33,8 @@ const (
 	// BuiltinWeKnoraAssistantID is the built-in assistant that manages
 	// WeKnora itself (documents, parsing, Wiki health) for the signed-in user.
 	BuiltinWeKnoraAssistantID = "builtin-weknora-assistant"
+	// BuiltinMasteryTutorID is the built-in tutor that teaches a mastery path.
+	BuiltinMasteryTutorID = "builtin-mastery-tutor"
 )
 
 // GrantsOperationCatalog reports whether agent may run WeKnora management

@@ -50,6 +50,7 @@ var versionedSQLiteTables = []string{
 	"session_sandbox_assignments",
 	"sandbox_user_machines",
 	"credential_vault_items",
+	"mastery_paths", "mastery_path_sessions", "mastery_interactions",
 }
 
 // versionedSQLiteColumns maps each existing table to the columns that the
@@ -100,7 +101,7 @@ var versionedSQLiteColumns = map[string][]string{
 	}, // 000028
 }
 
-const expectedSQLiteMigrationVersion = 55
+const expectedSQLiteMigrationVersion = 56
 
 func TestSQLiteMigrationsCreateVersionedSchema(t *testing.T) {
 	repoRoot := sqliteRepoRoot(t)
@@ -294,6 +295,78 @@ func TestSQLiteSandboxAllocationMigrationRollsBack(t *testing.T) {
 	require.True(t, sqliteTableExists(t, sqlDB, "session_sandbox_assignments"))
 	require.True(t, sqliteTableExists(t, sqlDB, "sandbox_user_machines"))
 	require.True(t, sqliteIndexExists(t, sqlDB, "idx_session_sandbox_assignments_live_machine"))
+}
+
+// The mastery migration must come back off cleanly too: its three tables and
+// their indexes go, and applying it again restores them — with the index that
+// lets a path hold one open question. PostgreSQL twin:
+// TestPostgresMasteryMigration.
+func TestSQLiteMasteryMigrationRollsBack(t *testing.T) {
+	repoRoot := sqliteRepoRoot(t)
+	chdirAndRestore(t, repoRoot)
+
+	dbPath := filepath.Join(t.TempDir(), "mastery.db")
+	require.NoError(t, RunMigrationsWithOptions("sqlite3://unused", MigrationOptions{SQLiteDBPath: dbPath}))
+
+	sqlDB, err := sql.Open("sqlite3", dbPath)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = sqlDB.Close() })
+	// One connection: the migrator sets its locking mode on the connection
+	// it runs on, and the statements here have to meet the same one.
+	sqlDB.SetMaxOpenConns(1)
+	driver, err := sqlite3migrate.WithInstance(sqlDB, &sqlite3migrate.Config{})
+	require.NoError(t, err)
+	m, err := migrate.NewWithDatabaseInstance("file://migrations/sqlite", "sqlite3", driver)
+	require.NoError(t, err)
+	t.Cleanup(func() { _, _ = m.Close() })
+
+	tables := []string{"mastery_paths", "mastery_path_sessions", "mastery_interactions"}
+	indexes := []string{
+		"idx_mastery_paths_owner", "idx_mastery_path_sessions_path",
+		"idx_mastery_interactions_path", "idx_mastery_interactions_open",
+	}
+	assertSchema := func(up bool) {
+		t.Helper()
+		for _, table := range tables {
+			require.Equalf(t, up, sqliteTableExists(t, sqlDB, table), "table %s", table)
+		}
+		for _, index := range indexes {
+			require.Equalf(t, up, sqliteIndexExists(t, sqlDB, index), "index %s", index)
+		}
+	}
+	pose := func(pathID, interactionID, status string) error {
+		_, err := sqlDB.Exec(`INSERT INTO mastery_interactions
+			(path_id, interaction_id, tenant_id, status, created_at, doc, updated_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?)`,
+			pathID, interactionID, 7, status, "2027-01-15 08:00:00", "{}", "2027-01-15 08:00:00")
+		return err
+	}
+	// One open question per path; each path names its own questions.
+	assertSchema(true)
+	require.NoError(t, pose("path-1", "q1", "awaiting_input"))
+	require.NoError(t, pose("path-2", "q1", "registered"))
+	for _, status := range []string{"registered", "awaiting_input", "answered"} {
+		require.Errorf(t, pose("path-1", "q2", status),
+			"a second open question (%s) must be refused", status)
+	}
+	require.NoError(t, pose("path-1", "q3", "graded"))
+	require.NoError(t, pose("path-1", "q4", "abandoned"))
+
+	// Target the mastery migration even when newer migrations exist.
+	const masteryVersion = 56
+	require.NoError(t, m.Migrate(masteryVersion-1))
+	version, dirty := sqliteMigrationState(t, sqlDB)
+	require.Equal(t, masteryVersion-1, version)
+	require.False(t, dirty)
+	assertSchema(false)
+
+	require.NoError(t, m.Migrate(masteryVersion))
+	version, dirty = sqliteMigrationState(t, sqlDB)
+	require.Equal(t, masteryVersion, version)
+	require.False(t, dirty)
+	assertSchema(true)
+	require.NoError(t, pose("path-1", "q1", "awaiting_input"))
+	require.Error(t, pose("path-1", "q2", "registered"), "the index is back with the table")
 }
 
 func sqliteRepoRoot(t *testing.T) string {

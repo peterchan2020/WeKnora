@@ -145,6 +145,16 @@ func (e *StaleInteractionError) Error() string {
 		pyReprOf(e.SubmittedID), pyReprOf(e.CurrentID))
 }
 
+// TransitionError is the store refusing a status change the lifecycle does
+// not allow: a graded or abandoned interaction never reopens under its id.
+type TransitionError struct {
+	From, To InteractionStatus
+}
+
+func (e *TransitionError) Error() string {
+	return fmt.Sprintf("Invalid mastery interaction transition: %s -> %s", e.From, e.To)
+}
+
 // InteractionTx is what the lifecycle sees of one storage transaction: the
 // path's aggregate, its interaction rows, and the change marker the store
 // commits with one revision bump — or rolls back, when the lifecycle returns
@@ -232,7 +242,8 @@ const (
 
 // RegisterParams is how one question is registered.
 type RegisterParams struct {
-	// PendingAction is retain (the default), replace, or resume.
+	// PendingAction is retain (the default, also when left empty), replace,
+	// or resume.
 	PendingAction string
 	// ReplaceQuestionID is the currently pending question a replacement
 	// retires.
@@ -251,6 +262,9 @@ type RegisterParams struct {
 func RegisterQuestion(tx InteractionTx, pending *PendingQuestion, params RegisterParams,
 ) (*Interaction, bool, error) {
 	action := params.PendingAction
+	if action == "" {
+		action = PendingRetain
+	}
 	if action != PendingRetain && action != PendingReplace && action != PendingResume {
 		return nil, false, &InteractionError{
 			Message: "pending_action must be retain, replace or resume",

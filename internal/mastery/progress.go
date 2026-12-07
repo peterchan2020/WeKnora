@@ -860,55 +860,7 @@ func RecomputeObjectiveState(progress *LearningProgress, kpID string,
 	return nil
 }
 
-// ── defer and learner override ───────────────────────────────────────────────
-
-// DeferObjective skips an objective for now without recording mastery. With
-// an empty kpID the pending question's objective (or the next objective) is
-// deferred. The returned payload is the upstream result: the objective and
-// whether an outstanding question was abandoned by it. The note is stored on
-// the objective, stripped and cut to 500 characters.
-func DeferObjective(progress *LearningProgress, kpID, note string, now float64) (map[string]any, error) {
-	progress.EnsureMaps()
-	targetID := PyStrip(kpID)
-	if targetID == "" {
-		if pending := progress.PendingQuestion; pending != nil {
-			targetID = pending.KnowledgePointID
-		} else {
-			targetID = NextObjective(progress, now, "").KnowledgePointID
-		}
-	}
-	kp, _, _ := FindKnowledgePoint(progress, targetID)
-	if kp == nil {
-		return nil, fmt.Errorf("unknown objective %q", targetID)
-	}
-	if IsMastered(progress, kp) {
-		return nil, fmt.Errorf("%q is already mastered, so there is nothing to defer", kp.Name)
-	}
-	abandoned := false
-	if pending := progress.PendingQuestion; pending != nil {
-		questions := pending.Questions
-		if len(questions) == 0 {
-			questions = []*PendingQuestion{pending}
-		}
-		for _, question := range questions {
-			if question.KnowledgePointID == targetID {
-				progress.PendingQuestion = nil
-				abandoned = true
-				break
-			}
-		}
-	}
-	storedNote := clampRunes(PyStrip(note), 500)
-	progress.DeferredObjectives[targetID] = &DeferredObjective{
-		KnowledgePointID: targetID,
-		Note:             storedNote,
-		CreatedAt:        now,
-	}
-	return map[string]any{
-		"knowledge_point_id": targetID,
-		"abandoned_question": abandoned,
-	}, nil
-}
+// ── learner override ────────────────────────────────────────────────────────
 
 // clampRunes cuts value to at most limit characters, like value[:limit].
 func clampRunes(value string, limit int) string {

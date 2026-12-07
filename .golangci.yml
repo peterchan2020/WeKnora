@@ -16,9 +16,13 @@ linters:
       - linters: [lll]
         source: '^\s*// @(Param|Success|Failure|x-)|(swaggertype|extensions):"'
       # The DeepTutor port in internal/mastery keeps the engine's error
-      # messages verbatim, and the upstream messages begin with a capital.
+      # messages verbatim, and the upstream messages begin with a capital and
+      # end with a period.
       - linters: [staticcheck]
         text: "ST1005:"
+        path: internal/mastery
+      - linters: [revive]
+        text: "error-strings:"
         path: internal/mastery
 formatters:
   enable:

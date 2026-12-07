@@ -936,6 +936,1417 @@ def load_cases() -> dict:
     return {**header("load"), "now": LOAD_NOW, "cases": cases}
 
 
+# ── semantic assessment, answer cards and the quiz contract ─────────────────
+#
+# Everything below runs the real upstream functions. What cannot run without a
+# model, a store or entropy is replaced at the seam the upstream code itself
+# calls through: the judge's request, the shuffle's RNG, the tools' service
+# factory and their side writes to the question bank.
+
+
+def _plain(value):
+    """value as JSON data: pydantic models dumped, anything else via str()."""
+    return json.loads(json.dumps(value, ensure_ascii=False, default=str))
+
+
+def _error(exc):
+    """An exception as the Go replay sees it: type, message, wrapped type."""
+    entry = {"error": type(exc).__name__, "message": str(exc)}
+    if exc.__cause__ is not None:
+        entry["cause"] = type(exc.__cause__).__name__
+    return entry
+
+
+CAPITAL_OPTIONS = [
+    {"label": "A", "body": "Lyon"}, {"label": "B", "body": "Paris"}, {"label": "C", "body": "Marseille"},
+]
+
+
+def _exact_questions() -> dict:
+    """Questions exercising every branch of the exact grader, one quirk each."""
+    def make(**fields):
+        return PendingQuestion(created_at=NOW, **fields)
+
+    return {
+        "short_key_only": make(
+            question_id="q-short", knowledge_point_id="kp_mem", module_id="m1",
+            prompt="What is 2 + 2?", question_type="short", expected_answer="4",
+        ),
+        "short_explained": make(
+            question_id="q-explained", knowledge_point_id="kp_mem", module_id="m1",
+            prompt="What is 2 + 2?", question_type="short", expected_answer="4",
+            explanation="Two and two make four.",
+        ),
+        "short_accepted": make(
+            question_id="q-accepted", knowledge_point_id="kp_mem", module_id="m1",
+            prompt="Capital of France?", question_type="short", expected_answer="Paris",
+            accepted_answers=["the city of light", "Paris, France"],
+        ),
+        "short_units": make(
+            question_id="q-units", knowledge_point_id="kp_proc", module_id="m2",
+            prompt="How long is the desk?", question_type="short", expected_answer="4 units",
+        ),
+        "short_multi_part": make(
+            question_id="q-multi", knowledge_point_id="kp_proc", module_id="m2",
+            prompt="Name the two inputs.", question_type="short", expected_answer="x and y",
+        ),
+        "open_discussion": make(
+            question_id="q-open", knowledge_point_id="kp_con", module_id="m1",
+            prompt="Explain carry.", question_type="open", expected_answer="A discussion of carry",
+        ),
+        "open_numeric": make(
+            question_id="q-open-num", knowledge_point_id="kp_con", module_id="m1",
+            prompt="Why 42?", question_type="open", expected_answer="42",
+        ),
+        "choice_bodies": make(
+            question_id="q-choice", knowledge_point_id="kp_mem", module_id="m1",
+            prompt="Pick the capital.", question_type="choice", expected_answer="B",
+            options=CAPITAL_OPTIONS,
+        ),
+        "choice_expected_body": make(
+            question_id="q-choice-body", knowledge_point_id="kp_mem", module_id="m1",
+            prompt="Pick the capital.", question_type="choice", expected_answer="Marseille",
+            options=CAPITAL_OPTIONS,
+        ),
+        "choice_bare_labels": make(
+            question_id="q-choice-bare", knowledge_point_id="kp_mem", module_id="m1",
+            prompt="Pick one.", question_type="choice", expected_answer="B",
+            options=[{"label": "A", "body": ""}, {"label": "B", "body": ""}],
+        ),
+        "choice_unlabelled": make(
+            question_id="q-choice-none", knowledge_point_id="kp_mem", module_id="m1",
+            prompt="Pick one.", question_type="choice", expected_answer="",
+            options=[{"label": "", "body": "Lyon"}, {"label": "", "body": "Paris"}],
+        ),
+        "visual": make(
+            question_id="q-visual", knowledge_point_id="kp_mem", module_id="m1",
+            prompt="Read the chart.", question_type="short", expected_answer="4",
+            visual_context={"task": "read the chart"},
+        ),
+    }
+
+
+EXACT_ANSWERS = [
+    "", "   ", None, "4", " 4 ", "4.0", "4.00", "-4", "four", "4 units", "4  Units", "4, 5",
+    "1/2", "0.5", "50%", "B", "b", "B.", "B) Paris", "Paris", "paris", "PARIS",
+    "the city of light", "bd", "AB", "A", "C", "The cat sat", "I don't know", "x" * 300,
+    "4\n", "４", "４.０", "1e3", "1000", "1,000", "true", "yes", "x and y", "x, y",
+    "A discussion of carry", "carry", "Marseille", "Lyon",
+]
+
+
+def exact_cases() -> dict:
+    from deeptutor.learning import semantic_assessment as semantic
+
+    questions = _exact_questions()
+    cases = []
+    for name, question in questions.items():
+        rows = []
+        for answer in EXACT_ANSWERS:
+            verdict = semantic.exact_verdict(question, answer)
+            rows.append([
+                answer,
+                None if verdict is None else [
+                    verdict.result, verdict.confidence, verdict.feedback,
+                    verdict.reference_answer, verdict.missing,
+                ],
+            ])
+        cases.append({"question": name, "answers": rows})
+    with_sources = {"sources": [{"index": 0, "text": "Two plus two is four.", "quote": ""}]}
+    return {
+        **header("exact"),
+        "verdict_fields": ["result", "confidence", "feedback", "reference_answer", "missing"],
+        "questions": {name: q.model_dump(mode="json") for name, q in questions.items()},
+        "contract": {name: semantic.question_contract(q) for name, q in questions.items()},
+        "cases": cases,
+        "scopes": [
+            {"items": items, "scope": semantic._evidence_scope(items)}
+            for items in (
+                [{"source_evidence": {}}, {"source_evidence": {"sources": []}}],
+                [{"source_evidence": with_sources}],
+                [{"source_evidence": {}}, {"source_evidence": with_sources},
+                 {"source_evidence": {}}],
+                [{}],
+                [{"source_evidence": with_sources}, {"source_evidence": with_sources}],
+            )
+        ],
+    }
+
+
+def _verdict_row(question_id, result="correct", confidence=0.9, feedback="Sound.", **extra):
+    """One row of the judge's JSON reply."""
+    return {"question_id": question_id, "result": result, "confidence": confidence,
+            "feedback": feedback, **extra}
+
+
+def _judge_item(question_key, answer, **extra):
+    from deeptutor.learning import semantic_assessment as semantic
+
+    return {
+        **semantic.question_contract(_exact_questions()[question_key]),
+        "answer": answer,
+        "source_evidence": {},
+        **extra,
+    }
+
+
+def _qualitative_item(answer, **extra):
+    objective = next(
+        kp for module in _progress_fixture().modules for kp in module.knowledge_points
+        if kp.id == "kp_con"
+    )
+    return {
+        "question_id": "kp_con",
+        "assessment_type": "qualitative",
+        "prompt": "Explain this objective in your own words: " + objective.name,
+        "expected_answer": (
+            "A complete, accurate explanation of the objective and its relationships; "
+            "do not infer mastery from acknowledgements or requests. "
+            "Require only what this objective itself states."
+        ),
+        "out_of_scope": ["Facts", "Steps", "Design"],
+        "objective": objective.model_dump(mode="json"),
+        "module_id": "m1",
+        "answer": answer,
+        "source_evidence": {},
+        **extra,
+    }
+
+
+def judge_cases() -> dict:
+    import asyncio
+
+    from deeptutor.learning import semantic_assessment as semantic
+
+    short = _judge_item("short_key_only", "4")
+    open_ = _judge_item("open_discussion", "carry is what you do when a column is full")
+    sources = {"sources": [{"index": 0, "ref": {"kb_ref": "kb", "asset_id": "a"},
+                            "text": "Two plus two is four.", "quote": ""}]}
+    with_sources = _judge_item("short_key_only", "about four", source_evidence=sources)
+    qualitative = _qualitative_item("you carry when a column overflows")
+    reference = "Carry records the ten that a full column passes to the next place."
+    scripts = [
+        ("single_correct", [short], {"verdicts": [_verdict_row("q-short", confidence=0.93, feedback="Right.")]}),
+        ("single_below_confidence", [short], {"verdicts": [_verdict_row("q-short", confidence=0.5, feedback="Plausible.")]}),
+        ("single_partial_missing", [short], {"verdicts": [_verdict_row("q-short", "partial", 0.86, "Half.", missing=" the unit ")]}),
+        ("two_items", [short, open_], {"verdicts": [
+            _verdict_row("q-short", "incorrect", 0.95, "Wrong."),
+            _verdict_row("q-open", "correct", 0.9, "Good."),
+        ]}),
+        ("two_items_rows_reversed", [short, open_], {"verdicts": [
+            _verdict_row("q-open", "correct", 0.9, "Good."),
+            _verdict_row("q-short", "incorrect", 0.95, "Wrong."),
+        ]}),
+        ("too_many_rows", [short], {"verdicts": [
+            _verdict_row("q-short"), _verdict_row("q-short"),
+        ]}),
+        ("no_rows", [short], {"verdicts": []}),
+        ("unknown_question_id", [short], {"verdicts": [_verdict_row("zz")]}),
+        ("duplicate_rows", [short, open_], {"verdicts": [_verdict_row("q-short"), _verdict_row("q-short")]}),
+        ("row_without_question_id", [short], {"verdicts": [{
+            "result": "correct", "confidence": 0.9, "feedback": "ok",
+        }]}),
+        ("row_not_an_object", [short], {"verdicts": ["x"]}),
+        ("row_is_none", [short], {"verdicts": [None]}),
+        ("rows_not_a_list", [short], {"verdicts": {"q-short": {"result": "correct"}}}),
+        ("no_verdicts_key", [short], {}),
+        ("reply_is_a_list", [short], [{"verdicts": []}]),
+        ("reply_is_none", [short], None),
+        ("bad_result", [short], {"verdicts": [_verdict_row("q-short", "excellent", feedback="ok")]}),
+        ("confidence_above_one", [short], {"verdicts": [_verdict_row("q-short", confidence=1.5, feedback="ok")]}),
+        ("confidence_missing", [short], {"verdicts": [{
+            "question_id": "q-short", "result": "correct", "feedback": "ok",
+        }]}),
+        ("feedback_empty", [short], {"verdicts": [_verdict_row("q-short", feedback="")]}),
+        ("feedback_too_long", [short], {"verdicts": [_verdict_row("q-short", feedback="x" * 2001)]}),
+        ("unknown_field", [short], {"verdicts": [_verdict_row("q-short", feedback="ok", note="x")]}),
+        ("qualitative_final_without_reference", [qualitative], {"verdicts": [
+            _verdict_row("kp_con", confidence=0.95, feedback="good"),
+        ]}),
+        ("qualitative_final_with_reference", [qualitative], {"verdicts": [
+            _verdict_row("kp_con", confidence=0.95, feedback="good", reference_answer=reference),
+        ]}),
+        ("qualitative_partial_with_missing", [qualitative], {"verdicts": [
+            _verdict_row("kp_con", "partial", 0.9, "half", missing="regrouping",
+                         reference_answer=reference),
+        ]}),
+        ("qualitative_ungraded_without_reference", [qualitative], {"verdicts": [
+            _verdict_row("kp_con", "ungraded", 0.3, "unclear"),
+        ]}),
+        ("with_sources", [with_sources], {"verdicts": [_verdict_row("q-short", "partial", 0.88, "Vague.")]}),
+        ("some_with_sources", [with_sources, open_], {"verdicts": [
+            _verdict_row("q-short", "partial", 0.88, "Vague."),
+            _verdict_row("q-open", "incorrect", 0.97, "Off."),
+        ]}),
+        ("image_parts_stay_private", [_judge_item("short_key_only", "4", _visual_images=[
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}},
+        ])], {"verdicts": [_verdict_row("q-short", feedback="ok")]}),
+        ("too_few_items", [], None),
+        ("too_many_items", [_judge_item("short_key_only", str(n)) for n in range(5)], None),
+    ]
+    cases = []
+    # The instruction is the same text in most cases; store each variant once.
+    instructions = []
+    for name, items, reply in scripts:
+        calls = []
+
+        async def capture(config, instruction, payload, sources=None, native_images=None):
+            calls.append({"instruction": instruction, "payload": payload, "sources": sources,
+                          "native_images": native_images})
+            return reply
+
+        original = semantic._request
+        semantic._request = capture
+        try:
+            verdicts = asyncio.run(semantic.judge_answers(None, items))
+            outcome = {
+                "verdicts": {
+                    qid: {"verdict": v.model_dump(mode="json"), "receipt": v.receipt()}
+                    for qid, v in verdicts.items()
+                },
+            }
+        except Exception as exc:  # noqa: BLE001
+            outcome = _error(exc)
+        finally:
+            semantic._request = original
+        request = calls[0] if calls else None
+        if request is not None:
+            if request["instruction"] not in instructions:
+                instructions.append(request["instruction"])
+            request = {
+                "instruction": instructions.index(request["instruction"]),
+                "sources": request["sources"],
+                "native_images": request["native_images"],
+                # The payload is the items themselves unless one carries a
+                # private key, which is the only time it is worth storing.
+                "payload": request["payload"] if any("_visual_images" in item for item in items) else None,
+            }
+        cases.append({"name": name, "items": items, "reply": reply, "request": request, **outcome})
+    return {**header("judge"), "instructions": instructions, "cases": cases}
+
+
+def card_cases() -> dict:
+    from deeptutor.learning import question_card as card
+
+    progress = _progress_fixture()
+    progress.quiz_attempts = [
+        QuizAttempt(question_id=qid, knowledge_point_id=kp, module_id="m1", is_correct=ok, timestamp=NOW)
+        for qid, kp, ok in [("a1", "kp_mem", True), ("a2", "kp_mem", False), ("a3", "kp_con", True)]
+    ]
+    attempts = []
+    for kp_id in ("kp_mem", "kp_con", "", None, "zz", 0, "KP_MEM", " kp_mem "):
+        entry = {"kp_id": kp_id}
+        try:
+            entry["attempt"] = card.attempt_number(progress, kp_id)
+        except Exception as exc:  # noqa: BLE001
+            entry.update(_error(exc))
+        attempts.append(entry)
+
+    cards = []
+    for name, question in _exact_questions().items():
+        if name == "visual":
+            continue
+        for objective_name in ("", "Facts"):
+            for attempt in (0, 3):
+                cards.append({
+                    "name": name,
+                    "objective_name": objective_name,
+                    "attempt": attempt,
+                    "card": card.build_question_card(question, objective_name=objective_name,
+                                                     attempt=attempt),
+                })
+    questions = _exact_questions()
+    group = PendingQuestion(
+        created_at=NOW, question_id="g1", knowledge_point_id="kp_mem", module_id="m1",
+        prompt="Answer both.", question_type="group",
+        questions=[questions["short_key_only"], questions["choice_bodies"]],
+    )
+    cards.append({"name": "group", "objective_name": "Facts", "attempt": 2,
+                  "card": card.build_question_card(group, objective_name="Facts", attempt=2)})
+
+    grades = [
+        {"name": "correct_choice", "params": {
+            "question_id": "q1", "is_correct": True, "learner_answer": " B ", "correct_label": "B",
+            "choice_options": {"A": "Lyon", "B": "Paris"}, "explanation": "Paris is the capital.",
+        }},
+        {"name": "wrong_choice", "params": {
+            "question_id": "q1", "is_correct": False, "learner_answer": "A", "correct_label": "B",
+            "choice_options": {"A": "Lyon", "B": "Paris"}, "explanation": "Paris is the capital.",
+            "result": "incorrect",
+        }},
+        {"name": "ungraded", "params": {
+            "question_id": "q1", "is_correct": None, "learner_answer": "the second",
+            "correct_label": "", "choice_options": {"A": "Lyon", "B": "Paris"}, "explanation": "",
+            "result": "ungraded", "final": False, "needs_clarification": True, "feedback": "Unclear.",
+            "confidence": 0.4,
+        }},
+        {"name": "partial_not_independent", "params": {
+            "question_id": "q1", "is_correct": False, "learner_answer": "fourish", "correct_label": "",
+            "choice_options": {}, "explanation": "4", "result": "partial", "final": True,
+            "feedback": "half", "confidence": 0.85, "independent": False,
+        }},
+        {"name": "empty", "params": {
+            "question_id": None, "is_correct": None, "learner_answer": None, "correct_label": None,
+            "choice_options": {}, "explanation": None,
+        }},
+        {"name": "free_text_result_independent", "params": {
+            "question_id": "q9", "is_correct": True, "learner_answer": "four", "correct_label": " ",
+            "choice_options": {}, "explanation": "4", "result": "correct", "independent": True,
+            "confidence": 1.0,
+        }},
+    ]
+    for entry in grades:
+        entry["result"] = card.build_grade_result(**entry["params"])
+    return {
+        **header("card"),
+        "attempts": attempts,
+        # attempt_number counts the durable attempt log of this path.
+        "attempts_progress": _plain(_progress_dump("card", progress)),
+        "questions": {name: q.model_dump(mode="json") for name, q in questions.items()},
+        "cards": cards,
+        "group": group.model_dump(mode="json"),
+        "grades": grades,
+    }
+
+
+QUIZ_CONTRACTS = [
+    {"name": "objects", "raw_question_type": None, "raw_options": CAPITAL_OPTIONS, "expected_answer": "Paris"},
+    {"name": "objects_labelled", "raw_question_type": "choice", "raw_options": CAPITAL_OPTIONS, "expected_answer": "B"},
+    {"name": "ask_user_shape", "raw_question_type": None, "expected_answer": "B",
+     "raw_options": [{"label": "A", "description": "Lyon"}, {"label": "B", "description": "Paris"}]},
+    {"name": "label_carries_body", "raw_question_type": None, "expected_answer": "B",
+     "raw_options": [{"label": "A: Lyon"}, {"label": "B: Paris"}]},
+    {"name": "bare_label_plus_body", "raw_question_type": None, "expected_answer": "B",
+     "raw_options": [{"label": "A.", "body": "Lyon"}, {"label": "B)", "body": "Paris"}]},
+    {"name": "unlabelled_bodies", "raw_question_type": None, "expected_answer": "Paris",
+     "raw_options": [{"body": "Lyon"}, {"body": "Paris"}]},
+    {"name": "other_keys", "raw_question_type": None, "expected_answer": "2",
+     "raw_options": [{"key": "1", "text": 10}, {"letter": "2", "value": 20}]},
+    {"name": "string_entries", "raw_question_type": None, "expected_answer": "B",
+     "raw_options": ["A: Lyon", "B: Paris"]},
+    {"name": "string_entries_no_labels", "raw_question_type": None, "expected_answer": "Paris",
+     "raw_options": ["Lyon", "Paris"]},
+    {"name": "json_string", "raw_question_type": None, "expected_answer": "B",
+     "raw_options": '[{"label": "A", "body": "Lyon"}, {"label": "B", "body": "Paris"}]'},
+    {"name": "json_object_string", "raw_question_type": None, "expected_answer": "B",
+     "raw_options": '{"A": "Lyon", "B": "Paris"}'},
+    {"name": "json_string_invalid", "raw_question_type": "choice", "expected_answer": "B",
+     "raw_options": "[not json"},
+    {"name": "json_string_scalar", "raw_question_type": "choice", "expected_answer": "B",
+     "raw_options": '"B"'},
+    {"name": "map", "raw_question_type": None, "expected_answer": "B",
+     "raw_options": {"A": "Lyon", "B": "Paris"}},
+    # A map reads in the order it was written; labels do not re-sort it.
+    {"name": "map_reversed", "raw_question_type": None, "expected_answer": "A",
+     "raw_options": {"B": "Paris", "A": "Lyon"}},
+    {"name": "json_object_reversed", "raw_question_type": None, "expected_answer": "A",
+     "raw_options": '{"B": "Paris", "A": "Lyon"}'},
+    {"name": "map_with_blank", "raw_question_type": "choice", "expected_answer": "B",
+     "raw_options": {"A": "Lyon", "B": " ", "C": "Marseille"}},
+    {"name": "map_mixed_types", "raw_question_type": None, "expected_answer": "B",
+     "raw_options": {"A": 1, "B": True}},
+    {"name": "mixed_unreadable", "raw_question_type": None, "expected_answer": "B",
+     "raw_options": [{"label": "A", "body": "Lyon"}, None, {"label": "B", "body": "Paris"}]},
+    {"name": "unreadable_dict", "raw_question_type": None, "expected_answer": "B",
+     "raw_options": [{"label": "A", "body": "Lyon"}, {"note": "?"}, {"label": "B", "body": "Paris"}]},
+    {"name": "unreadable_nested", "raw_question_type": None, "expected_answer": "B",
+     "raw_options": [{"label": "A", "body": ["Lyon"]}, {"label": "B", "body": {"x": 1}},
+                     {"label": "B", "body": "Paris"}]},
+    {"name": "numeric_scalars", "raw_question_type": None, "expected_answer": "2",
+     "raw_options": [{"label": 1, "body": 10}, {"label": 2, "body": 2.5}]},
+    {"name": "boolean_scalars", "raw_question_type": "choice", "expected_answer": "B",
+     "raw_options": [True, False]},
+    {"name": "duplicate_labels", "raw_question_type": None, "expected_answer": "A",
+     "raw_options": [{"label": "A", "body": "Lyon"}, {"label": "A", "body": "Paris"}]},
+    {"name": "labels_not_canonical", "raw_question_type": None, "expected_answer": "C",
+     "raw_options": [{"label": "B", "body": "Lyon"}, {"label": "C", "body": "Paris"}]},
+    {"name": "duplicate_body", "raw_question_type": None, "expected_answer": "A",
+     "raw_options": [{"label": "A", "body": "Paris"}, {"label": "B", "body": " paris "}]},
+    {"name": "bare_labels_only", "raw_question_type": None, "expected_answer": "B",
+     "raw_options": ["A", "B"]},
+    {"name": "empty_body_object", "raw_question_type": None, "expected_answer": "B",
+     "raw_options": [{"label": "A", "body": ""}, {"label": "B", "body": "Paris"}]},
+    {"name": "expected_unresolved", "raw_question_type": None, "expected_answer": "D",
+     "raw_options": CAPITAL_OPTIONS},
+    {"name": "expected_matches_two_bodies", "raw_question_type": None, "expected_answer": "Paris",
+     "raw_options": [{"label": "A", "body": "Paris"}, {"label": "B", "body": "paris"}]},
+    {"name": "expected_is_blank", "raw_question_type": None, "expected_answer": " ",
+     "raw_options": CAPITAL_OPTIONS},
+    {"name": "type_short_with_options", "raw_question_type": "short", "expected_answer": "Paris",
+     "raw_options": CAPITAL_OPTIONS},
+    {"name": "type_open", "raw_question_type": " Open ", "raw_options": None, "expected_answer": "4"},
+    {"name": "type_bad", "raw_question_type": "quiz", "raw_options": None, "expected_answer": "4"},
+    {"name": "type_number", "raw_question_type": 3, "raw_options": None, "expected_answer": "4"},
+    {"name": "inferred_short", "raw_question_type": None, "raw_options": None, "expected_answer": "  4  "},
+    {"name": "empty_list", "raw_question_type": "", "raw_options": [], "expected_answer": "4"},
+    {"name": "options_not_array", "raw_question_type": "choice", "raw_options": 5, "expected_answer": "B"},
+    {"name": "options_blank_strings", "raw_question_type": None, "raw_options": ["Lyon", "  "],
+     "expected_answer": "B"},
+    {"name": "strings_intent_mismatch", "raw_question_type": None,
+     "raw_options": ["A: Lyon", "B: Paris", "A: Marseille"], "expected_answer": "B"},
+    {"name": "string_math_is_not_a_label", "raw_question_type": None,
+     "raw_options": ["x - 1 = 0", "x + 1 = 0"], "expected_answer": "x - 1 = 0"},
+    {"name": "expected_padded", "raw_question_type": None, "expected_answer": " B ",
+     "raw_options": CAPITAL_OPTIONS},
+    {"name": "expected_lowercase_body", "raw_question_type": None, "expected_answer": "paris",
+     "raw_options": CAPITAL_OPTIONS},
+    {"name": "expected_with_label_prefix", "raw_question_type": None, "expected_answer": "B: Paris",
+     "raw_options": CAPITAL_OPTIONS},
+    {"name": "expected_label_only_body", "raw_question_type": None, "expected_answer": "B",
+     "raw_options": [{"label": "A", "body": "Lyon"}, {"label": "B", "body": "Paris"}]},
+]
+
+ECHO_CASES = [
+    ("Pick the capital.\nA. Lyon\nB. Paris", {"A": "Lyon", "B": "Paris"}),
+    ("Pick the capital.\n- **A**: Lyon\n- **B**: Paris", {"A": "Lyon", "B": "Paris"}),
+    ("Pick the capital.\n(A) Lyon\n(B) Paris", {"A": "Lyon", "B": "Paris"}),
+    ("Why does 'int' fail here?\nA. int is a keyword\nB. int is a type",
+     {"A": "int is a keyword", "B": "int is a type"}),
+    ("A. Lyon\nB. Paris", {"A": "Lyon", "B": "Paris"}),
+    ("B. Paris is right. A. Lyon", {"A": "Lyon", "B": "Paris"}),
+    ("Compare Paris with Lyon.", {"A": "Lyon", "B": "Paris"}),
+    ("a: lyon b: paris", {"A": "Lyon", "B": "Paris"}),
+    ("A.Lyon B.Paris", {"A": "Lyon", "B": "Paris"}),
+    ("A.  Lyon \n B.Paris", {"A": "Lyon", "B": "Paris"}),
+    ("Q: which?\nA. Lyon\nB. Paris\nExplain.", {"A": "Lyon", "B": "Paris"}),
+    ("Options: A. Lyon and B. Paris", {"A": "Lyon", "B": "Paris"}),
+    ("A. *Lyon*\nB. Paris", {"A": "Lyon", "B": "Paris"}),
+    ("1. one\n2. two", {"1": "one", "2": "two"}),
+    ("A、Lyon\nB）Paris", {"A": "Lyon", "B": "Paris"}),
+    ("Which?\nA. x - 1 = 0\nB. x + 1 = 0", {"A": "x - 1 = 0", "B": "x + 1 = 0"}),
+    ("Pick.\nA. Paris (France)\nB. Lyon", {"A": "Paris (France)", "B": "Lyon"}),
+    ("Pick.\nB. Paris\nA. Lyon\nB. Paris again", {"A": "Lyon", "B": "Paris"}),
+    ("", {"A": "Lyon", "B": "Paris"}),
+    ("   \n  ", {"A": "Lyon", "B": "Paris"}),
+    ("A. Lyon", {"A": "Lyon"}),
+    ("A. Lyon\nB. Paris", {"A": "", "B": "Paris"}),
+    ("A. Lyon\nB. Paris", {"A": "Lyon", "B": ""}),
+    ("B. Paris alone is mentioned", {"A": "Lyon", "B": "Paris"}),
+    ("Q?\n - * A. Lyon\n - * B. Paris", {"A": "Lyon", "B": "Paris"}),
+    ("Pick:\n- A. Lyon\n- B. Paris\n--", {"A": "Lyon", "B": "Paris"}),
+    ("Pick:\n- A. Lyon\n- B. Paris  \t ", {"A": "Lyon", "B": "Paris"}),
+    ("Pick:\n**A**. Lyon\n**B**. Paris", {"A": "Lyon", "B": "Paris"}),
+    ("Pick:\n+ A）Lyon\n+ B）Paris", {"A": "Lyon", "B": "Paris"}),
+    ("A\tLyon\nB\tParis", {"A": "Lyon", "B": "Paris"}),
+    ("Why A. Lyon over B. Paris?", {"A": "Lyon", "B": "Paris"}),
+    ("Pick:\nA. Lyon\nB. Paris", {"A": "Lyon  ", "B": " Paris "}),
+    ("A. Lyon\nB. Paris\nC. Marseille", {"A": "Lyon", "B": "Paris", "C": "Marseille"}),
+    ("C. Marseille only, then A. Lyon", {"A": "Lyon", "B": "Paris", "C": "Marseille"}),
+]
+
+DIFFICULTY_INPUTS = [None, "", "easy", " Hard ", "MEDIUM", "Easy", 1, 0, True, [], {}, "hard\n", "HARD"]
+
+DUPLICATE_BODY_INPUTS = [
+    [("A", "Paris"), ("B", "paris")], [("A", "Paris"), ("B", "Paris  france")],
+    [("A", "New York"), ("B", "NewYork")], [("A", ""), ("B", "")], [("A", None), ("B", "x")],
+    [("A", 1), ("B", "1")], [("A", "Ä"), ("B", "ä")], [("A", "ß"), ("B", "ss")],
+    # The first repeated body is reported as stored, so order decides which.
+    [("B", "x"), ("A", " x "), ("C", "last")],
+    [("C", "x"), ("B", " x "), ("A", "x ")],
+]
+
+DECODE_INPUTS = [
+    '[{"label": "A", "body": "Lyon"}]', '{"A": "Lyon"}', '"text"', "5", "not json", "", "  [1, 2]  ",
+    "[{\"a\": 1},]", "{\"a\": 1} trailing", "  {broken", "[]", "{}", " [1, 2", "\t[true, null]",
+]
+
+
+class _ScriptedRNG:
+    """A random.Random stand-in whose shuffle draws from a scripted list."""
+
+    def __init__(self, draws):
+        self.draws = list(draws)
+
+    def _randbelow(self, n):
+        if not self.draws:
+            raise RuntimeError("no scripted draw left")
+        draw = self.draws.pop(0)
+        if not 0 <= draw < n:
+            raise RuntimeError(f"scripted draw {draw} is out of range for {n}")
+        return draw
+
+    def shuffle(self, seq):
+        for i in reversed(range(1, len(seq))):
+            j = self._randbelow(i + 1)
+            seq[i], seq[j] = seq[j], seq[i]
+
+
+def quiz_cases() -> dict:
+    from deeptutor.capabilities.mastery import choices, tools as mastery_tools
+
+    contracts = []
+    for entry in QUIZ_CONTRACTS:
+        case = dict(entry)
+        raw = entry["raw_options"]
+        # An option map reads in the order it was written, which a JSON
+        # object only says through this list.
+        case["raw_options_pairs"] = (
+            [[label, body] for label, body in raw.items()] if isinstance(raw, dict) else None
+        )
+        try:
+            q_type, options, expected = mastery_tools._normalize_quiz_contract(
+                entry["raw_question_type"], entry["raw_options"], entry["expected_answer"])
+            case["result"] = {"question_type": q_type, "options": options, "expected_answer": expected}
+        except Exception as exc:  # noqa: BLE001
+            case.update(_error(exc))
+        try:
+            case["read"] = mastery_tools._read_choice_options(entry["raw_options"])
+        except Exception as exc:  # noqa: BLE001
+            case["read_error"] = _error(exc)
+        case["objects"] = None if isinstance(raw, str) else choices.read_option_objects(raw)
+        contracts.append(case)
+
+    echoes = [
+        {"question": question, "options": options,
+         "result": list(choices.strip_echoed_options(question, options))}
+        for question, options in ECHO_CASES
+    ]
+    difficulties = []
+    for value in DIFFICULTY_INPUTS:
+        try:
+            difficulties.append({"value": value, "result": mastery_tools._normalize_difficulty(value)})
+        except Exception as exc:  # noqa: BLE001
+            difficulties.append({"value": value, **_error(exc)})
+    duplicates = []
+    for options in DUPLICATE_BODY_INPUTS:
+        try:
+            duplicates.append({"options": options, "result": mastery_tools._duplicate_option_body(dict(options))})
+        except Exception as exc:  # noqa: BLE001
+            duplicates.append({"options": options, **_error(exc)})
+    decoded = []
+    for text in DECODE_INPUTS:
+        try:
+            decoded.append({"text": text, "result": mastery_tools._decode_json_options(text)})
+        except Exception as exc:  # noqa: BLE001
+            decoded.append({"text": text, **_error(exc)})
+    labelled = choices.labelled_options([
+        {"label": "", "body": "one"}, {"label": "C", "body": "two"}, {"label": "", "body": "three"},
+    ])
+
+    shuffles = []
+    for name, options, expected, draws in [
+        ("two_swap", [{"label": "A", "body": "one"}, {"label": "B", "body": "two"}], "A", [0]),
+        ("two_keep", [{"label": "A", "body": "one"}, {"label": "B", "body": "two"}], "B", [1]),
+        ("four", [{"label": "A", "body": "one"}, {"label": "B", "body": "two"},
+                  {"label": "C", "body": "three"}, {"label": "D", "body": "four"}], "C", [2, 0, 1]),
+        ("four_identity", [{"label": "A", "body": "one"}, {"label": "B", "body": "two"},
+                           {"label": "C", "body": "three"}, {"label": "D", "body": "four"}], "A", [2, 1, 0]),
+        ("single", [{"label": "A", "body": "one"}], "A", []),
+        ("empty", [], "", []),
+    ]:
+        shuffled, new_expected = mastery_tools._shuffle_choice_options(
+            options, expected, _ScriptedRNG(draws))
+        shuffles.append({"name": name, "options": options, "expected": expected, "draws": draws,
+                         "result": shuffled, "new_expected": new_expected})
+    return {
+        **header("quiz"),
+        "contracts": contracts,
+        "echoes": echoes,
+        "difficulties": difficulties,
+        "duplicates": duplicates,
+        "decoded": decoded,
+        "labelled": labelled,
+        "shuffles": shuffles,
+    }
+
+
+# ── a path in a throwaway store ─────────────────────────────────────────────
+
+
+class _LearningHarness:
+    """The upstream service over a temporary store, on the fixture clock."""
+
+    def __init__(self, root, path_id, name="Demo path"):
+        from deeptutor.learning.storage import LearningStore
+
+        self.path_id = path_id
+        self.service = LearningService.__new__(LearningService)
+        self.service._store = LearningStore(root=root)
+        progress = _progress_fixture()
+        progress.book_id = path_id
+        progress.name = name
+        self.service.init_modules(progress, progress.modules)
+        self.service.save(progress)
+
+    def pose(self, question_fields, session_id, turn_id):
+        """Register a question and put it on the learner's card."""
+        question = PendingQuestion(created_at=_MOMENT["now"], **question_fields)
+        _, interaction, _ = self.service.register_question(
+            self.path_id, question, session_id=session_id, turn_id=turn_id)
+        self.service.mark_question_awaiting(
+            self.path_id, interaction_id=interaction.interaction_id,
+            session_id=session_id, turn_id=turn_id)
+        return interaction
+
+    def grade(self, answer, session_id, turn_id):
+        from deeptutor.learning.review_strategy import scheduler_for_path
+
+        return self.service.grade_interaction(
+            self.path_id, answer=answer, scheduler=scheduler_for_path(self.service.store, self.path_id),
+            session_id=session_id, turn_id=turn_id)
+
+
+POSED = {
+    "sum": {"question_id": "q-sum", "knowledge_point_id": "kp_mem", "module_id": "m1",
+            "prompt": "What is 2 + 2?", "question_type": "short", "expected_answer": "4",
+            "explanation": "Two and two make four."},
+    "carry": {"question_id": "q-carry", "knowledge_point_id": "kp_mem", "module_id": "m1",
+              "prompt": "Why do we carry?", "question_type": "open",
+              "expected_answer": "Because a column holds at most nine."},
+    "capital": {"question_id": "q-capital", "knowledge_point_id": "kp_mem", "module_id": "m1",
+                "prompt": "Pick the capital.", "question_type": "choice", "expected_answer": "B",
+                "explanation": "Paris is the capital.",
+                "options": [{"label": "A", "body": "Lyon"}, {"label": "B", "body": "Paris"}]},
+    "idea": {"question_id": "q-idea", "knowledge_point_id": "kp_con", "module_id": "m1",
+             "prompt": "What is an idea?", "question_type": "open", "expected_answer": "A concept."},
+    "design": {"question_id": "q-design", "knowledge_point_id": "kp_des", "module_id": "m2",
+               "prompt": "Design a form.", "question_type": "open", "expected_answer": "A form design."},
+    "steps": {"question_id": "q-steps", "knowledge_point_id": "kp_proc", "module_id": "m2",
+              "prompt": "List the steps.", "question_type": "short", "expected_answer": "plan, do, check"},
+}
+
+
+# ── mastery_status payload and its per-turn snapshot ────────────────────────
+
+# What WeKnora does not have: the learner profile and visual practice.
+PROFILE_KEYS = ("learner_profile", "intake_needed", "intake_instruction", "visual_requirements")
+
+
+def _without_profile(payload):
+    return {key: value for key, value in payload.items() if key not in PROFILE_KEYS}
+
+
+def _progress_dump(path_id, progress):
+    """The path state without the empty containers a fresh path holds anyway.
+
+    Scalars stay, timestamps included: a document that dropped them could not
+    be loaded back as the same path.
+    """
+    fresh = LearningProgress(book_id=path_id).model_dump(mode="json")
+    return {
+        key: value for key, value in progress.model_dump(mode="json").items()
+        if not isinstance(value, (dict, list)) or value != fresh.get(key)
+    }
+
+
+def status_cases() -> dict:
+    import asyncio
+    import tempfile
+
+    from deeptutor.capabilities.mastery import snapshot, tools as mastery_tools
+
+    def awaiting(harness):
+        harness.pose(POSED["sum"], "s1", "t1")
+
+    def answered(harness):
+        harness.pose(POSED["sum"], "s1", "t1")
+        harness.service.record_question_answer(harness.path_id, "four", session_id="s1", turn_id="t2")
+
+    def graded_wrong(harness):
+        harness.pose(POSED["capital"], "s1", "t1")
+        harness.grade("A", "s1", "t2")
+
+    def rich(harness):
+        # Two right answers, the first old enough for its review to be due.
+        for index, when in enumerate((NOW - 3 * DAY, NOW - DAY)):
+            with _FixedClock(when):
+                harness.pose(dict(POSED["sum"], question_id=f"r{index}"), "s1", f"t{index}")
+                harness.grade("4", "s1", f"t{index}")
+        harness.service.record_qualitative_for_path(
+            harness.path_id, "kp_con", passed=True,
+            evidence="You carry when a column overflows.", session_id="s1", turn_id="t9")
+        harness.pose(POSED["steps"], "s1", "t10")
+        harness.grade("plan, check", "s1", "t10")
+        harness.service.defer_objective(harness.path_id, "kp_proc", note="later",
+                                        session_id="s1", turn_id="t11")
+
+    scripts = [
+        ("fresh", None, "", False, ""),
+        ("awaiting_same_session", awaiting, "s1", False, ""),
+        ("awaiting_other_session", awaiting, "s2", False, ""),
+        ("awaiting_without_session", awaiting, "", False, ""),
+        ("answered", answered, "s1", False, ""),
+        ("graded_wrong", graded_wrong, "s1", False, ""),
+        ("graded_wrong_brief", graded_wrong, "s1", True, ""),
+        ("rich_full", rich, "s1", False, ""),
+        ("rich_brief", rich, "s1", True, ""),
+        ("rich_brief_focus", rich, "s1", True, "kp_des"),
+    ]
+    cases = []
+    tool = mastery_tools.MasteryStatusTool()
+    factory = mastery_tools._new_service
+    # Interaction ids are unique across a store, so every case gets its own.
+    with _FixedClock(NOW):
+        for name, prepare, session_id, brief, focus_id in scripts:
+            with tempfile.TemporaryDirectory() as tmp:
+                harness = _LearningHarness(tmp, f"st-{name}")
+                if prepare is not None:
+                    prepare(harness)
+                mastery_tools._new_service = lambda: harness.service
+                result = asyncio.run(tool.execute(
+                    _mastery_path_id=harness.path_id, _session_id=session_id, _working_brief=False))
+                payload = json.loads(result.content)
+                progress = harness.service.store.load(harness.path_id)
+                working = tool._working_brief(_plain(payload), progress, focus_id)
+                stripped = _plain(_without_profile(payload))
+                working = _plain(_without_profile(working))
+                active = harness.service.store.get_active_interaction(harness.path_id)
+                cases.append({
+                    "name": name,
+                    "session_id": session_id,
+                    "focus_id": focus_id,
+                    "identity": {key: stripped[key] for key in ("path_id", "path_name", "goal", "sources")},
+                    "progress": _plain(_progress_dump(harness.path_id, progress)),
+                    "active": active.model_dump(mode="json") if active is not None else None,
+                    "payload": stripped,
+                    "compact": snapshot.compact_status(stripped),
+                    "working_brief": working,
+                    "brief_compact": snapshot.compact_status(working),
+                    # The two compactors WeKnora's snapshot reaches, on the two
+                    # shapes that differ: an untouched path and a worked one.
+                    "compact_fields": {
+                        field: snapshot.compact_field(field, payload[field])
+                        for field in ("map", "learning_stages")
+                        if field in payload and name in ("fresh", "rich_full")
+                    },
+                })
+    mastery_tools._new_service = factory
+    return {**header("status"), "now": NOW, "cases": cases}
+
+
+# ── question lifecycle: register, answer, grade, abandon, defer, assess ─────
+
+
+def _step(op, **fields):
+    return {"op": op, **fields}
+
+
+def _grade(text, judge, **fields):
+    return _step("grade", text=text, judge=judge, **fields)
+
+
+def lifecycle_scripts(path_id):
+    """The scripts, as data: the fixture stores them with the ids filled in."""
+    def reg(name, session_id="", turn_id="", **fields):
+        return _step("register", question=name, session_id=session_id, turn_id=turn_id, **fields)
+
+    def resume(session_id="", turn_id=""):
+        return _step("register", question=None, pending_action="resume", resume_question_id="q-sum",
+                     session_id=session_id, turn_id=turn_id)
+
+    def mark(session_id="", turn_id="", **fields):
+        return _step("mark", session_id=session_id, turn_id=turn_id, **fields)
+
+    def answer(text, session_id="", turn_id="", **fields):
+        return _step("answer", text=text, session_id=session_id, turn_id=turn_id, **fields)
+
+    def direct(text, session_id="", turn_id="", **fields):
+        return _step("grade_direct", text=text, session_id=session_id, turn_id=turn_id, **fields)
+
+    def tool(name, judge=None, rng=None, **kwargs):
+        step = _step("tool", tool=name, kwargs={"_mastery_path_id": path_id, **kwargs})
+        if judge is not None:
+            step["judge"] = judge
+        if rng is not None:
+            step["rng"] = rng
+        return step
+
+    def assess(kp_id, message, turn_id, judge=None):
+        return tool("mastery_assess", judge=judge, _session_id="s1", _turn_id=turn_id,
+                    knowledge_point_id=kp_id, _learner_message=message)
+
+    capital = {"A": "Lyon", "B": "Paris"}
+    unavailable = "Assessment is unavailable; retry. No grade was saved."
+    return [
+        ("register_retry_and_block", [
+            reg("sum", "s1", "t1"),
+            reg("sum", "s1", "t1"),
+            mark("s1", "t1"),
+            reg("sum", "s1", "t2"),
+            reg("carry", "s1", "t3"),
+        ]),
+        ("register_other_session_archives", [
+            reg("sum", "s1", "t1"),
+            mark("s1", "t1"),
+            reg("carry", "s2", "t1"),
+            mark("s2", "t1"),
+        ]),
+        ("register_action_and_resume_errors", [
+            reg("sum", "s1", "t1", pending_action="bogus"),
+            reg("sum", "s1", "t1", resume_question_id="q-sum"),
+            resume(),
+            reg("sum", pending_action="resume", resume_question_id="q-sum"),
+            reg("sum", pending_action="resume", resume_question_id=""),
+            reg("sum", "s1", "t1"),
+            _step("abandon"),
+            resume("s1", "t2"),
+            mark("s1", "t2"),
+            resume("s1", "t3"),
+            reg("sum", "s1", "t4", replace_question_id="q-sum"),
+            reg("sum", "s1", "t4", pending_action="replace", replace_question_id="q-sum"),
+        ]),
+        ("register_over_answered_needs_grading", [
+            reg("sum", "s1", "t1"),
+            mark("s1", "t1"),
+            answer("4", "s1", "t2"),
+            reg("carry", "s1", "t3"),
+        ]),
+        ("mark_and_answer_errors", [
+            mark("s1", "t1"),
+            reg("sum", "s1", "t1"),
+            mark("s1", "t1", question_id="nope"),
+            answer("4", "s1", "t1", question_id="nope"),
+            answer("", "s1", "t1"),
+            answer("4", "s1", "t1"),
+            answer("5", "s1", "t2"),
+            mark("s1", "t2"),
+        ]),
+        ("grade_exact_correct_and_replay", [
+            reg("sum", "s1", "t1"),
+            mark("s1", "t1"),
+            answer("4", "s1", "t2"),
+            direct("4", "s1", "t2"),
+            direct("4", "s1", "t3"),
+            direct("4", "s1", "t3", question_id="nope"),
+        ]),
+        ("grade_wrong_then_right_next_day", [
+            reg("sum", "s1", "t1"),
+            mark("s1", "t1"),
+            direct("five", "s1", "t2"),
+            _step("clock", now=NOW + DAY),
+            reg("sum", "s1", "t3"),
+            mark("s1", "t3"),
+            direct("4", "s1", "t3"),
+        ]),
+        ("grade_semantic_partial", [
+            reg("carry", "s1", "t1"),
+            mark("s1", "t1"),
+            answer("because columns overflow", "s1", "t2"),
+            _grade("because columns overflow",
+                   [_verdict_row("q-carry", "partial", 0.9, "Half of it.", missing=" the nine limit ")],
+                   session_id="s1", turn_id="t2"),
+        ]),
+        ("grade_semantic_ungraded_then_correct", [
+            reg("carry", "s1", "t1"),
+            mark("s1", "t1"),
+            _grade("hmm", [_verdict_row("q-carry", "ungraded", 0.4, "Unclear.")],
+                   session_id="s1", turn_id="t2"),
+            answer("because columns overflow", "s1", "t3"),
+            _grade("because columns overflow", [_verdict_row("q-carry", "correct", 0.92, "Sound.")],
+                   session_id="s1", turn_id="t3"),
+        ]),
+        ("grade_semantic_unavailable", [
+            reg("carry", "s1", "t1"),
+            mark("s1", "t1"),
+            answer("because columns overflow", "s1", "t2"),
+            _step("grade", text="because columns overflow", judge_error=unavailable,
+                  session_id="s1", turn_id="t2"),
+            _grade("because columns overflow", [_verdict_row("q-carry", "correct", 0.92, "Sound.")],
+                   session_id="s1", turn_id="t3"),
+        ]),
+        ("grade_answer_too_long", [
+            reg("carry", "s1", "t1"),
+            mark("s1", "t1"),
+            _grade("x" * 10001, [], session_id="s1", turn_id="t2"),
+        ]),
+        ("grade_choice_unreadable_then_graded", [
+            reg("capital", "s1", "t1"),
+            mark("s1", "t1"),
+            answer("the second one I think", "s1", "t2"),
+            _grade("the second one I think", [], answer_for_grading="", expected_answer="B",
+                   resolved_choice_options=capital, session_id="s1", turn_id="t2"),
+            answer("B", "s1", "t3"),
+            _grade("B", [], answer_for_grading="B", expected_answer="B",
+                   resolved_choice_options=capital, session_id="s1", turn_id="t3"),
+        ]),
+        ("grade_unknown_question", [
+            direct("4", "s1", "t1", question_id="nope"),
+            direct("4", "s1", "t1"),
+        ]),
+        ("defer_flows", [
+            _step("defer", session_id="s1", turn_id="t1"),
+            _step("defer", kp_id="zz", session_id="s1", turn_id="t1"),
+            _step("defer", kp_id="kp_des", note="  later  ", session_id="s1", turn_id="t2"),
+            reg("design", "s1", "t3"),
+            _step("defer", kp_id=" kp_des ", note="stuck", session_id="s1", turn_id="t4"),
+            reg("sum", "s1", "t5"),
+            mark("s1", "t5"),
+            _step("defer", session_id="s1", turn_id="t6"),
+            _step("mastery", kp_id="kp_mem", level=0.95),
+            _step("defer", kp_id="kp_mem", session_id="s1", turn_id="t7"),
+        ]),
+        ("legacy_pending_question", [
+            _step("set_pending", question="sum"),
+            mark("s1", "t1"),
+            direct("4", "s1", "t2"),
+        ]),
+        ("tool_quiz_status_grade", [
+            tool("mastery_status", _session_id="s1"),
+            tool("mastery_quiz", rng=[1], _session_id="s1", _turn_id="t1",
+                 knowledge_point_id="kp_mem", question="Pick the capital.\nA. Lyon\nB. Paris",
+                 expected_answer="Paris", question_type="choice", options=CAPITAL_OPTIONS[:2],
+                 explanation="Paris is the capital.", difficulty=" Hard "),
+            tool("mastery_quiz", _session_id="s1", _turn_id="t2",
+                 knowledge_point_id="kp_mem", question="Another?", expected_answer="x"),
+            tool("mastery_status", _session_id="s1"),
+            tool("mastery_grade", _session_id="s1", _turn_id="t2", _learner_message="the second one"),
+            tool("mastery_grade", _session_id="s1", _turn_id="t3", _learner_message="B"),
+            tool("mastery_grade", _session_id="s1", _turn_id="t4", _learner_message="B"),
+            tool("mastery_skip_question", _session_id="s1"),
+            tool("mastery_defer_objective", _session_id="s1", knowledge_point_id="nope"),
+            tool("mastery_status", _session_id="s1"),
+        ]),
+        ("tool_quiz_open_semantic", [
+            # The quiz tool draws the question id, so the judge rows say "*" and
+            # the runner fills in the id of the question that was posed.
+            tool("mastery_quiz", rng=[], _session_id="s1", _turn_id="t1",
+                 knowledge_point_id="kp_con", question="What is an idea?", expected_answer="A concept.",
+                 question_type="open", difficulty="medium"),
+            tool("mastery_status", _session_id="s1"),
+            tool("mastery_grade", judge=[_verdict_row("*", "ungraded", 0.5, "Too vague.")],
+                 _session_id="s1", _turn_id="t2", _learner_message="a thought"),
+            tool("mastery_grade", judge=[_verdict_row("*", "correct", 0.9, "Sound.")],
+                 _session_id="s1", _turn_id="t3", _learner_message="an abstract concept"),
+        ]),
+        ("tool_assess", [
+            assess("kp_mem", "I know it", "t1"),
+            assess("zz", "I know it", "t1"),
+            assess("kp_con", "  ", "t1"),
+            assess("kp_con", "a thing you think", "t2", [_verdict_row(
+                "kp_con", "partial", 0.9, "Half.", missing="abstraction",
+                reference_answer="An idea is an abstract concept.")]),
+            _step("clock", now=NOW + 3600),
+            assess("kp_con", "something abstract", "t3", [_verdict_row(
+                "kp_con", "correct", 0.95, "Sound.",
+                reference_answer="An idea is an abstract concept.")]),
+            assess("kp_con", "anything", "t3"),
+            assess("kp_des", "a form", "t4", [_verdict_row("kp_des", "ungraded", 0.3, "Unclear.")]),
+            assess("kp_des", "a form with fields", "t5",
+                   [_verdict_row("kp_des", "partial", 0.88, "Half.", missing="validation")]),
+            _step("clock", now=NOW + 26 * 3600),
+            assess("kp_des", "validation rules", "t6",
+                   [_verdict_row("kp_des", "partial", 0.88, "Still half.", missing="layout")]),
+        ]),
+    ]
+
+
+def lifecycle_cases() -> dict:
+    import asyncio
+    import tempfile
+
+    from deeptutor.capabilities.mastery import tools as mastery_tools
+    from deeptutor.core.assessment import Verdict
+    from deeptutor.learning import semantic_assessment as semantic
+    from deeptutor.learning.review_strategy import scheduler_for_path
+
+    tools = {tool.get_definition().name: tool for tool in (
+        mastery_tools.MasteryQuizTool(), mastery_tools.MasteryGradeTool(),
+        mastery_tools.MasteryAssessTool(), mastery_tools.MasterySkipQuestionTool(),
+        mastery_tools.MasteryDeferObjectiveTool(), mastery_tools.MasteryStatusTool(),
+    )}
+
+    def scripted_judge(rows):
+        async def judge(config, items):
+            verdicts = {}
+            for item in items:
+                spec = next((row for row in rows if row["question_id"] == item["question_id"]), None)
+                if spec is not None:
+                    verdicts[item["question_id"]] = Verdict(
+                        **{key: value for key, value in spec.items() if key != "question_id"})
+            return verdicts
+        return judge
+
+    def failing_judge(message):
+        async def judge(config, items):
+            raise semantic.AssessmentUnavailable(message)
+        return judge
+
+    async def no_side_write(**kwargs):
+        return None
+
+    def outcome(interaction, replayed):
+        return {"replayed": replayed, "status": interaction.status.value,
+                "result": interaction.result}
+
+    def run(harness, step):
+        service, path_id = harness.service, harness.path_id
+        session_id, turn_id = step.get("session_id", ""), step.get("turn_id", "")
+        op = step["op"]
+        scheduler = lambda: scheduler_for_path(service.store, path_id)  # noqa: E731
+        if op == "clock":
+            _MOMENT["now"] = step["now"]
+            return {"now": step["now"]}
+        if op == "tool":
+            if "rng" in step:
+                mastery_tools.random = _types.SimpleNamespace(
+                    Random=lambda: _ScriptedRNG(step["rng"]))
+            if "judge" in step:
+                semantic.judge_answers = scripted_judge(step["judge"])
+            elif "judge_error" in step:
+                semantic.judge_answers = failing_judge(step["judge_error"])
+            result = asyncio.run(tools[step["tool"]].execute(**step["kwargs"]))
+            # A structured result's content is that structure as JSON text.
+            return {"success": result.success, "metadata": _plain(result.metadata),
+                    **({} if result.metadata is not None else {"content": result.content})}
+        if op == "register":
+            question = step["question"]
+            question = PendingQuestion(**question) if question else None
+            _, interaction, created = service.register_question(
+                path_id, question, pending_action=step.get("pending_action", "retain"),
+                replace_question_id=step.get("replace_question_id", ""),
+                resume_question_id=step.get("resume_question_id", ""),
+                session_id=session_id, turn_id=turn_id)
+            return {"created": created, "interaction_id": interaction.interaction_id,
+                    "status": interaction.status.value}
+        if op in ("mark", "answer"):
+            if op == "mark":
+                interaction = service.mark_question_awaiting(
+                    path_id, interaction_id=step.get("question_id", ""),
+                    session_id=session_id, turn_id=turn_id)
+            else:
+                interaction = service.record_question_answer(
+                    path_id, step.get("text", ""), interaction_id=step.get("question_id", ""),
+                    session_id=session_id, turn_id=turn_id)
+            return ({"interaction_id": interaction.interaction_id, "status": interaction.status.value}
+                    if interaction is not None else {"interaction_id": None, "status": None})
+        if op in ("grade", "grade_direct"):
+            kwargs = dict(
+                answer=step.get("text", ""), question_id=step.get("question_id", ""),
+                answer_for_grading=step.get("answer_for_grading"),
+                expected_answer=step.get("expected_answer"),
+                resolved_choice_options=step.get("resolved_choice_options"),
+                scheduler=scheduler(), session_id=session_id, turn_id=turn_id)
+            if op == "grade":
+                if "judge" in step:
+                    semantic.judge_answers = scripted_judge(step["judge"])
+                elif "judge_error" in step:
+                    semantic.judge_answers = failing_judge(step["judge_error"])
+                _, interaction, replayed = asyncio.run(
+                    service.grade_interaction_semantic(path_id, **kwargs))
+            else:
+                _, interaction, replayed = service.grade_interaction(path_id, **kwargs)
+            return outcome(interaction, replayed)
+        if op == "assess":
+            _, receipt = asyncio.run(service.assess_qualitative_semantic(
+                path_id, step["kp_id"], learner_answer=step.get("text", ""), scheduler=scheduler(),
+                session_id=session_id, turn_id=turn_id))
+            return {"receipt": receipt}
+        if op == "abandon":
+            _, skipped = service.abandon_active_question(path_id)
+            return {"skipped": skipped}
+        if op == "defer":
+            _, details = service.defer_objective(
+                path_id, step.get("kp_id", ""), note=step.get("note", ""),
+                session_id=session_id, turn_id=turn_id)
+            return {"details": details}
+        if op == "set_pending":
+            # The legacy route; set_pending_question saves by itself.
+            progress = service.store.load(path_id)
+            service.set_pending_question(progress, PendingQuestion(**step["question"]))
+            return {"version": progress.version}
+        if op == "mastery":
+            progress = service.store.load(path_id)
+            service.update_mastery(progress, step["kp_id"], step["level"])
+            service.save(progress)
+            return {"version": progress.version}
+        raise ValueError(f"unknown lifecycle op {op!r}")
+
+    def progress_dump(progress):
+        return _progress_dump(harness.path_id, progress)
+
+    def snapshot(harness, seen_events):
+        """What the step changed: new events, and the state unless it did not move."""
+        store, path_id = harness.service.store, harness.path_id
+        progress = store.load(path_id)
+        events = store.list_events(path_id)
+        pending = {}
+        for kp_id in ("kp_mem", "kp_con", "kp_proc", "kp_des"):
+            for session_id in ("s1", "s2"):
+                latest = next(
+                    (event for event in reversed(events)
+                     if event.event_type == "qualitative.clarification_requested"
+                     and event.payload.get("knowledge_point_id") == kp_id
+                     and event.session_id == session_id),
+                    None)
+                if latest is None:
+                    continue
+                pending[f"{kp_id}@{session_id}"] = {
+                    "explanation": store.mutate(
+                        path_id,
+                        lambda tx, kp=kp_id, sid=session_id: tx.pending_explanation(
+                            kp, session_id=sid, turn_id=""),
+                    )[1],
+                    "base": store.mutate(
+                        path_id,
+                        lambda tx, kp=kp_id, sid=session_id, turn=latest.turn_id: tx.pending_explanation(
+                            kp, session_id=sid, turn_id=turn),
+                    )[1],
+                }
+        state = {
+            "progress": (None if progress is None else _plain(progress_dump(progress))),
+            "interactions": [item.model_dump(mode="json")
+                             for item in store.list_interactions(path_id)],
+            "pending_explanations": pending,
+        }
+        new_events = [{"revision": event.revision, "event_type": event.event_type,
+                       "payload": event.payload, "session_id": event.session_id,
+                       "turn_id": event.turn_id} for event in events[seen_events:]]
+        return state, new_events, len(events)
+
+    saved = (mastery_tools._new_service, mastery_tools.random,
+             mastery_tools._sync_mastery_attempt_to_question_bank,
+             mastery_tools._sync_qualitative_to_question_bank, semantic.judge_answers)
+    cases = []
+    try:
+        with _FixedClock(NOW):
+            for name, script in lifecycle_scripts("__PATH__"):
+                # Interaction ids are unique across a store: one store per script.
+                with tempfile.TemporaryDirectory() as tmp:
+                    path_id = f"lc-{name}"
+                    _MOMENT["now"] = NOW
+                    harness = _LearningHarness(tmp, path_id)
+                    mastery_tools._new_service = lambda: harness.service
+                    mastery_tools._sync_mastery_attempt_to_question_bank = no_side_write
+                    mastery_tools._sync_qualitative_to_question_bank = no_side_write
+                    mastery_tools.random = _types.SimpleNamespace(Random=lambda: _ScriptedRNG([]))
+                    initial, _, seen = snapshot(harness, 0)
+                    steps = []
+                    previous = initial
+                    for step in script:
+                        step = json.loads(json.dumps(step).replace('"__PATH__"', json.dumps(path_id)))
+                        # The question as the model's default factory stamped it.
+                        if step["op"] in ("register", "set_pending") and step.get("question"):
+                            step["question"] = PendingQuestion(
+                                **POSED[step["question"]]).model_dump(mode="json")
+                        for row in step.get("judge", []):
+                            if row["question_id"] == "*":
+                                active = harness.service.store.get_active_interaction(harness.path_id)
+                                row["question_id"] = active.question.question_id
+                        try:
+                            result = run(harness, step)
+                        except Exception as exc:  # noqa: BLE001
+                            result = _error(exc)
+                        state, events, seen = snapshot(harness, seen)
+                        # A step that moved nothing says so rather than
+                        # repeating the state it left untouched.
+                        unchanged = state == previous
+                        previous = state
+                        steps.append({"step": step, "result": result, "events": events,
+                                      **({} if unchanged else {"state": state})})
+                    cases.append({"name": name, "path_id": path_id, "initial": initial, "steps": steps})
+    finally:
+        (
+            mastery_tools._new_service,
+            mastery_tools.random,
+            mastery_tools._sync_mastery_attempt_to_question_bank,
+            mastery_tools._sync_qualitative_to_question_bank,
+            semantic.judge_answers,
+        ) = saved
+    return {**header("lifecycle"), "now": NOW, "cases": cases}
+
+
+# ── outline: materialize a route, validate the objective graph ──────────────
+
+OUTLINE_RAW = {
+    "simple": [{"name": "Basics", "knowledge_points": [
+        {"name": "Counting", "type": "memory"}, {"name": "Adding", "type": "procedure"}]}],
+    "missing_name": [{"knowledge_points": [{"name": "Counting", "type": "memory"}]}],
+    "short_name": [{"name": "Basics", "knowledge_points": [{"name": "A", "type": "memory"}]}],
+    "bad_type": [{"name": "Basics", "knowledge_points": [{"name": "Counting", "type": "quiz"}]}],
+    "not_object": ["Basics", {"name": "Real", "knowledge_points": [{"name": "Counting", "type": "memory"}]}],
+    "point_not_object": [{"name": "Basics", "knowledge_points": [
+        "Counting", {"name": "Real", "type": "memory"}]}],
+    "no_points": [{"name": "Empty", "knowledge_points": []}],
+    "points_not_list": [{"name": "Odd", "knowledge_points": "Counting"}],
+    "long_names": [{"name": "N" * 250, "objective": "O" * 400,
+                    "knowledge_points": [{"name": "K" * 250, "type": " MEMORY "}]}],
+    "objective_keys": [
+        {"name": "A", "objective": "  First  ", "knowledge_points": [{"name": "One", "type": "memory"}]},
+        {"name": "B", "goal": "Second", "knowledge_points": [{"name": "Two", "type": "memory"}]},
+        {"name": "C", "purpose": "Third", "summary": "Not this", "knowledge_points": [
+            {"name": "Three", "type": "memory"}]},
+        {"name": "D", "objective": "", "description": "Fourth", "knowledge_points": [
+            {"name": "Four", "type": "memory"}]},
+        {"name": "E", "objective": "   ", "knowledge_points": [{"name": "Five", "type": "memory"}]},
+        {"name": "F", "objective": 12, "knowledge_points": [{"name": "Six", "type": "memory"}]},
+    ],
+    "many": [{"name": f"M{i}", "knowledge_points": [{"name": f"P{i}", "type": "memory"}]}
+             for i in range(10)],
+    "many_points": [{"name": "Wide", "knowledge_points": [
+        {"name": f"P{i}", "type": "memory"} for i in range(9)]}],
+    "with_ids": [{"id": "old_m", "name": "Renamed", "knowledge_points": [
+        {"id": "old_kp", "name": "Renamed too", "type": "memory"},
+        {"id": "old_kp", "name": "Dup", "type": "memory"},
+        {"id": "gone", "name": "New", "type": "concept"}]}],
+    "repeated_ids": [
+        {"id": "old_m", "name": "First", "knowledge_points": [{"id": "old_kp", "name": "One", "type": "memory"}]},
+        {"id": "old_m", "name": "Second", "knowledge_points": [
+            {"id": "old_kp", "name": "Two", "type": "memory"},
+            {"id": "other_kp", "name": "Three", "type": "memory"}]},
+    ],
+    "type_variants": [{"name": "Types", "knowledge_points": [
+        {"name": "One", "type": "Memory"}, {"name": "Two", "type": "PROCEDURE"},
+        {"name": "Three", "type": " design "}, {"name": "Four", "type": None},
+        {"name": "Five", "type": 5}, {"name": "Six"}, {"name": "Seven", "type": "skill"}]}],
+    "name_variants": [
+        {"name": "  Padded  ", "knowledge_points": [{"name": "  Spaced name  ", "type": "memory"}]},
+        {"name": 12, "knowledge_points": [{"name": "Numeric", "type": "memory"}]},
+        {"name": None, "knowledge_points": [{"name": "Null name", "type": "memory"}]},
+        {"name": "x", "knowledge_points": [
+            {"name": "Y", "type": "memory"},
+            {"name": "  ", "type": "memory"},
+            {"name": 42, "type": "memory"},
+            {"name": "Real one", "type": "memory", "id": "  "},
+        ]},
+    ],
+    "all_bad": [{"name": "A", "knowledge_points": []}, "junk"],
+    "unicode_names": [{"name": "基础", "knowledge_points": [
+        {"name": "计数", "type": "memory"}, {"name": "é", "type": "memory"},
+        {"name": "😀x", "type": "memory"}]}],
+}
+
+
+def outline_cases() -> dict:
+    from deeptutor.learning import objective_relations, topic_generation
+
+    variants = [
+        ("default", {}),
+        ("tracked_empty", {"existing_module_ids": set(), "existing_objective_ids": set()}),
+        ("existing", {"existing_module_ids": {"old_m"}, "existing_objective_ids": {"old_kp", "gone"},
+                      "existing_objective_counts": {"old_m": 9}}),
+        ("limit_2", {"module_limit": 2}),
+        ("limit_25", {"module_limit": 25}),
+        ("limit_negative", {"module_limit": -3}),
+    ]
+    # The default and the tracked-ids route apply to every raw outline; the
+    # limits only change what fits, so they are sampled on two.
+    wide = {"simple", "many"}
+    new_ids = []
+    allocate = topic_generation._new_entity_id
+
+    def recording(prefix, reserved):
+        value = allocate(prefix, reserved)
+        new_ids.append(value)
+        return value
+
+    # New entity ids keep the first twelve hex digits of a uuid4, and the
+    # counter shim leaves those at zero: a second allocation under the same
+    # prefix would spin on a candidate that is already reserved. For this
+    # builder the counter sits in the digits that are kept.
+    sequence = _itertools.count(1)
+    topic_generation._new_entity_id = recording
+    _uuid.uuid4 = lambda: _uuid.UUID(int=next(sequence) << 80)
+    cases = []
+    try:
+        for name, raw in OUTLINE_RAW.items():
+            for variant, options in variants:
+                if name not in wide and variant not in ("default", "existing"):
+                    continue
+                if name in wide and variant == "existing":
+                    continue
+                for strict in (False, True):
+                    discarded = []
+                    new_ids.clear()
+                    case = {"name": f"{name}/{variant}/{'strict' if strict else 'draft'}",
+                            "raw": raw, "strict": strict, "module_limit": options.get("module_limit")}
+                    for key in ("existing_module_ids", "existing_objective_ids"):
+                        case[key] = sorted(options[key]) if key in options else None
+                    case["existing_objective_counts"] = options.get("existing_objective_counts")
+                    try:
+                        modules = topic_generation.materialize_modules(
+                            "draft", _plain(raw), strict=strict, discarded_modules=discarded, **options)
+                        case["modules"] = [module.model_dump(mode="json") for module in modules]
+                    except Exception as exc:  # noqa: BLE001
+                        case.update(_error(exc))
+                    # Ids are drawn before a route is found unusable too.
+                    case["discarded"] = list(discarded)
+                    case["new_ids"] = list(new_ids)
+                    cases.append(case)
+    finally:
+        topic_generation._new_entity_id = allocate
+        _uuid.uuid4 = _fixed_uuid4
+
+    def module(module_id, name, points):
+        return LearningModule(id=module_id, name=name, order=0, knowledge_points=[
+            KnowledgePoint(id=kp_id, name=kp_name, type=KnowledgeType.CONCEPT, module_id=module_id,
+                           prerequisite_ids=list(prerequisites), topic_source_ids=list(sources))
+            for kp_id, kp_name, prerequisites, sources in points])
+
+    def source(source_id, kind="knowledge_base"):
+        from deeptutor.learning.models import TopicSource, TopicSourceKind
+
+        return TopicSource(id=source_id, kind=TopicSourceKind(kind), label=source_id)
+
+    relation_scripts = [
+        ("clean", [module("m1", "One", [("a", "A", [], ["s1"]), ("b", "B", ["a"], [])])],
+         [source("s1"), source("goal", "goal")]),
+        ("normalized_refs", [module("m1", "One", [
+            ("b", "B", [" a ", "a", "", " b ", "b"], [" s1 ", "s1", ""]),
+            ("a", "A", [], [])])], [source("s1")]),
+        ("unknown_source", [module("m1", "One", [("a", "A", [], ["nope"])])], [source("s1")]),
+        ("goal_is_not_a_source", [module("m1", "One", [("a", "A", [], ["goal"])])],
+         [source("s1"), source("goal", "goal")]),
+        ("self_prerequisite", [module("m1", "One", [("a", "A", [" a "], [])])], []),
+        ("unknown_prerequisite", [module("m1", "One", [("a", "A", ["zz"], [])])], []),
+        ("cycle", [module("m1", "One", [
+            ("a", "A", ["c"], []), ("b", "B", ["a"], []), ("c", "C", ["b"], [])])], []),
+        ("cycle_from_middle", [module("m1", "One", [
+            ("a", "A", [], []), ("b", "B", ["d"], []), ("c", "C", ["b"], []), ("d", "D", ["c"], [])])], []),
+        ("diamond", [module("m1", "One", [
+            ("d", "D", ["b", "c"], []), ("b", "B", ["a"], []), ("c", "C", ["a"], [])])], []),
+        ("duplicate_ids", [module("m1", "One", [("k", "A", [], [])]),
+                           module("m2", "Two", [("k", "B", [], [])])], []),
+        ("cross_module_prerequisite", [module("m1", "One", [("a", "A", [], [])]),
+                                       module("m2", "Two", [("b", "B", ["a"], ["s2"])])],
+         [source("s2")]),
+    ]
+    relations = []
+    for name, modules, sources in relation_scripts:
+        entry = {
+            "name": name,
+            "input": [_plain(module.model_dump(mode="json")) for module in modules],
+            "sources": [item.id for item in sources if item.kind.value != "goal"],
+        }
+        try:
+            objective_relations.validate_objective_relations(modules, sources)
+            entry["modules"] = [item.model_dump(mode="json") for item in modules]
+        except Exception as exc:  # noqa: BLE001
+            entry.update(_error(exc))
+        relations.append(entry)
+    return {**header("outline"), "cases": cases, "relations": relations}
+
+
+def communities_cases() -> dict:
+    """The wiki graph's own layout functions, run from the frontend source.
+
+    communities.go is a port of wikiGraphLayout.ts, so the reference here is
+    that file executed as it ships rather than the Python engine. The blob
+    hash of the file is recorded: a change to it is a new reference.
+    """
+    import os
+    import shutil
+
+    here = Path(__file__).resolve()
+    frontend = here.parents[3] / "frontend"
+    layout = frontend / "src" / "views" / "knowledge" / "wiki" / "wikiGraphLayout.ts"
+    npx = shutil.which("npx")
+    if npx is None:
+        raise RuntimeError("communities_cases needs npx on PATH to run the frontend source")
+    script = os.path.relpath(here.parent / "graph_communities_cases.ts", frontend).replace("\\", "/")
+    completed = subprocess.run(
+        [npx, "tsx", script], cwd=str(frontend), capture_output=True, text=True,
+        encoding="utf-8", check=True,
+    )
+    return {
+        **header("communities"),
+        "_source": "Tencent/WeKnora frontend/src/views/knowledge/wiki/wikiGraphLayout.ts",
+        "_layout_blob": subprocess.check_output(
+            ["git", "hash-object", str(layout)], cwd=str(here.parents[3]), text=True
+        ).strip(),
+        **json.loads(completed.stdout),
+    }
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--repo", required=True, type=Path,
@@ -956,11 +2367,23 @@ def main() -> None:
         "verdict_cases.json": verdict_cases,
         "load_cases.json": load_cases,
         "case_cases.json": case_cases,
+        "exact_cases.json": exact_cases,
+        "judge_cases.json": judge_cases,
+        "card_cases.json": card_cases,
+        "quiz_cases.json": quiz_cases,
+        "status_cases.json": status_cases,
+        "lifecycle_cases.json": lifecycle_cases,
+        "outline_cases.json": outline_cases,
+        "communities_cases.json": communities_cases,
     }
+    # The graph fixture is adjacency lists and community indices: arrays of
+    # numbers that an indent only spreads over lines, so it is written compact.
+    compact = {"communities_cases.json"}
     for filename, builder in fixtures.items():
         payload = builder()
         (args.output / filename).write_text(
-            json.dumps(payload, ensure_ascii=False, indent=1, allow_nan=False) + "\n",
+            json.dumps(payload, ensure_ascii=False, allow_nan=False,
+                       indent=None if filename in compact else 1) + "\n",
             encoding="utf-8",
         )
         print(f"wrote {filename}")

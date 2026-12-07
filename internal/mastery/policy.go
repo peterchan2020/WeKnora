@@ -704,6 +704,10 @@ func pyStr(value any) string {
 		var b strings.Builder
 		pyRepr(&b, typed)
 		return b.String()
+	case *OrderedObject:
+		var b strings.Builder
+		pyRepr(&b, typed)
+		return b.String()
 	default:
 		return fmt.Sprint(value)
 	}
@@ -711,8 +715,8 @@ func pyStr(value any) string {
 
 // pyRepr writes Python's repr of a decoded JSON value: containers use
 // brackets or braces with ", " separators, strings take single quotes, and
-// numbers follow str(). Map keys are sorted, since Go maps carry no
-// insertion order.
+// numbers follow str(). An object keeps the order it was written in; a Go
+// map, which carries none, has its keys sorted.
 func pyRepr(b *strings.Builder, value any) {
 	switch typed := value.(type) {
 	case nil:
@@ -727,6 +731,8 @@ func pyRepr(b *strings.Builder, value any) {
 		b.WriteString(pyReprString(typed))
 	case float64:
 		b.WriteString(pyFloatStr(typed))
+	case int:
+		b.WriteString(strconv.Itoa(typed))
 	case json.Number:
 		b.WriteString(pyNumberLiteral(typed))
 	case []any:
@@ -738,6 +744,26 @@ func pyRepr(b *strings.Builder, value any) {
 			pyRepr(b, item)
 		}
 		b.WriteByte(']')
+	case []string:
+		b.WriteByte('[')
+		for i, item := range typed {
+			if i > 0 {
+				b.WriteString(", ")
+			}
+			b.WriteString(pyReprString(item))
+		}
+		b.WriteByte(']')
+	case *OrderedObject:
+		b.WriteByte('{')
+		typed.Range(func(key string, item any) {
+			if key != typed.Keys[0] {
+				b.WriteString(", ")
+			}
+			b.WriteString(pyReprString(key))
+			b.WriteString(": ")
+			pyRepr(b, item)
+		})
+		b.WriteByte('}')
 	case map[string]any:
 		keys := make([]string, 0, len(typed))
 		for key := range typed {

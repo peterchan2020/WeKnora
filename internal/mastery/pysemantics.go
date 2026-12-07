@@ -168,6 +168,8 @@ func pyTruthy(value any) bool {
 		return len(typed) > 0
 	case map[string]any:
 		return len(typed) > 0
+	case *OrderedObject:
+		return typed.Len() > 0
 	}
 	return true
 }

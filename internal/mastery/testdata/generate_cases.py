@@ -2347,6 +2347,66 @@ def communities_cases() -> dict:
     }
 
 
+def reply_cases() -> dict:
+    """What a model's reply yields as JSON, read by the upstream reader.
+
+    The reader of lesson_evidence: the whole text when it parses, else the
+    first object once the reasoning blocks are gone. (Python's json also
+    takes NaN and Infinity, which the Go decoder refuses; those are left out.)
+    """
+    from deeptutor.learning.lesson_evidence import _NO_JSON, _first_json_value
+
+    texts = [
+        ("whole_object", '{"verdicts": []}'),
+        ("padded", '  \n{"a": 1}\n  '),
+        ("fenced", '```json\n{"a": 1}\n```'),
+        ("after_prose", 'Here it is:\n{"a": [1, 2]}'),
+        ("after_thinking", '<think>draft {"a": 0}</think>{"a": 1}'),
+        ("multiline_thinking", '<thinking>\n{"a": 0}\n</thinking>\nAnswer: {"a": 1}'),
+        ("uppercase_tags", '<THINK >x</THINK >{"a": 1}'),
+        ("cut_off_in_thinking", '<think>cut off {"a": 1}'),
+        ("cut_off_indented", '  <thinking>{"a": 1}'),
+        ("whole_array", "[1, 2]"),
+        ("whole_number", "42"),
+        ("whole_string", '"text"'),
+        ("whole_true", "true"),
+        ("whole_null", "null"),
+        ("no_json", "nothing here"),
+        ("object_then_trailing", '{"a": 1} trailing'),
+        ("object_broken_before_inner", '{"a": {"b": 2} zzz'),
+        ("array_unclosed", '{"a": [1, 2}'),
+        ("first_object_wins", 'x [1, {"b": 2}] y {"c": 3}'),
+        ("array_then_prose", "x [1, 2]"),
+        ("numbers_keep_form", '{"n": 1.5, "i": 12, "big": 12345678901234567890, "e": 1e2}'),
+        ("byte_order_mark", '\ufeff{"a": 1}'),
+        ("two_objects", '{"a": 1}\n\n{"b": 2}'),
+        ("stray_close_brace", 'prefix } suffix {"a": 1}'),
+        ("array_of_objects", '[{"x": 1}, 2]'),
+        ("escaped_strings", '{"unicode": "中文é", "esc": "line\\nbreak"}'),
+        ("fenced_array", 'Result: ```\n[{"q": "why?"}]\n```'),
+        ("second_object", 'ok {"a": 1} then {"b": 2}'),
+        ("thinking_only", "<think>{\"a\": 1}</think>"),
+        ("thinking_then_array", "prefix <think>x</think> [1]"),
+        ("resume_at_opener", '{"a": 1 {"b": 2}'),
+        ("resume_after_multibyte", '{"é": 1 {"b": 2}'),
+        ("truncated_string_holding_json", '{"a": "truncated [1, 2]'),
+        ("truncated_array", "x [1, 2"),
+        ("truncated_object", '{"a": 1'),
+        ("key_without_quotes", "{1: 2}"),
+        ("opener_in_broken_array", '[{"x": 1}, oops {"y": 2}]'),
+    ]
+    cases = []
+    for name, text in texts:
+        value = _first_json_value(text)
+        cases.append({
+            "name": name,
+            "text": text,
+            "found": value is not _NO_JSON,
+            "value": None if value is _NO_JSON else _plain(value),
+        })
+    return {**header("reply"), "cases": cases}
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--repo", required=True, type=Path,
@@ -2375,6 +2435,7 @@ def main() -> None:
         "lifecycle_cases.json": lifecycle_cases,
         "outline_cases.json": outline_cases,
         "communities_cases.json": communities_cases,
+        "reply_cases.json": reply_cases,
     }
     # The graph fixture is adjacency lists and community indices: arrays of
     # numbers that an indent only spreads over lines, so it is written compact.

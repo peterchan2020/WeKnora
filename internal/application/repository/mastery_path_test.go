@@ -466,6 +466,115 @@ func TestMasteryPathRepositoryQuestionLifecycle(t *testing.T) {
 	})
 }
 
+// A clarification request waits on the path row, apart from the aggregate: it
+// is kept alone without moving the path, it is cancelled by whatever moves the
+// path on, and — like any change — it must not land on a path that moved
+// under it.
+func TestMasteryPathRepositoryKeepsPendingExplanations(t *testing.T) {
+	masteryBackends(t, func(t *testing.T, db *gorm.DB) {
+		ctx := context.Background()
+		repo := masteryRepository(db)
+		require.NoError(t, repo.CreatePath(ctx, masteryPath(t, "path-1")))
+		before, err := repo.GetPath(ctx, 7, "path-1")
+		require.NoError(t, err)
+
+		unit := func(work func(tx interfaces.MasteryPathTx) error) error {
+			return repo.Mutate(ctx, 7, "path-1", work)
+		}
+		stored := func() *types.MasteryPath {
+			t.Helper()
+			row, err := repo.GetPath(ctx, 7, "path-1")
+			require.NoError(t, err)
+			return row
+		}
+		waiting := func(sessionID, turnID, expected string) {
+			t.Helper()
+			require.NoError(t, unit(func(tx interfaces.MasteryPathTx) error {
+				require.Equal(t, expected, mastery.PendingExplanation(tx, "kp_mem", sessionID, turnID))
+				return nil
+			}))
+		}
+
+		// An explanation kept alone is committed, and moves nothing else: no
+		// revision, the aggregate and its timestamp as they were.
+		require.NoError(t, unit(func(tx interfaces.MasteryPathTx) error {
+			mastery.RecordPendingExplanation(tx, "kp_mem", "a thing you remember", "", "s1", "t1")
+			return nil
+		}))
+		after := stored()
+		require.Equal(t, before.Revision, after.Revision, "a clarification kept alone bumps no revision")
+		require.Equal(t, before.State, after.State)
+		require.Equal(t, before.UpdatedAt, after.UpdatedAt)
+		var kept []*mastery.PendingClarification
+		require.NoError(t, json.Unmarshal([]byte(after.PendingExplanations), &kept))
+		require.Equal(t, []*mastery.PendingClarification{{
+			KnowledgePointID: "kp_mem", Explanation: "a thing you remember",
+			SessionID: "s1", TurnID: "t1", CreatedAt: masteryNow,
+		}}, kept)
+		waiting("s1", "t2", "a thing you remember")
+
+		// A unit of work that fails keeps no explanation either.
+		err = unit(func(tx interfaces.MasteryPathTx) error {
+			mastery.RecordPendingExplanation(tx, "kp_mem", "lost with the turn", "", "s1", "t3")
+			return errors.New("the turn was cancelled")
+		})
+		require.EqualError(t, err, "the turn was cancelled")
+		require.Equal(t, after.PendingExplanations, stored().PendingExplanations)
+
+		// An event that moves the path on cancels what was waiting, and the
+		// record of it stays: the request is on record, marked cancelled.
+		require.NoError(t, unit(func(tx interfaces.MasteryPathTx) error {
+			tx.Emit("mastery.assessed", map[string]any{"knowledge_point_id": "kp_mem"}, "s1", "t4")
+			return nil
+		}))
+		after = stored()
+		require.EqualValues(t, before.Revision+1, after.Revision)
+		require.NoError(t, json.Unmarshal([]byte(after.PendingExplanations), &kept))
+		require.Equal(t, []*mastery.PendingClarification{{
+			KnowledgePointID: "kp_mem", Explanation: "a thing you remember",
+			SessionID: "s1", TurnID: "t1", CreatedAt: masteryNow, Cancelled: true,
+		}}, kept)
+		waiting("s1", "t5", "")
+
+		// An event that leaves the path where it was does not.
+		require.NoError(t, unit(func(tx interfaces.MasteryPathTx) error {
+			mastery.RecordPendingExplanation(tx, "kp_mem", "still waiting", "", "s2", "t1")
+			tx.Emit("attempt.recorded", map[string]any{"knowledge_point_id": "kp_mem"}, "s2", "t1")
+			return nil
+		}))
+		waiting("s2", "t2", "still waiting")
+		// The cancelled request stays cancelled.
+		waiting("s1", "t6", "")
+
+		// A request waits for a day, no longer.
+		later := NewMasteryPathRepository(db).(*masteryPathRepository)
+		later.clock = func() float64 { return masteryNow + mastery.PendingExplanationTTL + 1 }
+		require.NoError(t, later.Mutate(ctx, 7, "path-1", func(tx interfaces.MasteryPathTx) error {
+			require.Equal(t, "", mastery.PendingExplanation(tx, "kp_mem", "s2", "t3"))
+			return nil
+		}))
+		after = stored()
+
+		// A clarification kept alone is fenced like any change: it must not
+		// land on a path that moved under it.
+		stale := &masteryTx{
+			db: db, path: after, revision: after.Revision - 1, now: masteryNow, pendingSet: true,
+			pending: []*mastery.PendingClarification{{
+				KnowledgePointID: "kp_mem", Explanation: "late", SessionID: "s3",
+				TurnID: "t1", CreatedAt: masteryNow,
+			}},
+		}
+		require.ErrorIs(t, stale.commit(), interfaces.ErrMasteryPathRevision)
+		require.Equal(t, after.PendingExplanations, stored().PendingExplanations)
+
+		// A path whose list does not decode does not load.
+		require.NoError(t, db.Model(&types.MasteryPath{}).Where("id = ?", "path-1").
+			Update("pending_explanations", "{not json").Error)
+		err = repo.Mutate(ctx, 7, "path-1", func(interfaces.MasteryPathTx) error { return nil })
+		require.ErrorIs(t, err, errMasteryState)
+	})
+}
+
 func TestMasteryPathRepositorySessionBindings(t *testing.T) {
 	masteryBackends(t, func(t *testing.T, db *gorm.DB) {
 		ctx := context.Background()

@@ -47,6 +47,7 @@ type masteryServiceFixture struct {
 	t        *testing.T
 	service  interfaces.MasteryService
 	sessions *fakeMasterySessions
+	models   *fakeMasteryModels
 }
 
 func newMasteryServiceFixture(t *testing.T) *masteryServiceFixture {
@@ -61,7 +62,8 @@ func newMasteryServiceFixture(t *testing.T) *masteryServiceFixture {
 		&types.MasteryPath{}, &types.MasteryPathSession{}, &types.MasteryInteraction{}))
 
 	sessions := &fakeMasterySessions{}
-	service := NewMasteryService(repository.NewMasteryPathRepository(db), sessions).(*masteryService)
+	models := &fakeMasteryModels{}
+	service := NewMasteryService(repository.NewMasteryPathRepository(db), sessions, models).(*masteryService)
 	service.now = func() float64 { return masteryServiceNow }
 	// The wall clock moves a second a look, so paths are told apart by when
 	// they were made, as real ones are.
@@ -72,7 +74,9 @@ func newMasteryServiceFixture(t *testing.T) *masteryServiceFixture {
 	}
 	ids := 0
 	service.newID = func() string { ids++; return fmt.Sprintf("path-%d", ids) }
-	return &masteryServiceFixture{t: t, service: service, sessions: sessions}
+	return &masteryServiceFixture{
+		t: t, service: service, sessions: sessions, models: models,
+	}
 }
 
 // create starts a draft path on the knowledge base.

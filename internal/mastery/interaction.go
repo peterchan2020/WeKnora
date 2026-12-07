@@ -176,8 +176,15 @@ type InteractionTx interface {
 	AbandonActiveInteractions() (int, error)
 	// Touch marks the aggregate changed, so the store saves it.
 	Touch()
-	// Emit records a public event of this transaction.
+	// Emit records a public event of this transaction. EmitEvent is what it
+	// does.
 	Emit(eventType string, payload map[string]any, sessionID, turnID string)
+	// PendingExplanations are the explanations clarification requests are
+	// waiting to have completed, oldest first.
+	PendingExplanations() []*PendingClarification
+	// SetPendingExplanations replaces them. They are kept even when nothing
+	// else changed, and never count as a change on their own.
+	SetPendingExplanations(records []*PendingClarification)
 }
 
 // UnmarshalJSON reads a stored interaction the way the upstream model does:
@@ -703,19 +710,27 @@ func GradeInteraction(tx InteractionTx, params GradeInteractionParams) (*Interac
 	if err := tx.PutInteraction(interaction); err != nil {
 		return nil, false, err
 	}
-	tx.Emit("attempt.recorded", map[string]any{
+	// A verdict that is not final is practice, not an attempt: nothing was
+	// learned from it, so no evidence is announced for it either.
+	practice := "attempt.recorded"
+	if receipt["result"] == string(VerdictUngraded) {
+		practice = "practice.ungraded"
+	}
+	tx.Emit(practice, map[string]any{
 		"interaction_id":     interaction.InteractionID,
 		"knowledge_point_id": pending.KnowledgePointID,
 		"is_correct":         isCorrect,
 	}, interaction.SessionID, interaction.TurnID)
-	if evidence := tx.Progress().LearningEvidence; len(evidence) > 0 {
-		if latest := evidence[len(evidence)-1]; latest.KnowledgePointID == pending.KnowledgePointID {
-			tx.Emit("evidence.recorded", map[string]any{
-				"knowledge_point_id": latest.KnowledgePointID,
-				"assessment_type":    latest.AssessmentType,
-				"result":             latest.Result,
-				"quality":            latest.Quality,
-			}, interaction.SessionID, interaction.TurnID)
+	if practice == "attempt.recorded" {
+		if evidence := tx.Progress().LearningEvidence; len(evidence) > 0 {
+			if latest := evidence[len(evidence)-1]; latest.KnowledgePointID == pending.KnowledgePointID {
+				tx.Emit("evidence.recorded", map[string]any{
+					"knowledge_point_id": latest.KnowledgePointID,
+					"assessment_type":    latest.AssessmentType,
+					"result":             latest.Result,
+					"quality":            latest.Quality,
+				}, interaction.SessionID, interaction.TurnID)
+			}
 		}
 	}
 	tx.Emit("interaction.graded", copyAnyMap(interaction.Result), interaction.SessionID, interaction.TurnID)

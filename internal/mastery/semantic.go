@@ -237,8 +237,10 @@ func PublicJudgeItems(items []JudgeItem) []map[string]any {
 
 // ParseJudgeVerdicts reads the judge's reply: one verdict row per item, keyed
 // by question id, each under the verdict field rules. A qualitative item that
-// comes back final must carry its reference answer. data is the decoded reply;
-// anything but an object holding the rows is an invalid response.
+// comes back final must carry its reference answer. data is the decoded reply
+// — a plain map, or the object a model's text was read into, its rows
+// included — and anything but an object holding the rows is an invalid
+// response.
 func ParseJudgeVerdicts(data any, items []JudgeItem) (map[string]*Verdict, error) {
 	var object map[string]any
 	switch typed := data.(type) {
@@ -261,7 +263,8 @@ func parseJudgeVerdicts(data map[string]any, items []JudgeItem) (map[string]*Ver
 	}
 	result := make(map[string]*Verdict, len(rows))
 	for _, row := range rows {
-		fields, ok := row.(map[string]any)
+		// A reply read from the model keeps its key order at every depth.
+		fields, ok := rowAsFields(row)
 		if !ok {
 			return nil, errInvalidVerdictRows
 		}
@@ -303,6 +306,19 @@ func parseJudgeVerdicts(data map[string]any, items []JudgeItem) (map[string]*Ver
 }
 
 var errInvalidVerdictRows = fmt.Errorf("invalid verdict rows")
+
+// rowAsFields is a verdict row's fields, whichever way its object was read.
+func rowAsFields(row any) (map[string]any, bool) {
+	switch typed := row.(type) {
+	case map[string]any:
+		return typed, true
+	case *OrderedObject:
+		if typed != nil {
+			return typed.Values, true
+		}
+	}
+	return nil, false
+}
 
 // Fingerprint hashes a document's canonical JSON, so a value read twice can be
 // compared for change across a model call. Go-to-Go only: the hash is never

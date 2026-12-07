@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"strings"
 	"time"
 
 	"github.com/Tencent/WeKnora/internal/mastery"
@@ -61,6 +62,17 @@ func decodeInteraction(doc string) (*mastery.Interaction, error) {
 		return nil, fmt.Errorf("%w: interaction: %w", errMasteryState, err)
 	}
 	return interaction, nil
+}
+
+func decodePendingExplanations(row *types.MasteryPath) ([]*mastery.PendingClarification, error) {
+	records := []*mastery.PendingClarification{}
+	if strings.TrimSpace(row.PendingExplanations) == "" {
+		return records, nil
+	}
+	if err := json.Unmarshal([]byte(row.PendingExplanations), &records); err != nil {
+		return nil, fmt.Errorf("%w: path %s: pending explanations: %w", errMasteryState, row.ID, err)
+	}
+	return records, nil
 }
 
 // ── paths ───────────────────────────────────────────────────────────────────
@@ -120,8 +132,13 @@ func (r *masteryPathRepository) Mutate(ctx context.Context, tenantID uint64, pat
 		if err != nil {
 			return err
 		}
+		pending, err := decodePendingExplanations(row)
+		if err != nil {
+			return err
+		}
 		tx := &masteryTx{
-			db: db, path: row, progress: progress, revision: row.Revision, now: r.clock(),
+			db: db, path: row, progress: progress, pending: pending,
+			revision: row.Revision, now: r.clock(),
 		}
 		if err := fn(tx); err != nil {
 			return err
@@ -181,6 +198,10 @@ type masteryTx struct {
 	db       *gorm.DB
 	path     *types.MasteryPath
 	progress *mastery.LearningProgress
+	// pending are the explanations clarification requests wait for, and
+	// pendingSet whether this unit of work replaced them.
+	pending    []*mastery.PendingClarification
+	pendingSet bool
 	// revision is the revision the path was read at.
 	revision int64
 	now      float64
@@ -197,30 +218,60 @@ func (t *masteryTx) Progress() *mastery.LearningProgress { return t.progress }
 func (t *masteryTx) Now() float64                        { return t.now }
 func (t *masteryTx) Touch()                              { t.changed = true }
 
-// Emit marks the path changed. The upstream store also appends the event to
-// a log its recovery and its live outline read; nothing subscribes to it
+func (t *masteryTx) PendingExplanations() []*mastery.PendingClarification {
+	return t.pending
+}
+
+func (t *masteryTx) SetPendingExplanations(records []*mastery.PendingClarification) {
+	t.pending, t.pendingSet = records, true
+}
+
+// Emit marks the path changed, and cancels the clarifications an event that
+// moves the path on leaves behind. The upstream store also appends the event
+// to a log its recovery and its live outline read; nothing subscribes to it
 // here, so the payload is not kept.
-func (t *masteryTx) Emit(string, map[string]any, string, string) {
-	t.changed = true
+func (t *masteryTx) Emit(eventType string, payload map[string]any, sessionID, turnID string) {
+	mastery.EmitEvent(t, eventType, payload, sessionID, turnID)
 }
 
 func (t *masteryTx) commit() error {
-	if !t.changed {
+	if !t.changed && !t.pendingSet {
 		return nil
 	}
-	revision := t.revision + 1
-	t.progress.Version = int(revision)
-	t.progress.UpdatedAt = t.now
-	state, err := json.Marshal(t.progress)
-	if err != nil {
-		return err
+	updates := map[string]any{}
+	if t.pendingSet {
+		if t.pending == nil {
+			t.pending = []*mastery.PendingClarification{}
+		}
+		encoded, err := json.Marshal(t.pending)
+		if err != nil {
+			return err
+		}
+		updates["pending_explanations"] = string(encoded)
 	}
+	revision := t.revision
+	if t.changed {
+		revision++
+		t.progress.Version = int(revision)
+		t.progress.UpdatedAt = t.now
+		state, err := json.Marshal(t.progress)
+		if err != nil {
+			return err
+		}
+		updates["state"] = string(state)
+		updates["revision"] = revision
+		updates["updated_at"] = clockTime(t.now)
+		updates["name"], updates["goal"], updates["status"] = t.path.Name, t.path.Goal, t.path.Status
+		t.path.State = string(state)
+	}
+	// Both kinds of change commit under the revision the path was read at: a
+	// clarification kept alone bumps no revision, but still must not land on a
+	// path that moved. The commit writes what the unit of work laid down and
+	// nothing gorm would add: left to itself it stamps the update time on a
+	// clarification alone, which changes nothing on the path.
 	result := t.db.Model(&types.MasteryPath{}).
 		Where("id = ? AND tenant_id = ? AND revision = ?", t.path.ID, t.path.TenantID, t.revision).
-		Updates(map[string]any{
-			"state": string(state), "revision": revision, "updated_at": clockTime(t.now),
-			"name": t.path.Name, "goal": t.path.Goal, "status": t.path.Status,
-		})
+		UpdateColumns(updates)
 	if result.Error != nil {
 		return result.Error
 	}
@@ -228,7 +279,10 @@ func (t *masteryTx) commit() error {
 		return interfaces.ErrMasteryPathRevision
 	}
 	t.revision, t.path.Revision = revision, revision
-	t.path.State, t.path.UpdatedAt = string(state), clockTime(t.now)
+	t.path.UpdatedAt = clockTime(t.now)
+	if encoded, ok := updates["pending_explanations"].(string); ok {
+		t.path.PendingExplanations = encoded
+	}
 	return nil
 }
 

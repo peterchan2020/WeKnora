@@ -5,6 +5,7 @@ package mastery
 // in-memory store that keeps the upstream store's rules.
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"testing"
@@ -25,15 +26,18 @@ type replayEvent struct {
 
 // replayStore is an in-memory path store shaped like the upstream one: one
 // revision per change, interaction rows that refuse an impossible transition,
-// and an event log. A unit of work that fails leaves nothing behind.
+// the explanations clarification requests wait for, and an event log. A unit
+// of work that fails leaves nothing behind.
 type replayStore struct {
 	progress     *LearningProgress
 	interactions []*Interaction
+	pending      []*PendingClarification
 	events       []replayEvent
 	now          float64
 
 	savedProgress     *LearningProgress
 	savedInteractions []*Interaction
+	savedPending      []*PendingClarification
 	savedEventCount   int
 }
 
@@ -76,17 +80,18 @@ func newReplayStore(t *testing.T, doc map[string]any) *replayStore {
 
 // mutate runs one unit of work. When it fails, nothing it changed is kept;
 // otherwise a touched path commits with one revision bump and its events.
-func (s *replayStore) mutate(work func(tx *replayTx) error) error {
+func (s *replayStore) mutate(work func(tx InteractionTx) error) error {
 	s.savedProgress = replayCopy(s.progress)
 	s.savedInteractions = make([]*Interaction, 0, len(s.interactions))
 	for _, row := range s.interactions {
 		s.savedInteractions = append(s.savedInteractions, replayCopy(row))
 	}
 	s.savedEventCount = len(s.events)
+	s.savedPending = append([]*PendingClarification(nil), s.pending...)
 	tx := &replayTx{store: s}
 	if err := work(tx); err != nil {
 		s.progress, s.interactions = s.savedProgress, s.savedInteractions
-		s.events = s.events[:s.savedEventCount]
+		s.pending, s.events = s.savedPending, s.events[:s.savedEventCount]
 		return err
 	}
 	if tx.changed {
@@ -96,6 +101,10 @@ func (s *replayStore) mutate(work func(tx *replayTx) error) error {
 			event.Revision = s.progress.Version
 			s.events = append(s.events, event)
 		}
+	} else {
+		// A clarification kept alone moves nothing: its event carries the
+		// revision the path already has.
+		s.events = append(s.events, tx.pending...)
 	}
 	return nil
 }
@@ -142,11 +151,39 @@ func (s *replayStore) state() map[string]any {
 	for index := len(s.interactions) - 1; index >= 0; index-- {
 		recent = append(recent, s.interactions[index])
 	}
+	// What the upstream store reads back from its event log, for every
+	// objective and session a clarification was ever requested in.
+	pending := map[string]any{}
+	seen := map[string]bool{}
+	for _, record := range s.pending {
+		key := record.KnowledgePointID + "@" + record.SessionID
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		pending[key] = map[string]any{
+			"explanation": pendingExplanation(s.pending, s.now, record.KnowledgePointID, record.SessionID, ""),
+			"base": pendingExplanation(s.pending, s.now, record.KnowledgePointID, record.SessionID,
+				s.latestClarification(record.KnowledgePointID, record.SessionID).TurnID),
+		}
+	}
 	return map[string]any{
 		"progress":             path,
 		"interactions":         recent,
-		"pending_explanations": map[string]any{},
+		"pending_explanations": pending,
 	}
+}
+
+// latestClarification is the last explanation recorded for the objective in
+// the session.
+func (s *replayStore) latestClarification(knowledgePointID, sessionID string) *PendingClarification {
+	var latest *PendingClarification
+	for _, record := range s.pending {
+		if record.KnowledgePointID == knowledgePointID && record.SessionID == sessionID {
+			latest = record
+		}
+	}
+	return latest
 }
 
 func (t *replayTx) Progress() *LearningProgress { return t.store.progress }
@@ -156,10 +193,37 @@ func (t *replayTx) Now() float64 { return t.store.now }
 func (t *replayTx) Touch() { t.changed = true }
 
 func (t *replayTx) Emit(eventType string, payload map[string]any, sessionID, turnID string) {
-	t.changed = true
+	EmitEvent(t, eventType, payload, sessionID, turnID)
 	t.pending = append(t.pending, replayEvent{
 		Type: eventType, Payload: payload, SessionID: sessionID, TurnID: turnID,
 	})
+}
+
+func (t *replayTx) PendingExplanations() []*PendingClarification {
+	return t.store.pending
+}
+
+// SetPendingExplanations replaces the explanations, and logs the upstream
+// store's event for each one newly kept.
+func (t *replayTx) SetPendingExplanations(records []*PendingClarification) {
+	for _, record := range records {
+		known := false
+		for _, before := range t.store.pending {
+			known = known || before == record
+		}
+		if !known {
+			t.pending = append(t.pending, replayEvent{
+				Revision: t.store.progress.Version, Type: "qualitative.clarification_requested",
+				Payload: map[string]any{
+					"knowledge_point_id": record.KnowledgePointID,
+					"explanation":        record.Explanation,
+					"base":               record.Base,
+				},
+				SessionID: record.SessionID, TurnID: record.TurnID,
+			})
+		}
+	}
+	t.store.pending = records
 }
 
 func (t *replayTx) GetInteraction(interactionID string) *Interaction {
@@ -290,9 +354,39 @@ func (s *replayStore) run(t *testing.T, step map[string]any) (map[string]any, er
 		s.save()
 		return map[string]any{"version": s.progress.Version}, nil
 	}
+	if op == "grade" {
+		// Judging runs outside any unit of work, so the pipeline opens its
+		// own through the store.
+		interaction, replayed, err := GradeInteractionSemantic(context.Background(),
+			replaySemanticStore{s}, replayGradeParams(t, step), replayJudge(t, step))
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{
+			"replayed": replayed, "status": string(interaction.Status), "result": interaction.Result,
+		}, nil
+	}
+
+	if op == "tool" && step["tool"] == assessTool {
+		// The assessment itself, before the tool that reports it: the path
+		// and the events are compared as for any step.
+		kwargs := step["kwargs"].(map[string]any)
+		receipt, err := AssessQualitativeSemantic(context.Background(), replaySemanticStore{s},
+			AssessQualitativeParams{
+				KnowledgePointID: kwargs["knowledge_point_id"].(string),
+				LearnerAnswer:    kwargs["_learner_message"].(string),
+				Scheduler:        NewScheduler(),
+				SessionID:        kwargs["_session_id"].(string),
+				TurnID:           kwargs["_turn_id"].(string),
+			}, replayJudge(t, step))
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"receipt": receipt}, nil
+	}
 
 	var result map[string]any
-	err := s.mutate(func(tx *replayTx) error {
+	err := s.mutate(func(tx InteractionTx) error {
 		switch op {
 		case "register":
 			var pending *PendingQuestion
@@ -362,15 +456,82 @@ func (s *replayStore) run(t *testing.T, step map[string]any) (map[string]any, er
 	return result, err
 }
 
-// replayDeferred reports whether a step belongs to a part of the loop that is
-// replayed where it is ported: judging outside the transaction, qualitative
-// assessment, and the tools built on the lifecycle.
-func replayDeferred(step map[string]any) bool {
-	switch step["op"] {
-	case "grade", "assess", "tool":
-		return true
+// replaySemanticStore is the replay store as the semantic pipelines see it.
+type replaySemanticStore struct{ store *replayStore }
+
+func (s replaySemanticStore) Mutate(fn func(tx InteractionTx) error) error {
+	return s.store.mutate(fn)
+}
+
+// replayJudge is the judge a fixture step scripts: a verdict per row for the
+// item it names, or the failure it names.
+func replayJudge(t *testing.T, step map[string]any) Judge {
+	t.Helper()
+	return func(_ context.Context, items []JudgeItem) (map[string]*Verdict, error) {
+		if message, ok := step["judge_error"].(string); ok {
+			return nil, &AssessmentUnavailableError{Reason: message}
+		}
+		verdicts := map[string]*Verdict{}
+		rows, _ := step["judge"].([]any)
+		for _, raw := range rows {
+			row := raw.(map[string]any)
+			questionID := row["question_id"].(string)
+			// The row is the verdict it names, minus the name.
+			fields := map[string]any{}
+			for key, value := range row {
+				if key != "question_id" {
+					fields[key] = value
+				}
+			}
+			encoded, err := json.Marshal(fields)
+			if err != nil {
+				return nil, err
+			}
+			verdict := &Verdict{}
+			if err := verdict.UnmarshalJSON(encoded); err != nil {
+				return nil, err
+			}
+			for _, item := range items {
+				if item["question_id"] == questionID {
+					verdicts[questionID] = verdict
+				}
+			}
+		}
+		return verdicts, nil
 	}
-	return false
+}
+
+// assessTool is the one tool whose step runs at the engine level here; the
+// tools themselves are replayed where they are ported.
+const assessTool = "mastery_assess"
+
+// replayDeferred reports whether a step belongs to a part of the loop that is
+// replayed where it is ported: the tools built on the lifecycle.
+func replayDeferred(step map[string]any) bool {
+	return step["op"] == "tool" && step["tool"] != assessTool
+}
+
+// replayAtEngine reports a tool step that runs through the engine here rather
+// than through the tool.
+func replayAtEngine(step map[string]any) bool {
+	return step["op"] == "tool" && step["tool"] == assessTool
+}
+
+// requireEngineTool checks a tool step replayed at the engine level. The
+// upstream tool refused some calls before the engine would see them; the
+// others came back with a report, of which the receipt has to be the engine's.
+func requireEngineTool(t *testing.T, path string, recorded, result map[string]any, err error) {
+	t.Helper()
+	reported := recorded["result"].(map[string]any)
+	if reported["success"] == false {
+		require.Error(t, err, "expected the step to change nothing")
+		return
+	}
+	require.NoError(t, err)
+	outcome := reported["metadata"].(map[string]any)[assessTool].(map[string]any)
+	for key, value := range result["receipt"].(map[string]any) {
+		requireJSONEqual(t, path+".receipt."+key, outcome[key], toComparableDocument(t, value))
+	}
 }
 
 func requireReplayError(t *testing.T, doc map[string]any, err error) {
@@ -406,7 +567,7 @@ func TestLifecycleGolden(t *testing.T) {
 				deferred = deferred || replayDeferred(raw.(map[string]any)["step"].(map[string]any))
 			}
 			if deferred {
-				t.Skip("replayed with the judge and the tools")
+				t.Skip("replayed with the tools")
 			}
 
 			store := newReplayStore(t, entry)
@@ -420,7 +581,9 @@ func TestLifecycleGolden(t *testing.T) {
 				path := fmt.Sprintf("steps[%d] %s", index, step["op"])
 				seen := len(store.events)
 				result, err := store.run(t, step)
-				if expected["error"] != nil {
+				if replayAtEngine(step) {
+					requireEngineTool(t, path, recorded, result, err)
+				} else if expected["error"] != nil {
 					requireReplayError(t, expected, err)
 				} else {
 					require.NoError(t, err)

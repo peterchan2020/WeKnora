@@ -236,24 +236,63 @@ func TestJudgeGolden(t *testing.T) {
 			requireJSONEqual(t, "native_images", request["native_images"], toComparableDocument(t, images))
 
 			verdicts, err := ParseJudgeVerdicts(entry["reply"], items)
-			if entry["verdicts"] == nil {
-				var unavailable *AssessmentUnavailableError
-				require.ErrorAs(t, err, &unavailable)
-				require.Equal(t, entry["message"], unavailable.Reason)
-				return
-			}
+			requireGoldenVerdicts(t, entry, verdicts, err)
+		})
+	}
+}
+
+// requireGoldenVerdicts checks a parsed judge reply against its fixture entry:
+// the verdicts, each with the receipt a grade is built from, or the one
+// message a reply that rules nothing fails with.
+func requireGoldenVerdicts(t *testing.T, entry map[string]any,
+	verdicts map[string]*Verdict, err error,
+) {
+	t.Helper()
+	if entry["verdicts"] == nil {
+		var unavailable *AssessmentUnavailableError
+		require.ErrorAs(t, err, &unavailable)
+		require.Equal(t, entry["message"], unavailable.Reason)
+		return
+	}
+	require.NoError(t, err)
+	expected := entry["verdicts"].(map[string]any)
+	require.Len(t, verdicts, len(expected))
+	for questionID, doc := range expected {
+		verdict := verdicts[questionID]
+		require.NotNil(t, verdict, questionID)
+		parts := doc.(map[string]any)
+		requireJSONEqual(t, questionID+".verdict", parts["verdict"],
+			toComparableDocument(t, verdict))
+		requireJSONEqual(t, questionID+".receipt", parts["receipt"],
+			toComparableDocument(t, verdict.Receipt()))
+	}
+}
+
+// TestJudgeReadsAModelReply is the judge over the golden replies as a model
+// writes them: its reasoning first, the JSON in prose after. A reply read
+// back from that text is an object keeping its key order at every depth, and
+// must rule exactly as the document in the fixture does.
+func TestJudgeReadsAModelReply(t *testing.T) {
+	fixture := goldenObject(t, "judge_cases.json")
+	for _, entry := range fixtureEntries(t, fixture["cases"]) {
+		name := entry["name"].(string)
+		if _, isObject := entry["reply"].(map[string]any); !isObject {
+			continue
+		}
+		t.Run(name, func(t *testing.T) {
+			items := []JudgeItem{}
+			decodeFixture(t, entry["items"], &items)
+			data, err := json.Marshal(entry["reply"])
 			require.NoError(t, err)
-			expected := entry["verdicts"].(map[string]any)
-			require.Len(t, verdicts, len(expected))
-			for questionID, doc := range expected {
-				verdict := verdicts[questionID]
-				require.NotNil(t, verdict, questionID)
-				parts := doc.(map[string]any)
-				requireJSONEqual(t, questionID+".verdict", parts["verdict"],
-					toComparableDocument(t, verdict))
-				requireJSONEqual(t, questionID+".receipt", parts["receipt"],
-					toComparableDocument(t, verdict.Receipt()))
-			}
+			reply := "<think>{\"draft\": true}</think>\nHere is my assessment:\n```json\n" +
+				string(data) + "\n```"
+			value, found := FirstJSONValue(reply)
+			require.True(t, found)
+			_, isObject := value.(*OrderedObject)
+			require.True(t, isObject, "the reply's object, got %T", value)
+
+			verdicts, err := ParseJudgeVerdicts(value, items)
+			requireGoldenVerdicts(t, entry, verdicts, err)
 		})
 	}
 }
@@ -562,6 +601,21 @@ func TestGraphCommunitiesGolden(t *testing.T) {
 			}
 			requireJSONEqual(t, "anchors", entry["anchors"],
 				toComparableDocument(t, SelectGraphAnchors(slugs, adjacency, pages)))
+		})
+	}
+}
+
+// What a model's reply yields as JSON, read as the upstream reader reads it.
+func TestFirstJSONValueGolden(t *testing.T) {
+	fixture := goldenObject(t, "reply_cases.json")
+	for _, entry := range fixtureEntries(t, fixture["cases"]) {
+		name, text := entry["name"].(string), entry["text"].(string)
+		t.Run(name, func(t *testing.T) {
+			value, found := FirstJSONValue(text)
+			require.Equal(t, entry["found"], found, "text: %q", text)
+			if found {
+				requireJSONEqual(t, "value", entry["value"], toComparableDocument(t, value))
+			}
 		})
 	}
 }

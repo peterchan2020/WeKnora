@@ -59,6 +59,7 @@ the upstream Python engine.
 | `lifecycle_cases.json` | register, await, answer, grade, abandon, defer, assess and the tools over a temporary store: result, events and state after every step |
 | `outline_cases.json` | `materialize_modules` (draft and strict, ids kept or drawn) and `validate_objective_relations` |
 | `communities_cases.json` | the wiki graph's `graphCommunities`, `graphLandmarkTitle` and `selectGraphAnchors`, run from the frontend source |
+| `reply_cases.json` | `_first_json_value`: the JSON a model's reply yields — whole, fenced, after prose or reasoning, cut off, malformed |
 
 `communities_cases.json` is the exception to the header rule: its `_source` is
 this repository's `frontend/src/views/knowledge/wiki/wikiGraphLayout.ts` and
@@ -66,10 +67,14 @@ this repository's `frontend/src/views/knowledge/wiki/wikiGraphLayout.ts` and
 it and not of the Python engine. `generate_cases.py` runs
 `graph_communities_cases.ts` through `npx tsx` to produce it.
 
-The lifecycle fixture carries steps this package does not replay yet — the
-semantic grade, the qualitative assessment and the tools — and
-`TestLifecycleGolden` skips the scripts that hold them until the parts that
-own them are ported.
+The lifecycle fixture's tool steps belong to the tools, and
+`TestLifecycleGolden` skips the scripts that hold them until the tools are
+ported — all but the qualitative assessment, whose step already runs through
+the engine: its path, events and kept explanations are compared after every
+step, and its receipt against what the upstream tool reported.
+
+`reply_cases.json` leaves out what Python's `json` takes and the Go decoder
+refuses (`NaN`, `Infinity`): a reply carrying those is invalid here.
 
 ## When to update
 

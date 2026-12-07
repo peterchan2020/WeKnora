@@ -79,6 +79,17 @@ type MasteryService interface {
 	Mutate(ctx context.Context, tenantID uint64, pathID string, fn func(tx MasteryPathTx) error) error
 	// LoadState reads a path's aggregate without taking a lock.
 	LoadState(ctx context.Context, tenantID uint64, pathID string) (*mastery.LearningProgress, error)
+	// GradeSemantic grades the path's open question, or the one params
+	// names: what the exact grader cannot settle goes to the judge, outside
+	// the unit of work, and is committed under the fence. modelID is the
+	// chat model that judges; empty is the workspace's utility model.
+	GradeSemantic(ctx context.Context, tenantID uint64, pathID string,
+		params mastery.GradeInteractionParams, modelID string) (*mastery.Interaction, bool, error)
+	// AssessQualitative is the qualitative gate on one objective: the
+	// learner's explanation goes to the judge, and a final verdict is
+	// recorded.
+	AssessQualitative(ctx context.Context, tenantID uint64, pathID string,
+		params mastery.AssessQualitativeParams, modelID string) (map[string]any, error)
 	// Now is the clock the engine's timestamps come from.
 	Now() float64
 }

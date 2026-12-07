@@ -34,6 +34,9 @@ type replayStore struct {
 	pending      []*PendingClarification
 	events       []replayEvent
 	now          float64
+	// ids is where the question ids a tool draws stand: the fixture says
+	// where each script's start.
+	ids int
 
 	savedProgress     *LearningProgress
 	savedInteractions []*Interaction
@@ -367,22 +370,13 @@ func (s *replayStore) run(t *testing.T, step map[string]any) (map[string]any, er
 		}, nil
 	}
 
-	if op == "tool" && step["tool"] == assessTool {
-		// The assessment itself, before the tool that reports it: the path
-		// and the events are compared as for any step.
-		kwargs := step["kwargs"].(map[string]any)
-		receipt, err := AssessQualitativeSemantic(context.Background(), replaySemanticStore{s},
-			AssessQualitativeParams{
-				KnowledgePointID: kwargs["knowledge_point_id"].(string),
-				LearnerAnswer:    kwargs["_learner_message"].(string),
-				Scheduler:        NewScheduler(),
-				SessionID:        kwargs["_session_id"].(string),
-				TurnID:           kwargs["_turn_id"].(string),
-			}, replayJudge(t, step))
+	if op == "tool" {
+		// Through the tool itself, as the tutor calls it.
+		outcome, err := s.runTool(t, step)
 		if err != nil {
 			return nil, err
 		}
-		return map[string]any{"receipt": receipt}, nil
+		return map[string]any{"success": outcome.Success, "metadata": outcome.Metadata}, nil
 	}
 
 	var result map[string]any
@@ -501,37 +495,94 @@ func replayJudge(t *testing.T, step map[string]any) Judge {
 	}
 }
 
-// assessTool is the one tool whose step runs at the engine level here; the
-// tools themselves are replayed where they are ported.
+// assessTool is the one tool that takes the turn's explanation to the judge.
 const assessTool = "mastery_assess"
 
-// replayDeferred reports whether a step belongs to a part of the loop that is
-// replayed where it is ported: the tools built on the lifecycle.
-func replayDeferred(step map[string]any) bool {
-	return step["op"] == "tool" && step["tool"] != assessTool
+// runTool replays a tool call through the tool itself. What a tool scripts
+// besides its arguments is its randomness: the ids new questions take, from
+// where the fixture says they start, and the shuffle's draws, in order.
+func (s *replayStore) runTool(t *testing.T, step map[string]any) (*ToolOutcome, error) {
+	t.Helper()
+	tool := step["tool"].(string)
+	args := ToolArgs{}
+	for key, value := range step["kwargs"].(map[string]any) {
+		args[key] = value
+	}
+	draws, _ := step["rng"].([]any)
+	source := ToolSource{
+		NewQuestionID: func() string {
+			s.ids++
+			return fmt.Sprintf("%032x", s.ids)
+		},
+		Randbelow: func(n int) int {
+			if len(draws) == 0 {
+				t.Fatalf("%s: the shuffle drew with no scripted draw left", tool)
+			}
+			draw := int(draws[0].(float64))
+			draws = draws[1:]
+			if draw < 0 || draw >= n {
+				t.Fatalf("%s: scripted draw %d is out of range for %d", tool, draw, n)
+			}
+			return draw
+		},
+	}
+	store := replaySemanticStore{s}
+	ctx := context.Background()
+	identity := StatusIdentity{PathID: s.progress.BookID, PathName: "Demo path"}
+	switch tool {
+	case "mastery_status":
+		return StatusTool(store, identity, StatusOptions{
+			Now: s.now, SessionID: replayString(args, "_session_id"),
+		})
+	case "mastery_quiz":
+		return QuizTool(store, args, source)
+	case "mastery_grade":
+		return GradeTool(ctx, store, args, replayJudge(t, step))
+	case assessTool:
+		return AssessTool(ctx, store, args, replayJudge(t, step))
+	case "mastery_skip_question":
+		return SkipTool(store)
+	case "mastery_defer_objective":
+		return DeferTool(store, args)
+	}
+	t.Fatalf("lifecycle tool %q is not replayed here", tool)
+	return nil, nil
 }
 
-// replayAtEngine reports a tool step that runs through the engine here rather
-// than through the tool.
-func replayAtEngine(step map[string]any) bool {
-	return step["op"] == "tool" && step["tool"] == assessTool
-}
-
-// requireEngineTool checks a tool step replayed at the engine level. The
-// upstream tool refused some calls before the engine would see them; the
-// others came back with a report, of which the receipt has to be the engine's.
-func requireEngineTool(t *testing.T, path string, recorded, result map[string]any, err error) {
+// requireToolOutcome checks a tool step against what upstream recorded of the
+// same call: whether it succeeded, and — for a success — every payload it
+// handed back, under its key. A failure's text is not recorded upstream.
+func requireToolOutcome(t *testing.T, path string, recorded, result map[string]any) {
 	t.Helper()
 	reported := recorded["result"].(map[string]any)
-	if reported["success"] == false {
-		require.Error(t, err, "expected the step to change nothing")
-		return
+	require.Equal(t, reported["success"] == true, result["success"] == true, path+" success")
+	metadata, _ := reported["metadata"].(map[string]any)
+	got, _ := result["metadata"].(map[string]any)
+	require.Len(t, got, len(metadata), path+" payloads")
+	for key, value := range metadata {
+		if key == "mastery_status" {
+			// No learner profile and no visual tasks in this build.
+			value = withoutProfile(value)
+		}
+		requireJSONEqual(t, path+"."+key, value, toComparableDocument(t, got[key]))
 	}
-	require.NoError(t, err)
-	outcome := reported["metadata"].(map[string]any)[assessTool].(map[string]any)
-	for key, value := range result["receipt"].(map[string]any) {
-		requireJSONEqual(t, path+".receipt."+key, outcome[key], toComparableDocument(t, value))
+}
+
+// withoutProfile drops the status fields this build does not carry.
+func withoutProfile(value any) any {
+	status, ok := value.(map[string]any)
+	if !ok {
+		return value
 	}
+	kept := map[string]any{}
+	for key, field := range status {
+		switch key {
+		case "learner_profile", "intake_needed", "intake_instruction", "visual_requirements":
+		default:
+			kept[key] = field
+		}
+	}
+	return kept
 }
 
 func requireReplayError(t *testing.T, doc map[string]any, err error) {
@@ -562,15 +613,12 @@ func TestLifecycleGolden(t *testing.T) {
 		name := entry["name"].(string)
 		t.Run(name, func(t *testing.T) {
 			steps := entry["steps"].([]any)
-			deferred := false
-			for _, raw := range steps {
-				deferred = deferred || replayDeferred(raw.(map[string]any)["step"].(map[string]any))
-			}
-			if deferred {
-				t.Skip("replayed with the tools")
-			}
 
 			store := newReplayStore(t, entry)
+			if start, ok := entry["uuid_start"].(float64); ok {
+				// The first id a tool draws is the start itself.
+				store.ids = int(start) - 1
+			}
 			requireJSONEqual(t, "initial", entry["initial"], toComparableDocument(t, store.state()))
 			previous := toComparableDocument(t, store.state())
 
@@ -579,13 +627,20 @@ func TestLifecycleGolden(t *testing.T) {
 				step := recorded["step"].(map[string]any)
 				expected := recorded["result"].(map[string]any)
 				path := fmt.Sprintf("steps[%d] %s", index, step["op"])
+				if tool, ok := step["tool"].(string); ok {
+					path += " " + tool
+				}
 				seen := len(store.events)
 				result, err := store.run(t, step)
-				if replayAtEngine(step) {
-					requireEngineTool(t, path, recorded, result, err)
-				} else if expected["error"] != nil {
+				switch {
+				case step["op"] == "tool":
+					// A tool's refusals are its result; only a store failure
+					// is an error here.
+					require.NoError(t, err)
+					requireToolOutcome(t, path, recorded, result)
+				case expected["error"] != nil:
 					requireReplayError(t, expected, err)
-				} else {
+				default:
 					require.NoError(t, err)
 					requireJSONEqual(t, path+".result", expected, toComparableDocument(t, result))
 				}

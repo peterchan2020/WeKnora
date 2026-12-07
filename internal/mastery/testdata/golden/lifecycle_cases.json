@@ -8,6 +8,7 @@
   {
    "name": "register_retry_and_block",
    "path_id": "lc-register_retry_and_block",
+   "uuid_start": 16,
    "initial": {
     "progress": {
      "book_id": "lc-register_retry_and_block",
@@ -537,6 +538,7 @@
   {
    "name": "register_other_session_archives",
    "path_id": "lc-register_other_session_archives",
+   "uuid_start": 16,
    "initial": {
     "progress": {
      "book_id": "lc-register_other_session_archives",
@@ -1396,6 +1398,7 @@
   {
    "name": "register_action_and_resume_errors",
    "path_id": "lc-register_action_and_resume_errors",
+   "uuid_start": 16,
    "initial": {
     "progress": {
      "book_id": "lc-register_action_and_resume_errors",
@@ -2055,6 +2058,7 @@
   {
    "name": "register_over_answered_needs_grading",
    "path_id": "lc-register_over_answered_needs_grading",
+   "uuid_start": 16,
    "initial": {
     "progress": {
      "book_id": "lc-register_over_answered_needs_grading",
@@ -2683,6 +2687,7 @@
   {
    "name": "mark_and_answer_errors",
    "path_id": "lc-mark_and_answer_errors",
+   "uuid_start": 16,
    "initial": {
     "progress": {
      "book_id": "lc-mark_and_answer_errors",
@@ -3197,6 +3202,7 @@
   {
    "name": "grade_exact_correct_and_replay",
    "path_id": "lc-grade_exact_correct_and_replay",
+   "uuid_start": 16,
    "initial": {
     "progress": {
      "book_id": "lc-grade_exact_correct_and_replay",
@@ -4086,6 +4092,7 @@
   {
    "name": "grade_wrong_then_right_next_day",
    "path_id": "lc-grade_wrong_then_right_next_day",
+   "uuid_start": 16,
    "initial": {
     "progress": {
      "book_id": "lc-grade_wrong_then_right_next_day",
@@ -4866,6 +4873,7 @@
   {
    "name": "grade_semantic_partial",
    "path_id": "lc-grade_semantic_partial",
+   "uuid_start": 17,
    "initial": {
     "progress": {
      "book_id": "lc-grade_semantic_partial",
@@ -5755,6 +5763,7 @@
   {
    "name": "grade_semantic_ungraded_then_correct",
    "path_id": "lc-grade_semantic_ungraded_then_correct",
+   "uuid_start": 17,
    "initial": {
     "progress": {
      "book_id": "lc-grade_semantic_ungraded_then_correct",
@@ -6866,6 +6875,7 @@
   {
    "name": "grade_semantic_unavailable",
    "path_id": "lc-grade_semantic_unavailable",
+   "uuid_start": 17,
    "initial": {
     "progress": {
      "book_id": "lc-grade_semantic_unavailable",
@@ -7766,6 +7776,7 @@
   {
    "name": "grade_answer_too_long",
    "path_id": "lc-grade_answer_too_long",
+   "uuid_start": 17,
    "initial": {
     "progress": {
      "book_id": "lc-grade_answer_too_long",
@@ -8216,6 +8227,7 @@
   {
    "name": "grade_choice_unreadable_then_graded",
    "path_id": "lc-grade_choice_unreadable_then_graded",
+   "uuid_start": 17,
    "initial": {
     "progress": {
      "book_id": "lc-grade_choice_unreadable_then_graded",
@@ -9439,6 +9451,7 @@
   {
    "name": "grade_unknown_question",
    "path_id": "lc-grade_unknown_question",
+   "uuid_start": 17,
    "initial": {
     "progress": {
      "book_id": "lc-grade_unknown_question",
@@ -9556,6 +9569,7 @@
   {
    "name": "defer_flows",
    "path_id": "lc-defer_flows",
+   "uuid_start": 17,
    "initial": {
     "progress": {
      "book_id": "lc-defer_flows",
@@ -11064,6 +11078,7 @@
   {
    "name": "legacy_pending_question",
    "path_id": "lc-legacy_pending_question",
+   "uuid_start": 17,
    "initial": {
     "progress": {
      "book_id": "lc-legacy_pending_question",
@@ -11706,6 +11721,7 @@
   {
    "name": "tool_quiz_status_grade",
    "path_id": "lc-tool_quiz_status_grade",
+   "uuid_start": 17,
    "initial": {
     "progress": {
      "book_id": "lc-tool_quiz_status_grade",
@@ -13031,6 +13047,7 @@
   {
    "name": "tool_quiz_open_semantic",
    "path_id": "lc-tool_quiz_open_semantic",
+   "uuid_start": 19,
    "initial": {
     "progress": {
      "book_id": "lc-tool_quiz_open_semantic",
@@ -14093,6 +14110,7 @@
   {
    "name": "tool_assess",
    "path_id": "lc-tool_assess",
+   "uuid_start": 20,
    "initial": {
     "progress": {
      "book_id": "lc-tool_assess",

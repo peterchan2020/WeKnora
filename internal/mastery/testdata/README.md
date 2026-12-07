@@ -67,11 +67,15 @@ this repository's `frontend/src/views/knowledge/wiki/wikiGraphLayout.ts` and
 it and not of the Python engine. `generate_cases.py` runs
 `graph_communities_cases.ts` through `npx tsx` to produce it.
 
-The lifecycle fixture's tool steps belong to the tools, and
-`TestLifecycleGolden` skips the scripts that hold them until the tools are
-ported — all but the qualitative assessment, whose step already runs through
-the engine: its path, events and kept explanations are compared after every
-step, and its receipt against what the upstream tool reported.
+The lifecycle fixture's tool steps run through the tools (`tools_pipeline.go`)
+as the tutor calls them. A script's `uuid_start` is where its question ids
+start — an input, like `rng`, the shuffle's draws in order — so a tool that
+poses a question draws the same id upstream drew. Each tool step is compared
+on whether it succeeded and on every payload it handed back (a failure's text
+is not recorded upstream), and its path, events and kept explanations after
+every step. The `mastery_status` payload is compared without `learner_profile`,
+`intake_needed`, `intake_instruction` and `visual_requirements`: this build
+carries no learner profile and no visual tasks.
 
 `reply_cases.json` leaves out what Python's `json` takes and the Go decoder
 refuses (`NaN`, `Infinity`): a reply carrying those is invalid here.

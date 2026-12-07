@@ -53,10 +53,16 @@ import uuid as _uuid  # noqa: E402
 import itertools as _itertools  # noqa: E402
 
 _UUID_COUNTER = _itertools.count(1)
+# The counter's next value, so a replay can be told where a script's ids
+# start: the counter runs on across every case the generator makes.
+_UUID_NEXT = 1
 
 
 def _fixed_uuid4() -> _uuid.UUID:
-    return _uuid.UUID(int=next(_UUID_COUNTER))
+    global _UUID_NEXT
+    value = next(_UUID_COUNTER)
+    _UUID_NEXT = value + 1
+    return _uuid.UUID(int=value)
 
 
 _uuid.uuid4 = _fixed_uuid4
@@ -2110,6 +2116,9 @@ def lifecycle_cases() -> dict:
                     mastery_tools._sync_qualitative_to_question_bank = no_side_write
                     mastery_tools.random = _types.SimpleNamespace(Random=lambda: _ScriptedRNG([]))
                     initial, _, seen = snapshot(harness, 0)
+                    # Where this script's question ids start: the quiz tool
+                    # draws its id from the counter above.
+                    uuid_start = _UUID_NEXT
                     steps = []
                     previous = initial
                     for step in script:
@@ -2133,7 +2142,8 @@ def lifecycle_cases() -> dict:
                         previous = state
                         steps.append({"step": step, "result": result, "events": events,
                                       **({} if unchanged else {"state": state})})
-                    cases.append({"name": name, "path_id": path_id, "initial": initial, "steps": steps})
+                    cases.append({"name": name, "path_id": path_id, "uuid_start": uuid_start,
+                                  "initial": initial, "steps": steps})
     finally:
         (
             mastery_tools._new_service,

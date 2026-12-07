@@ -279,17 +279,17 @@ func (h *AgentStreamHandler) handleToolCall(ctx context.Context, evt event.Event
 	}
 	// Answer text streamed before a tool call was a non-terminal round's
 	// preamble, not the final answer. Drop those segments from the persisted
-	// answer so the preamble never leaks into Message.Content. A page button
-	// follows the answer instead; the engine retracts that text with a progress
-	// event if the turn goes on.
-	if !agenttools.IsPageButtonTool(data.ToolName) {
+	// answer so the preamble never leaks into Message.Content. A terminal card
+	// (a page button, a posed mastery question) follows the answer instead;
+	// the engine retracts that text with a progress event if the turn goes on.
+	if !agenttools.IsTerminalCardTool(data.ToolName) {
 		h.supersedeAnswerSegments(func(*answerSegment) bool { return true })
 	}
 	h.mu.Unlock()
 
 	metadata := map[string]interface{}{
 		"tool_name":    data.ToolName,
-		"arguments":    agenttools.SanitizeSandboxFileCallArgs(data.ToolName, data.Arguments),
+		"arguments":    agenttools.SanitizeToolCallArgsForClient(data.ToolName, data.Arguments),
 		"tool_call_id": data.ToolCallID,
 	}
 

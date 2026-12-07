@@ -23,6 +23,11 @@ const DATA_CHANGE_TOOLS = new Set([
   'run_operation', 'wiki_write_page', 'wiki_replace_text', 'wiki_rename_page', 'wiki_delete_page', 'wiki_update_issue',
 ])
 
+// Tools that only put a card in front of the user: a page button, a posed
+// mastery question. The answer text precedes them (see IsTerminalCardTool on
+// the server).
+const TERMINAL_CARD_TOOLS = new Set(['open_page', 'mastery_quiz'])
+
 export interface UseChatStreamHandlerOptions {
   messagesList: ChatMessage[]
   loading: Ref<boolean>
@@ -1185,9 +1190,10 @@ export function useChatStreamHandler(options: UseChatStreamHandlerOptions) {
       }
       case 'tool_call': {
         if (dataPayload?.tool_name === 'final_answer') break
-        // A page button follows the answer rather than starting more work; the
-        // server retracts that text with a progress event if the turn goes on.
-        if (message.agentEventStream && dataPayload?.tool_name !== 'open_page') {
+        // A terminal card follows the answer rather than starting more work;
+        // the server retracts that text with a progress event if the turn
+        // goes on.
+        if (message.agentEventStream && !TERMINAL_CARD_TOOLS.has(String(dataPayload?.tool_name))) {
           let retracted = false
           for (const ev of message.agentEventStream as ChatMessage[]) {
             if (ev.type === 'answer' && !ev.superseded && ev.content && String(ev.content).trim()) {

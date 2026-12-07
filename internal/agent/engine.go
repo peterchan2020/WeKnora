@@ -1173,10 +1173,11 @@ func (e *AgentEngine) runReActIteration(
 	}
 
 	// 2. Analyze: Check for stop conditions (natural stop with no tool calls).
-	// An answer with page buttons stops like a plain answer once the buttons
-	// are offered; if one fails, the round goes on so the model can fix it.
+	// An answer with terminal cards (page buttons, a posed mastery question)
+	// stops like a plain answer once the cards are offered; if one fails, the
+	// round goes on so the model can fix it.
 	analyzed, buttonsRan := response, false
-	if answersWithPageButtons(response) {
+	if answersWithTerminalCards(response) {
 		if e.runRoundTools(ctx, state, response, &step, sessionID, assistantMessageID) {
 			return iterOutcomeBreak, nil
 		}
@@ -1359,9 +1360,9 @@ func (e *AgentEngine) runReActIteration(
 	// Thought.
 	// A tool-bearing response is an intermediate user update. Publish it on its
 	// own channel, never as reasoning or as part of the final deliverable.
-	// Page buttons that failed leave their answer text live, since the stream
-	// handler and the client keep text before a page button; retract it the
-	// same way.
+	// Terminal cards that failed leave their answer text live, since the
+	// stream handler and the client keep text before a page button or a posed
+	// question; retract it the same way.
 	progress := agenttools.StripThinkBlocks(response.Content)
 	if (buttonsRan || e.collaboration != nil && e.collaboration.Child == nil) && strings.TrimSpace(progress) != "" {
 		step.Progress = progress
@@ -1442,16 +1443,20 @@ func (e *AgentEngine) runRoundTools(
 	return true
 }
 
-// answersWithPageButtons reports whether a reply wrote its answer and only
-// offers page buttons beside it. That is a final answer, not a step: the
-// buttons render under it, and their results tell the model nothing.
-func answersWithPageButtons(response *types.ChatResponse) bool {
+// answersWithTerminalCards reports whether a reply wrote its answer and only
+// offers terminal cards beside it: page buttons or a posed mastery question.
+// That is a final answer, not a step: the cards render under the text and
+// their results tell the model nothing that continues the turn — posing a
+// mastery question ends the turn by protocol, the learner's answer arriving
+// as the next message. If one card tool fails, the round goes on so the
+// model can fix the call.
+func answersWithTerminalCards(response *types.ChatResponse) bool {
 	if len(response.ToolCalls) == 0 || isLengthFinishReason(response.FinishReason) ||
 		strings.TrimSpace(agenttools.StripThinkBlocks(response.Content)) == "" {
 		return false
 	}
 	for _, tc := range response.ToolCalls {
-		if !agenttools.IsPageButtonTool(tc.Function.Name) {
+		if !agenttools.IsTerminalCardTool(tc.Function.Name) {
 			return false
 		}
 	}

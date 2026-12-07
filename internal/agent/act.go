@@ -209,9 +209,12 @@ var toolDisplayNames = map[string]string{
 }
 
 // toolHintSensitiveArgs lists tools whose arguments should NOT be shown in hints
-// (e.g., database_query exposes raw SQL which leaks implementation details).
+// (e.g., database_query exposes raw SQL which leaks implementation details;
+// mastery_quiz's first string argument is the question stem, and any other
+// value could be the answer key).
 var toolHintSensitiveArgs = map[string]bool{
 	agenttools.ToolDatabaseQuery: true,
+	agenttools.ToolMasteryQuiz:   true,
 }
 
 // formatToolHint returns a concise human-readable hint for a tool call, e.g. `搜索网页("query text")`.
@@ -427,9 +430,12 @@ func (e *AgentEngine) emitToolOutcome(
 		Type:      event.EventAgentTool,
 		SessionID: sessionID,
 		Data: event.AgentActionData{
-			Iteration:  iteration,
-			ToolName:   toolCall.ExecutionName(),
-			ToolInput:  toolCall.ExecutionArgs(),
+			Iteration: iteration,
+			ToolName:  toolCall.ExecutionName(),
+			// Refused and panicked calls carry the provider's raw argument
+			// text; the mastery answer key is withheld from the action record
+			// the same way as from every other published copy.
+			ToolInput:  agenttools.SanitizeMasteryCallArgs(toolCall.Name, toolCall.ExecutionArgs()),
 			ToolOutput: result.Output,
 			Success:    result.Success,
 			Error:      result.Error,
@@ -563,7 +569,7 @@ func (e *AgentEngine) runToolCallAnswered(
 		Data: event.AgentToolCallData{
 			ToolCallID: tc.ID,
 			ToolName:   executionName,
-			Arguments:  agenttools.SanitizeSandboxFileCallArgs(executionName, executionArgs),
+			Arguments:  agenttools.SanitizeToolCallArgsForClient(executionName, executionArgs),
 			Iteration:  iteration,
 			Hint:       toolHint,
 		},

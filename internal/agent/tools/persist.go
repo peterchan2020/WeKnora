@@ -152,6 +152,10 @@ func SanitizeAgentStepsForStorage(steps []types.AgentStep) []types.AgentStep {
 		toolCalls := make([]types.ToolCall, len(step.ToolCalls))
 		for j, tc := range step.ToolCalls {
 			toolCalls[j] = tc
+			// The mastery answer key never belongs in storage: the trace that
+			// records the question is the learner's to expand, so redact the
+			// call arguments before anything else touches the step.
+			toolCalls[j].Args = SanitizeMasteryCallArgs(tc.Name, tc.Args)
 			if tc.Result == nil {
 				continue
 			}

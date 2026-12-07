@@ -169,6 +169,73 @@ func TestPageButtonKeepsTheAnswerBeforeIt(t *testing.T) {
 	require.Empty(t, h.finalAnswer, "progress with the answer's id retracts it")
 }
 
+// Posing a mastery question ends the turn: the text before the call is the
+// answer, and the stream event must carry the question without the answer key.
+func TestMasteryQuizKeepsTheAnswerAndRedactsTheKey(t *testing.T) {
+	streams := &capturingStreamManager{}
+	h := NewAgentStreamHandler(
+		context.Background(), "s", "m", "r", 1, time.Now(), &types.Message{},
+		streams, nil, nil, nil, nil,
+	)
+	ctx := context.Background()
+	require.NoError(t, h.handleFinalAnswer(ctx, event.Event{
+		ID: "a1", Type: event.EventAgentFinalAnswer,
+		Data: event.AgentFinalAnswerData{Content: "Which rate applies?"},
+	}))
+	require.NoError(t, h.handleToolCall(ctx, event.Event{
+		ID: "call", Type: event.EventAgentToolCall,
+		Data: event.AgentToolCallData{
+			ToolCallID: "c-quiz", ToolName: "mastery_quiz",
+			Arguments: map[string]any{
+				"question":        "Which rate applies?",
+				"options":         []any{map[string]any{"label": "A", "body": "1.25%"}},
+				"expected_answer": "12.5%",
+				"explanation":     "because 0.125 is the rate",
+				"questions":       []any{map[string]any{"expected_answer": "x"}},
+				"visual":          map[string]any{"expected_answer": "label 3"},
+			},
+		},
+	}))
+	require.Equal(t, "Which rate applies?", h.finalAnswer,
+		"a posed mastery question follows the answer")
+
+	// The answer event precedes the tool-call event in the stream.
+	require.GreaterOrEqual(t, len(streams.events), 2)
+	call := streams.events[len(streams.events)-1]
+	require.Equal(t, types.ResponseTypeToolCall, call.Type)
+	args, _ := call.Data["arguments"].(map[string]any)
+	require.NotNil(t, args)
+	require.Equal(t, "Which rate applies?", args["question"])
+	require.Nil(t, args["expected_answer"])
+	require.Nil(t, args["explanation"])
+	require.Nil(t, args["questions"])
+	require.Nil(t, args["visual"])
+	require.Len(t, args["options"], 1)
+}
+
+// A quiz call whose arguments the engine could not parse reaches the stream
+// as the provider's raw text. That copy is withheld as a whole — nothing can
+// vouch for what a broken payload contains — and the spelling of the tool
+// name does not exempt it either.
+func TestMasteryQuizStreamWithholdsUnparsableArguments(t *testing.T) {
+	streams := &capturingStreamManager{}
+	h := NewAgentStreamHandler(
+		context.Background(), "s", "m", "r", 1, time.Now(), &types.Message{},
+		streams, nil, nil, nil, nil,
+	)
+	require.NoError(t, h.handleToolCall(context.Background(), event.Event{
+		ID: "call", Type: event.EventAgentToolCall,
+		Data: event.AgentToolCallData{
+			ToolCallID: "c-quiz", ToolName: "Mastery_Quiz",
+			Arguments: map[string]any{"_raw": `{"question":"Rate?","expected_answer":"12.5%`},
+		},
+	}))
+
+	call := streams.events[len(streams.events)-1]
+	args, _ := call.Data["arguments"].(map[string]any)
+	require.Equal(t, map[string]any{"_raw_redacted": true}, args)
+}
+
 func TestProtocolAnswerReplacementOnlyResetsMatchingSegment(t *testing.T) {
 	streams := &capturingStreamManager{}
 	h := NewAgentStreamHandler(

@@ -46,6 +46,14 @@ test('a page button keeps the answer written before it', t => {
   assert.equal(message().content, 'the report')
 })
 
+test('a posed mastery question keeps the answer written before it', t => {
+  const { message, answer, call } = setup(t)
+  call({ question: 'Which rate applies?' }, 'mastery_quiz')
+  assert.equal(answer().type, 'answer')
+  assert.ok(!answer().superseded)
+  assert.equal(message().content, 'the report')
+})
+
 test('viewing a page is more work, so the text before it was a preamble', t => {
   const { answer, call } = setup(t)
   call({ page: 'settings' }, 'view_page')

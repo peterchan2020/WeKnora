@@ -436,8 +436,11 @@ func (e *AgentEngine) streamThinkingToEventBus(
 						Data: event.AgentToolCallData{
 							ToolCallID: toolCallID,
 							ToolName:   toolName,
-							Arguments:  args,
-							Iteration:  iteration,
+							// The stream callback is the first place the model's
+							// arguments leave the engine; every subscriber gets
+							// them already without the mastery answer key.
+							Arguments: agenttools.SanitizeMasteryCallArgs(toolName, args),
+							Iteration: iteration,
 						},
 					})
 				} else if toolCallID != "" && pendingToolCalls[toolCallID] && args != nil {
@@ -449,7 +452,7 @@ func (e *AgentEngine) streamThinkingToEventBus(
 						Data: event.AgentToolCallData{
 							ToolCallID: toolCallID,
 							ToolName:   toolName,
-							Arguments:  args,
+							Arguments:  agenttools.SanitizeMasteryCallArgs(toolName, args),
 							Iteration:  iteration,
 						},
 					})

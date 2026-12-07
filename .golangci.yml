@@ -15,6 +15,11 @@ linters:
       # stay on one line.
       - linters: [lll]
         source: '^\s*// @(Param|Success|Failure|x-)|(swaggertype|extensions):"'
+      # The DeepTutor port in internal/mastery keeps the engine's error
+      # messages verbatim, and the upstream messages begin with a capital.
+      - linters: [staticcheck]
+        text: "ST1005:"
+        path: internal/mastery
 formatters:
   enable:
     - gofmt

@@ -112,3 +112,34 @@ test('SSE body carries an agent-only page context', async () => {
     assert.equal(body.assistant_scope, undefined)
   } finally { stream.stopStream() }
 })
+
+test('SSE body carries the mastery card an answer or a skip came from', async () => {
+  let stream!: ReturnType<typeof useStream>
+  await renderToString(createSSRApp({ setup() { stream = useStream(); return () => null } }))
+  const send = async (params: Record<string, unknown>) => {
+    await stream.startStream({
+      session_id: 'session', query: 'B', method: 'POST', url: '/api/v1/agent-chat', agent_enabled: true, ...params,
+    })
+    assert.equal(stream.error.value, null)
+    return JSON.parse(transport.requests.at(-1)!.options.body)
+  }
+  try {
+    const answered = await send({ mastery_answer: { question_id: 'q-1', text: 'B' } })
+    assert.equal(answered.query, 'B', 'the answer is also the message the tutor reads')
+    assert.deepEqual(answered.mastery_answer, { question_id: 'q-1', text: 'B' })
+    assert.equal(Object.hasOwn(answered, 'mastery_skip'), false)
+
+    const skipped = await send({ mastery_skip: { question_id: 'q-1' } })
+    assert.deepEqual(skipped.mastery_skip, { question_id: 'q-1' })
+    assert.equal(Object.hasOwn(skipped, 'mastery_answer'), false)
+
+    const plain = await send({})
+    assert.equal(Object.hasOwn(plain, 'mastery_answer'), false)
+    assert.equal(Object.hasOwn(plain, 'mastery_skip'), false)
+
+    // An embedded chat has no card to answer on.
+    const embedded = await send({ embed_token: 'token', mastery_answer: { question_id: 'q-1', text: 'B' } })
+    assert.equal(embedded.channel, 'embed')
+    assert.equal(Object.hasOwn(embedded, 'mastery_answer'), false)
+  } finally { stream.stopStream() }
+})

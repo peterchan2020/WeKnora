@@ -2567,6 +2567,12 @@ const toolTexts = computed<Record<string, ToolText>>(() => ({
   wiki_update_issue: { label: t('agentEditor.tools.wikiUpdateIssue'), description: t('agentEditor.tools.wikiUpdateIssueDesc') },
   data_analysis: { label: t('agentEditor.tools.dataAnalysis'), description: t('agentEditor.tools.dataAnalysisDesc') },
   data_schema: { label: t('agentEditor.tools.dataSchema'), description: t('agentEditor.tools.dataSchemaDesc') },
+  mastery_status: { label: t('agentEditor.tools.masteryStatus'), description: t('agentEditor.tools.masteryStatusDesc') },
+  mastery_quiz: { label: t('agentEditor.tools.masteryQuiz'), description: t('agentEditor.tools.masteryQuizDesc') },
+  mastery_grade: { label: t('agentEditor.tools.masteryGrade'), description: t('agentEditor.tools.masteryGradeDesc') },
+  mastery_assess: { label: t('agentEditor.tools.masteryAssess'), description: t('agentEditor.tools.masteryAssessDesc') },
+  mastery_skip_question: { label: t('agentEditor.tools.masterySkipQuestion'), description: t('agentEditor.tools.masterySkipQuestionDesc') },
+  mastery_defer_objective: { label: t('agentEditor.tools.masteryDeferObjective'), description: t('agentEditor.tools.masteryDeferObjectiveDesc') },
 }));
 
 // 工具分组元信息
@@ -2577,6 +2583,7 @@ const toolGroups = computed(() => [
   { key: 'wiki_edit', label: t('agentEditor.tools.groupWikiEdit') },
   { key: 'wiki_issue', label: t('agentEditor.tools.groupWikiIssue') },
   { key: 'data', label: t('agentEditor.tools.groupData') },
+  { key: 'mastery', label: t('agentEditor.tools.groupMastery') },
 ]);
 
 // 知识库分组：我的 vs 共享的

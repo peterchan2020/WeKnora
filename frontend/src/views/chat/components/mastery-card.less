@@ -1,0 +1,97 @@
+// Cards of a mastery path: the question on the learner's card, the ruling on
+// it, and where the path stands. State is carried by form — a rule down the
+// left margin that changes with the verdict — not by a coloured panel.
+.mastery-card {
+  position: relative;
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  width: min(560px, 100%);
+  margin-top: 8px;
+  padding: 10px 14px 10px 16px;
+  border-left: 2px solid var(--td-component-stroke);
+  border-radius: 0 var(--app-radius-md) var(--app-radius-md) 0;
+  background: var(--td-bg-color-secondarycontainer);
+  font-size: var(--app-text-base, 14px);
+  line-height: 1.6;
+  color: var(--td-text-color-primary);
+  overflow-wrap: anywhere;
+
+  &.is-correct {
+    border-left-color: var(--td-success-color);
+  }
+
+  &.is-wrong {
+    border-left-color: var(--td-error-color);
+  }
+
+  // Closed, but nothing was judged: a dashed rule says "set aside" where a
+  // solid one would claim a verdict that was never made.
+  &.is-set-aside {
+    border-left-style: dashed;
+  }
+}
+
+.mastery-card__meta {
+  color: var(--td-text-color-placeholder);
+  font-size: var(--app-text-xs, 12px);
+  line-height: 1.6;
+}
+
+.mastery-card__text {
+  white-space: pre-wrap;
+
+  :first-child {
+    margin-top: 0;
+  }
+
+  :last-child {
+    margin-bottom: 0;
+  }
+
+  p,
+  ul,
+  ol {
+    margin: 4px 0;
+  }
+
+  ul,
+  ol {
+    padding-left: 1.4em;
+  }
+
+  pre {
+    max-width: 100%;
+    overflow-x: auto;
+  }
+}
+
+// Where an objective stands: the mastery against the gate it is read to.
+.mastery-meter {
+  position: relative;
+  flex: 1;
+  min-width: 80px;
+  height: 6px;
+  border-radius: 3px;
+  background: var(--td-bg-color-component);
+  overflow: visible;
+}
+
+.mastery-meter__fill {
+  position: absolute;
+  inset: 0 auto 0 0;
+  border-radius: 3px;
+  background: var(--td-brand-color);
+  transition: width var(--app-motion-slow, 0.3s) ease;
+}
+
+.mastery-meter__mark {
+  position: absolute;
+  top: -3px;
+  bottom: -3px;
+  width: 2px;
+  border-radius: 1px;
+  background: var(--td-text-color-secondary);
+  transform: translateX(-1px);
+}

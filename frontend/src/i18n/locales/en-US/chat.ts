@@ -349,6 +349,40 @@ export default {
     }
   },
   chat: {
+    mastery: {
+      entry: 'Mastery path',
+      newPath: 'New mastery path',
+      title: 'New mastery path',
+      reviewTitle: 'Confirm the route',
+      goal: 'Learning goal',
+      goalPlaceholder: 'What do you want to learn? For example: understand eigenvalues and diagonalisation, and diagonalise a 3×3 matrix',
+      goalHint: 'Write down what you want to achieve. Your tutor plans a route from what the knowledge base holds.',
+      knowledgeBase: 'Knowledge base',
+      kbPlaceholder: 'Choose a knowledge base',
+      kbHint: 'The route is planned from this knowledge base\'s documents, Wiki concept pages and its passages on the goal.',
+      noKnowledgeBases: 'There is no knowledge base to learn from yet. Create one and add some documents first.',
+      starter: 'I\'d like to start on this route. Let\'s begin with the first objective.',
+      name: 'Name (optional)',
+      namePlaceholder: 'Defaults to the first clause of the goal',
+      generate: 'Plan the route',
+      regenerate: 'Plan again',
+      start: 'Confirm and start learning',
+      cancel: 'Cancel',
+      generating: 'Reading the knowledge base and planning the route…',
+      generatingHint: 'This usually takes a few seconds to a minute. You can cancel at any time.',
+      unplacedThemes: 'These topics did not make it into the route: {themes}',
+      types: {
+        memory: 'Facts',
+        concept: 'Concepts',
+        procedure: 'Procedures',
+        design: 'Design'
+      },
+      errors: {
+        notFound: 'The knowledge base or the path does not exist. Please choose again.',
+        noRoute: 'No learning route could be designed for this knowledge base. Try another goal or knowledge base.',
+        failed: 'The mastery path could not be created. Please try again.'
+      }
+    },
     memoryUsedCount: 'Used {count} memories',
     memoryForget: 'Delete this memory',
     memoryForgotten: 'Memory deleted',

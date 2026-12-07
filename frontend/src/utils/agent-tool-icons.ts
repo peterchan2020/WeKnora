@@ -87,5 +87,24 @@ export function getAgentToolIconName(
   if (toolName === 'read_weknora_doc') {
     return 'file'
   }
+  // The mastery tutor's tools, by what each does to the learner's card.
+  if (toolName === 'mastery_status') {
+    return 'task'
+  }
+  if (toolName === 'mastery_quiz') {
+    return 'help-circle'
+  }
+  if (toolName === 'mastery_grade') {
+    return 'check-circle'
+  }
+  if (toolName === 'mastery_assess') {
+    return 'chat'
+  }
+  if (toolName === 'mastery_skip_question') {
+    return 'minus-circle'
+  }
+  if (toolName === 'mastery_defer_objective') {
+    return 'time'
+  }
   return 'file-paste'
 }

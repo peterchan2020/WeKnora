@@ -349,6 +349,40 @@ export default {
     }
   },
   chat: {
+    mastery: {
+      entry: '習熟パス',
+      newPath: '習熟パスを作成',
+      title: '習熟パスを作成',
+      reviewTitle: '学習ルートを確認',
+      goal: '学習目標',
+      goalPlaceholder: '何を学びたいですか？例：固有値と対角化を理解し、3×3 行列を対角化できるようになる',
+      goalHint: '達成したい目標を書いてください。チューターがナレッジベースの内容から学習ルートを計画します。',
+      knowledgeBase: 'ナレッジベース',
+      kbPlaceholder: 'ナレッジベースを選択',
+      kbHint: 'このナレッジベースのドキュメント、Wiki の概念ページ、関連する内容からルートを計画します。',
+      noKnowledgeBases: '利用できるナレッジベースがありません。先に作成してドキュメントを取り込んでください。',
+      starter: 'このルートの学習を始めたいです。最初の目標から始めてください。',
+      name: '名前（任意）',
+      namePlaceholder: '空欄の場合は目標の最初の文になります',
+      generate: 'ルートを計画',
+      regenerate: '計画し直す',
+      start: '確認して学習を始める',
+      cancel: 'キャンセル',
+      generating: 'ナレッジベースを読み取ってルートを計画しています…',
+      generatingHint: '通常は数秒〜1分ほどかかります。いつでもキャンセルできます。',
+      unplacedThemes: '次のテーマはルートに含まれませんでした：{themes}',
+      types: {
+        memory: '知識',
+        concept: '概念',
+        procedure: '手順',
+        design: '設計'
+      },
+      errors: {
+        notFound: 'ナレッジベースまたはパスが見つかりません。選び直してください。',
+        noRoute: 'このナレッジベースからは学習ルートを計画できませんでした。目標またはナレッジベースを変えてもう一度お試しください。',
+        failed: '習熟パスを作成できませんでした。もう一度お試しください。'
+      }
+    },
     memoryUsedCount: '{count}件のメモリを使用',
     memoryForget: 'このメモリを削除',
     memoryForgotten: 'メモリを削除しました',

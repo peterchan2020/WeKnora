@@ -126,6 +126,40 @@ export default {
     reconnectShort: '等待浏览器重连'
   },
   chat: {
+    mastery: {
+      entry: '精通之路',
+      newPath: '新建精通之路',
+      title: '新建精通之路',
+      reviewTitle: '确认学习路线',
+      goal: '学习目标',
+      goalPlaceholder: '你想学会什么？例如：理解特征值与对角化，并能对角化一个 3×3 矩阵',
+      goalHint: '写下你想达到的目标，导师会根据知识库里的内容规划一条路线。',
+      knowledgeBase: '知识库',
+      kbPlaceholder: '选择一个知识库',
+      kbHint: '路线根据这个知识库里的文档、Wiki 概念页和相关内容规划。',
+      noKnowledgeBases: '还没有可用的知识库，请先创建并导入文档。',
+      starter: '我想开始学习这条路线，请从第一个目标开始。',
+      name: '名称（可选）',
+      namePlaceholder: '不填则取目标的第一句话',
+      generate: '生成路线',
+      regenerate: '重新生成',
+      start: '确认并开始学习',
+      cancel: '取消',
+      generating: '正在阅读知识库并规划路线…',
+      generatingHint: '通常需要十几秒到一分钟，可以随时取消。',
+      unplacedThemes: '这些主题没有放进路线：{themes}',
+      types: {
+        memory: '记忆',
+        concept: '概念',
+        procedure: '操作',
+        design: '设计'
+      },
+      errors: {
+        notFound: '知识库或路径不存在，请重新选择。',
+        noRoute: '没能为这个知识库规划出学习路线。换个说法或知识库再试一次。',
+        failed: '新建精通之路失败，请重试。'
+      }
+    },
     memoryUsedCount: '本次使用了 {count} 条记忆',
     memoryForget: '删除这条记忆',
     memoryForgotten: '已删除这条记忆',

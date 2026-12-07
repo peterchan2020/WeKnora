@@ -38,7 +38,10 @@ export type DisplayType =
     | 'run_operation'
     | 'search_weknora_docs'
     | 'read_weknora_doc'
-    | 'work_wait';
+    | 'work_wait'
+    | 'mastery_question'
+    | 'mastery_grade'
+    | 'mastery_status';
 
 // Search result item
 export interface SearchResultItem {

@@ -126,6 +126,40 @@ export default {
     reconnectShort: '等待瀏覽器重連'
   },
   chat: {
+    mastery: {
+      entry: '精通之路',
+      newPath: '新建精通之路',
+      title: '新建精通之路',
+      reviewTitle: '確認學習路線',
+      goal: '學習目標',
+      goalPlaceholder: '你想學會什麼？例如：理解特徵值與對角化，並能對角化一個 3×3 矩陣',
+      goalHint: '寫下你想達到的目標，導師會依知識庫裡的內容規劃一條路線。',
+      knowledgeBase: '知識庫',
+      kbPlaceholder: '選擇一個知識庫',
+      kbHint: '路線依這個知識庫裡的文件、Wiki 概念頁和相關內容規劃。',
+      noKnowledgeBases: '還沒有可用的知識庫，請先建立並匯入文件。',
+      starter: '我想開始學習這條路線，請從第一個目標開始。',
+      name: '名稱（可選）',
+      namePlaceholder: '不填則取目標的第一句話',
+      generate: '產生路線',
+      regenerate: '重新產生',
+      start: '確認並開始學習',
+      cancel: '取消',
+      generating: '正在閱讀知識庫並規劃路線…',
+      generatingHint: '通常需要十幾秒到一分鐘，可以隨時取消。',
+      unplacedThemes: '這些主題沒有放進路線：{themes}',
+      types: {
+        memory: '記憶',
+        concept: '概念',
+        procedure: '操作',
+        design: '設計'
+      },
+      errors: {
+        notFound: '知識庫或路徑不存在，請重新選擇。',
+        noRoute: '沒能為這個知識庫規劃出學習路線。換個說法或知識庫再試一次。',
+        failed: '新建精通之路失敗，請重試。'
+      }
+    },
     memoryUsedCount: '本次使用了 {count} 條記憶',
     memoryForget: '刪除這條記憶',
     memoryForgotten: '已刪除這條記憶',

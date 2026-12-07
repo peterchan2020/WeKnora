@@ -264,6 +264,9 @@
 
                   <OpenPageCard v-if="showPageLinkInStep(event)" :link="event.tool_data" />
                   <PageEditCard v-if="showPageEditInStep(event)" :fill="event.tool_data" :tool-call-id="event.tool_call_id" />
+                  <MasteryQuestionCard v-if="showMasteryQuestionInStep(event)" :question="masteryQuestionOf(event)" />
+                  <MasteryGradeCard v-if="masteryGradeOf(event)" :grade="masteryGradeOf(event)" />
+                  <MasteryStatusCard v-if="masteryStatusOf(event)" :status="masteryStatusOf(event)" />
                   <div v-if="isPageReadEvent(event)" class="search-results-summary-fixed">
                     <div class="results-summary-text">{{ t('agentStream.pageAccess.viewed', { location: event.tool_data.location }) }}</div>
                   </div>
@@ -510,11 +513,14 @@
                 <div v-stable-html="renderAnswerContent(event === activeAnswerEventRef ? typedAnswer : event.content)">
                 </div>
               </div>
-              <div v-if="event === pinnedAnswerEvent && (pinnedPageLinks.length > 0 || pinnedPageEdits.length > 0)"
+              <div v-if="event === pinnedAnswerEvent
+                && (pinnedPageLinks.length > 0 || pinnedPageEdits.length > 0 || pinnedMasteryQuestions.length > 0)"
                 class="answer-page-links">
                 <OpenPageCard v-for="link in pinnedPageLinks" :key="link.tool_call_id" :link="link.tool_data" />
                 <PageEditCard v-for="edit in pinnedPageEdits" :key="edit.tool_call_id" :fill="edit.tool_data"
                   :tool-call-id="edit.tool_call_id" />
+                <MasteryQuestionCard v-for="(question, index) in pinnedMasteryQuestions" :key="`${question.questionId}-${index}`"
+                  :question="question" />
               </div>
               <div v-if="answerFullyRendered && event.done && event.content && event.content.trim()"
                 class="answer-toolbar" :class="{ 'answer-toolbar--persistent': hasArtifacts || artifactsCollecting }">
@@ -676,6 +682,9 @@
 
                 <OpenPageCard v-if="showPageLinkInStep(event)" :link="event.tool_data" />
                 <PageEditCard v-if="showPageEditInStep(event)" :fill="event.tool_data" :tool-call-id="event.tool_call_id" />
+                <MasteryQuestionCard v-if="showMasteryQuestionInStep(event)" :question="masteryQuestionOf(event)" />
+                <MasteryGradeCard v-if="masteryGradeOf(event)" :grade="masteryGradeOf(event)" />
+                <MasteryStatusCard v-if="masteryStatusOf(event)" :status="masteryStatusOf(event)" />
                 <div v-if="isPageReadEvent(event)" class="search-results-summary-fixed">
                   <div class="results-summary-text">{{ t('agentStream.pageAccess.viewed', { location: event.tool_data.location }) }}</div>
                 </div>
@@ -806,6 +815,10 @@ import ToolApprovalCard from './ToolApprovalCard.vue';
 import McpOAuthCard from './McpOAuthCard.vue';
 import OpenPageCard from './OpenPageCard.vue';
 import PageEditCard from './PageEditCard.vue';
+import MasteryQuestionCard from './MasteryQuestionCard.vue';
+import MasteryGradeCard from './MasteryGradeCard.vue';
+import MasteryStatusCard from './MasteryStatusCard.vue';
+import { readMasteryGrade, readMasteryQuestion, readMasteryStatus } from '@/utils/masteryCards';
 import { isAssistantPageLink } from '@/utils/assistantPageLink';
 import AskUserCard from './AskUserCard.vue';
 import SecureFormCard from './SecureFormCard.vue';
@@ -973,6 +986,12 @@ const TOOL_NAME_KEYS: Record<string, string> = {
   fill_page: 'agentStream.tools.fillPage',
   search_weknora_docs: 'agentStream.tools.searchWeKnoraDocs',
   read_weknora_doc: 'agentStream.tools.readWeKnoraDoc',
+  mastery_status: 'agentEditor.tools.masteryStatus',
+  mastery_quiz: 'agentEditor.tools.masteryQuiz',
+  mastery_grade: 'agentEditor.tools.masteryGrade',
+  mastery_assess: 'agentEditor.tools.masteryAssess',
+  mastery_skip_question: 'agentEditor.tools.masterySkipQuestion',
+  mastery_defer_objective: 'agentEditor.tools.masteryDeferObjective',
 };
 
 const getLocalizedToolName = (toolName?: string | null): string => {
@@ -2478,6 +2497,25 @@ const pinnedPageEdits = computed(() => {
 const showPageEditInStep = (event: any): boolean =>
   isPageEditEvent(event) && pinnedPageEdits.value.length === 0;
 
+// The mastery cards a tool call carries: the question it posed, the ruling it
+// published, or the path it reported. Null when the call carries none — which
+// is also what a call still running, or one that failed, carries.
+const masteryQuestionOf = (event: any): any => readMasteryQuestion(event);
+const masteryGradeOf = (event: any): any => readMasteryGrade(event);
+const masteryStatusOf = (event: any): any => readMasteryStatus(event);
+const isMasteryCardEvent = (event: any): boolean =>
+  Boolean(masteryQuestionOf(event) || masteryGradeOf(event) || masteryStatusOf(event));
+
+// A posed question is what the learner acts on next, so once the steps fold
+// away it moves under the final answer with the page buttons.
+const pinnedMasteryQuestions = computed(() => {
+  if (!pinnedAnswerEvent.value) return [];
+  return eventStream.value.map(masteryQuestionOf).filter(Boolean);
+});
+
+const showMasteryQuestionInStep = (event: any): boolean =>
+  Boolean(masteryQuestionOf(event)) && pinnedMasteryQuestions.value.length === 0;
+
 const isPageReadEvent = (event: any): boolean =>
   event?.type === 'tool_call' && (event.tool_name === 'read_page' || event.tool_name === 'select_tab') &&
   !event.pending && event.success !== false && !!event.tool_data?.location;
@@ -2587,6 +2625,8 @@ const hasExpandableResults = (event: any): boolean => {
   if (event?.tool_name === 'fill_page' && event.success !== false) return false;
   // The snapshot is page text for the model, not something to read here.
   if ((event?.tool_name === 'read_page' || event?.tool_name === 'select_tab') && event.success !== false) return false;
+  // A mastery card is already drawn above where the details would open.
+  if (isMasteryCardEvent(event)) return false;
   return hasResults(event);
 };
 
@@ -3750,6 +3790,10 @@ const handleAddToKnowledge = (answerEvent: any) => {
     margin-top: 12px;
 
     :deep(.open-page-card) {
+      margin-top: 0;
+    }
+
+    :deep(.mastery-card) {
       margin-top: 0;
     }
   }

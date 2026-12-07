@@ -64,7 +64,7 @@ func newMasteryServiceFixture(t *testing.T) *masteryServiceFixture {
 	sessions := &fakeMasterySessions{}
 	models := &fakeMasteryModels{}
 	service := NewMasteryService(repository.NewMasteryPathRepository(db), sessions, models,
-		&fakeMasteryKnowledgeBases{}).(*masteryService)
+		&fakeMasteryKnowledgeBases{}, nil, nil).(*masteryService)
 	service.now = func() float64 { return masteryServiceNow }
 	// The wall clock moves a second a look, so paths are told apart by when
 	// they were made, as real ones are.

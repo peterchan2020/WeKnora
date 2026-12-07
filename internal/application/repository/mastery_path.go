@@ -262,6 +262,7 @@ func (t *masteryTx) commit() error {
 		updates["revision"] = revision
 		updates["updated_at"] = clockTime(t.now)
 		updates["name"], updates["goal"], updates["status"] = t.path.Name, t.path.Goal, t.path.Status
+		updates["description"] = t.path.Description
 		t.path.State = string(state)
 	}
 	// Both kinds of change commit under the revision the path was read at: a

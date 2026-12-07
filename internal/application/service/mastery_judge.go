@@ -92,37 +92,54 @@ func (s *masteryService) judgeModel(ctx context.Context, modelID string) (chat.C
 }
 
 // askJSON requests one JSON object from the model: the instruction as its
-// system message, the payload as JSON for its user message. A reply that
-// carries no JSON object is asked for again with reasoning turned off, as a
-// reasoning model may spend its budget before the answer.
+// system message, the payload as JSON for its user message.
 func askJSON(ctx context.Context, model chat.Chat, instruction string, payload any) (any, error) {
 	encoded, err := encodePayload(payload)
 	if err != nil {
 		return nil, err
 	}
-	messages := []chat.Message{
-		{Role: "system", Content: instruction},
-		{Role: "user", Content: encoded},
+	reply, err := completeJSON(ctx, model, masteryJudgePurpose, masteryJudgeTemperature, masteryJudgeTokens,
+		[]chat.Message{
+			{Role: "system", Content: instruction},
+			{Role: "user", Content: encoded},
+		})
+	if err != nil {
+		return nil, err
 	}
-	for attempt := 0; attempt < 2; attempt++ {
-		options := &chat.ChatOptions{
-			Temperature: masteryJudgeTemperature, MaxTokens: masteryJudgeTokens,
+	if value, ok := mastery.FirstJSONValue(reply); ok {
+		if _, isObject := value.(*mastery.OrderedObject); isObject {
+			return value, nil
 		}
+	}
+	return nil, errMasteryJudgeReply
+}
+
+// completeJSON is one request for a JSON object, answered with the reply's
+// text. A reply that carries no JSON object is asked for again with reasoning
+// turned off, as a reasoning model may spend its budget before its answer;
+// the second reply is returned as written, for the caller to read or reject.
+func completeJSON(ctx context.Context, model chat.Chat, purpose string, temperature float64,
+	maxTokens int, messages []chat.Message,
+) (string, error) {
+	last := ""
+	for attempt := 0; attempt < 2; attempt++ {
+		options := &chat.ChatOptions{Temperature: temperature, MaxTokens: maxTokens}
 		if attempt > 0 {
 			off := false
 			options.Thinking = &off
 		}
-		reply, err := model.Chat(types.WithLLMCallMetadata(ctx, masteryJudgePurpose, ""), messages, options)
+		reply, err := model.Chat(types.WithLLMCallMetadata(ctx, purpose, ""), messages, options)
 		if err != nil {
-			return nil, err
+			return "", err
 		}
-		if value, ok := mastery.FirstJSONValue(reply.Content); ok {
+		last = reply.Content
+		if value, ok := mastery.FirstJSONValue(last); ok {
 			if _, isObject := value.(*mastery.OrderedObject); isObject {
-				return value, nil
+				return last, nil
 			}
 		}
 	}
-	return nil, errMasteryJudgeReply
+	return last, nil
 }
 
 // encodePayload is the payload as the judge is shown it: JSON with its

@@ -10,6 +10,8 @@ CREATE TABLE IF NOT EXISTS mastery_paths (
     knowledge_base_id VARCHAR(64) NOT NULL,
     name VARCHAR(255) NOT NULL DEFAULT '',
     goal TEXT NOT NULL DEFAULT '',
+    -- The route's one-sentence summary, as it was designed.
+    description TEXT NOT NULL DEFAULT '',
     status VARCHAR(16) NOT NULL,
     revision BIGINT NOT NULL DEFAULT 0,
     state TEXT NOT NULL,

@@ -333,6 +333,8 @@ func TestSQLiteMasteryMigrationRollsBack(t *testing.T) {
 		for _, index := range indexes {
 			require.Equalf(t, up, sqliteIndexExists(t, sqlDB, index), "index %s", index)
 		}
+		require.Equalf(t, up, sqliteColumnExists(t, sqlDB, "mastery_paths", "description"),
+			"column mastery_paths.description")
 	}
 	pose := func(pathID, interactionID, status string) error {
 		_, err := sqlDB.Exec(`INSERT INTO mastery_interactions
@@ -343,6 +345,24 @@ func TestSQLiteMasteryMigrationRollsBack(t *testing.T) {
 	}
 	// One open question per path; each path names its own questions.
 	assertSchema(true)
+	// A path carries its route's summary beside its goal, and one written
+	// before the column reads as a path with none.
+	_, err = sqlDB.Exec(`INSERT INTO mastery_paths
+		(id, tenant_id, user_id, knowledge_base_id, name, goal, status, state)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?)`, "path-9", 7, "learner", "kb-1", "Vectors", "Diagonalise", "draft", "{}")
+	require.NoError(t, err)
+	summary := func() string {
+		t.Helper()
+		var description string
+		require.NoError(t, sqlDB.QueryRow(
+			`SELECT description FROM mastery_paths WHERE id = ?`, "path-9").Scan(&description))
+		return description
+	}
+	require.Empty(t, summary(), "a path without a summary reads as one with none")
+	_, err = sqlDB.Exec(`UPDATE mastery_paths SET description = ? WHERE id = ?`,
+		"From vectors to eigenvalues.", "path-9")
+	require.NoError(t, err)
+	require.Equal(t, "From vectors to eigenvalues.", summary())
 	require.NoError(t, pose("path-1", "q1", "awaiting_input"))
 	require.NoError(t, pose("path-2", "q1", "registered"))
 	for _, status := range []string{"registered", "awaiting_input", "answered"} {

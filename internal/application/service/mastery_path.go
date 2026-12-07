@@ -23,6 +23,10 @@ var (
 	ErrMasteryKnowledgeBaseRequired = errors.New("mastery path knowledge base is required")
 	ErrMasteryPathNoOutline         = errors.New("mastery path has no outline yet")
 	ErrMasteryPathNotActive         = errors.New("mastery path is not active")
+	// ErrMasteryKnowledgeBaseNotFound is a knowledge base a path cannot be
+	// built on. Another tenant's is reported the same way: whether it exists
+	// is not the caller's to learn.
+	ErrMasteryKnowledgeBaseNotFound = errors.New("mastery path knowledge base is not found")
 )
 
 // masteryPathNameMaxLen is the width of the path's name column.
@@ -33,6 +37,10 @@ type masteryService struct {
 	sessions       interfaces.SessionRepository
 	models         interfaces.ModelService
 	knowledgeBases interfaces.KnowledgeBaseService
+	// wikiPages and knowledge are what a route is read off: the concept
+	// pages of a knowledge base, and the documents it holds.
+	wikiPages interfaces.WikiPageService
+	knowledge interfaces.KnowledgeService
 	// now is the engine's clock, in seconds; a test pins it.
 	now   func() float64
 	wall  func() time.Time
@@ -40,15 +48,18 @@ type masteryService struct {
 }
 
 // NewMasteryService keeps the paths, the sessions bound to them, the model
-// that judges their answers and the knowledge bases they draw on together.
-// The session is written through the repository rather than the session
-// service, which depends on the agent service the tutor's tools sit under.
+// that judges their answers and designs their routes, and the knowledge bases
+// they draw on together. The session is written through the repository
+// rather than the session service, which depends on the agent service the
+// tutor's tools sit under.
 func NewMasteryService(paths interfaces.MasteryPathRepository,
 	sessions interfaces.SessionRepository, models interfaces.ModelService,
-	knowledgeBases interfaces.KnowledgeBaseService,
+	knowledgeBases interfaces.KnowledgeBaseService, wikiPages interfaces.WikiPageService,
+	knowledge interfaces.KnowledgeService,
 ) interfaces.MasteryService {
 	return &masteryService{
 		paths: paths, sessions: sessions, models: models, knowledgeBases: knowledgeBases,
+		wikiPages: wikiPages, knowledge: knowledge,
 		now:   func() float64 { return float64(time.Now().UnixNano()) / 1e9 },
 		wall:  time.Now,
 		newID: uuid.NewString,
@@ -69,6 +80,16 @@ func cutRunes(text string, limit int) string {
 func (s *masteryService) CreatePath(ctx context.Context, tenantID uint64, userID,
 	knowledgeBaseID, name, goal string,
 ) (*types.MasteryPath, error) {
+	return s.createPath(ctx, tenantID, userID, knowledgeBaseID, name, goal, nil, s.newID)
+}
+
+// createPath is CreatePath with a route that goes in with the path, so that
+// a draft is created with its outline or not at all. newID names the path,
+// and is asked only once there is a path to name: a route has to be designed
+// before then, under the id it will be filed at.
+func (s *masteryService) createPath(ctx context.Context, tenantID uint64, userID,
+	knowledgeBaseID, name, goal string, outline *mastery.DesignedOutline, newID func() string,
+) (*types.MasteryPath, error) {
 	goal = strings.TrimSpace(goal)
 	if goal == "" {
 		return nil, ErrMasteryGoalRequired
@@ -79,12 +100,25 @@ func (s *masteryService) CreatePath(ctx context.Context, tenantID uint64, userID
 	}
 	name = cutRunes(strings.TrimSpace(name), masteryPathNameMaxLen)
 	if name == "" {
+		// Unnamed by the learner: the goal's own opening clause, so the
+		// card shows the sentence they wrote and not a paragraph of it.
+		name = cutRunes(mastery.ProvisionalName(goal), masteryPathNameMaxLen)
+	}
+	if name == "" {
 		name = cutRunes(goal, masteryPathNameMaxLen)
 	}
 
-	id := s.newID()
+	id := newID()
 	progress := mastery.NewLearningProgress(id, s.now())
 	progress.Name = name
+	description := ""
+	if outline != nil {
+		// The path opens on the first of its modules, as a route installed
+		// on a path that had none does.
+		mastery.ReplaceModules(progress, outline.Modules)
+		progress.CurrentModuleID, progress.CurrentKpIndex = outline.Modules[0].ID, 0
+		description = outline.Description
+	}
 	state, err := json.Marshal(progress)
 	if err != nil {
 		return nil, err
@@ -92,7 +126,8 @@ func (s *masteryService) CreatePath(ctx context.Context, tenantID uint64, userID
 	stamp := s.wall()
 	path := &types.MasteryPath{
 		ID: id, TenantID: tenantID, UserID: userID, KnowledgeBaseID: knowledgeBaseID,
-		Name: name, Goal: goal, Status: types.MasteryPathDraft, State: string(state),
+		Name: name, Goal: goal, Description: description,
+		Status: types.MasteryPathDraft, State: string(state),
 		CreatedAt: stamp, UpdatedAt: stamp,
 	}
 	if err := s.paths.CreatePath(ctx, path); err != nil {

@@ -58,6 +58,15 @@ type MasteryService interface {
 	// CreatePath starts a path as a draft: a goal, no outline, no progress.
 	CreatePath(ctx context.Context, tenantID uint64, userID, knowledgeBaseID, name, goal string,
 	) (*types.MasteryPath, error)
+	// DraftPath builds a path on a knowledge base around a goal and returns
+	// the draft with its outline. The route is designed from what the base
+	// holds, read in the language of the request.
+	DraftPath(ctx context.Context, tenantID uint64, userID, knowledgeBaseID, name, goal string,
+	) (*types.MasteryPathDesign, error)
+	// DescribePath reads one of the user's paths with its outline.
+	DescribePath(ctx context.Context, tenantID uint64, userID, pathID string) (*types.MasteryPathView, error)
+	// DescribePaths reads the user's paths with their outlines, newest first.
+	DescribePaths(ctx context.Context, tenantID uint64, userID string) ([]*types.MasteryPathView, error)
 	// GetPath reads one of the user's paths.
 	GetPath(ctx context.Context, tenantID uint64, userID, pathID string) (*types.MasteryPath, error)
 	// ListPaths reads the user's paths, newest first.

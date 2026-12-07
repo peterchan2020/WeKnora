@@ -52,6 +52,10 @@ func TestPostgresMasteryMigration(t *testing.T) {
 				"SELECT count(*) FROM pg_indexes WHERE indexname = $1", index).Scan(&found))
 			require.Equalf(t, up, found == 1, "index %s", index)
 		}
+		var described int
+		require.NoError(t, db.QueryRow(`SELECT count(*) FROM information_schema.columns
+			WHERE table_name = 'mastery_paths' AND column_name = 'description'`).Scan(&described))
+		require.Equalf(t, up, described == 1, "column mastery_paths.description")
 	}
 	stamp := time.Unix(1_800_000_000, 0).UTC()
 	pose := func(pathID, interactionID, status string) error {
@@ -95,4 +99,15 @@ func TestPostgresMasteryMigration(t *testing.T) {
 	}
 	require.NoError(t, pose("path-1", "q3", "graded"))
 	require.NoError(t, pose("path-1", "q4", "abandoned"))
+
+	// A path carries its route's summary beside its goal.
+	_, err = db.Exec(`INSERT INTO mastery_paths
+		(id, tenant_id, user_id, knowledge_base_id, name, goal, description, status, state)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
+		"path-9", 7, "learner", "kb-1", "Vectors", "Diagonalise", "From vectors to eigenvalues.", "draft", "{}")
+	require.NoError(t, err)
+	var description string
+	require.NoError(t, db.QueryRow(
+		`SELECT description FROM mastery_paths WHERE id = $1`, "path-9").Scan(&description))
+	require.Equal(t, "From vectors to eigenvalues.", description)
 }

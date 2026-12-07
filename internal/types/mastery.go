@@ -25,7 +25,9 @@ type MasteryPath struct {
 	KnowledgeBaseID string `json:"knowledge_base_id" gorm:"type:varchar(64);not null"`
 	Name            string `json:"name"            gorm:"type:varchar(255);not null;default:''"`
 	Goal            string `json:"goal"            gorm:"type:text;not null;default:''"`
-	Status          string `json:"status"          gorm:"type:varchar(16);not null"`
+	// Description is the route's one-sentence summary, as it was designed.
+	Description string `json:"description"     gorm:"type:text;not null;default:''"`
+	Status      string `json:"status"          gorm:"type:varchar(16);not null"`
 	// Revision is the fence when a unit of work ran without the row lock: a
 	// commit carries the revision it read, and fails if the path moved.
 	Revision int64  `json:"-" gorm:"not null;default:0"`
@@ -77,3 +79,45 @@ type MasteryInteraction struct {
 
 // TableName pins the table to the migration's exact name.
 func (MasteryInteraction) TableName() string { return "mastery_interactions" }
+
+// MasteryObjectiveView is one objective of a path's outline.
+type MasteryObjectiveView struct {
+	ID   string `json:"id"`
+	Name string `json:"name"`
+	Type string `json:"type"`
+}
+
+// MasteryModuleView is one module of a path's outline.
+type MasteryModuleView struct {
+	ID        string `json:"id"`
+	Name      string `json:"name"`
+	Order     int    `json:"order"`
+	Objective string `json:"objective"`
+	// KnowledgePoints are the module's objectives, in the order they are met.
+	KnowledgePoints []MasteryObjectiveView `json:"knowledge_points"`
+}
+
+// MasteryPathView is a path as the learner reads it: the row, with the
+// outline its aggregate holds. It carries nothing of the learner's progress.
+type MasteryPathView struct {
+	ID              string              `json:"id"`
+	Name            string              `json:"name"`
+	Goal            string              `json:"goal"`
+	Description     string              `json:"description"`
+	Status          string              `json:"status"`
+	KnowledgeBaseID string              `json:"knowledge_base_id"`
+	Modules         []MasteryModuleView `json:"modules"`
+	Revision        int64               `json:"revision"`
+	CreatedAt       time.Time           `json:"created_at"`
+	UpdatedAt       time.Time           `json:"updated_at"`
+}
+
+// MasteryPathDesign is a path as designing it left the draft: the path with
+// its outline, and what the design could not place.
+type MasteryPathDesign struct {
+	*MasteryPathView
+	// UnplacedThemes are the concept-page themes of the knowledge base that
+	// no module says it is built from: every one of them when the route was
+	// designed from the goal and the excerpts alone.
+	UnplacedThemes []string `json:"unplaced_themes"`
+}

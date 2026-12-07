@@ -4,12 +4,14 @@ import (
 	"encoding/xml"
 	"io"
 	"os"
+	"regexp"
 	"strings"
 	"testing"
 
 	"github.com/Tencent/WeKnora/internal/agent/skills"
 	"github.com/Tencent/WeKnora/internal/agent/tools"
 	"github.com/Tencent/WeKnora/internal/config"
+	"github.com/Tencent/WeKnora/internal/mastery"
 	"github.com/Tencent/WeKnora/internal/modelcontext"
 	"github.com/Tencent/WeKnora/internal/models/chat"
 	"github.com/Tencent/WeKnora/internal/types"
@@ -210,6 +212,117 @@ func TestDefaultTemplatesComposeWithBrowserCitationsAndOutputPolicy(t *testing.T
 					}
 				})
 			}
+		}
+	}
+}
+
+// The turn protocol of a mastery path is stated with the tools wherever the
+// tutor's quiz is registered, and nowhere else.
+func TestMasteryTurnProtocolRidesWithTheQuiz(t *testing.T) {
+	without := BuildSystemPromptWithOptions(nil, false, &BuildSystemPromptOptions{
+		SelectedTools: []string{tools.ToolMasteryStatus, tools.ToolSearchKnowledge},
+	}, "Custom")
+	require.NotContains(t, without, "mastery_quiz")
+
+	with := BuildSystemPromptWithOptions(nil, false, &BuildSystemPromptOptions{
+		SelectedTools: []string{tools.ToolMasteryQuiz, tools.ToolMasteryGrade, tools.ToolSearchKnowledge},
+	}, "Custom")
+	require.Contains(t, with, "a successful mastery_quiz ends the turn")
+	require.Contains(t, with, "give feedback instead of calling mastery_grade for it again")
+	require.Contains(t, with, "trust its `next` for what to work on")
+}
+
+// The tutor ships as a built-in agent with its prompt beside it: the agent
+// names the tutor's tools and the template, the template exists in both of
+// its languages, and the guidance the status snapshot leaves out has somewhere
+// to go in each. What this build does not mount is promised nowhere.
+func TestMasteryTutorShipsWithItsPrompt(t *testing.T) {
+	data, err := os.ReadFile("../../config/builtin_agents.yaml")
+	require.NoError(t, err)
+	var agents struct {
+		BuiltinAgents []types.BuiltinAgentEntry `yaml:"builtin_agents"`
+	}
+	require.NoError(t, yaml.Unmarshal(data, &agents))
+	var tutor *types.BuiltinAgentEntry
+	for i := range agents.BuiltinAgents {
+		if agents.BuiltinAgents[i].ID == types.BuiltinMasteryTutorID {
+			tutor = &agents.BuiltinAgents[i]
+		}
+	}
+	require.NotNil(t, tutor)
+	require.True(t, tutor.IsBuiltin)
+	require.Equal(t, types.AgentModeSmartReasoning, tutor.Config.AgentMode)
+	require.Equal(t, "mastery_tutor", tutor.Config.SystemPromptID)
+	for _, locale := range []string{"default", "zh-CN", "zh-TW", "ja-JP", "ko-KR"} {
+		require.NotEmpty(t, tutor.I18n[locale].Name, locale)
+		require.NotEmpty(t, tutor.I18n[locale].Description, locale)
+	}
+	// The tutor's own tools and the readers it teaches from. No ask_user: a
+	// mastery question is a card that ends the turn, so nothing suspends a run.
+	require.ElementsMatch(t, []string{
+		tools.ToolMasteryStatus, tools.ToolMasteryQuiz, tools.ToolMasteryGrade, tools.ToolMasteryAssess,
+		tools.ToolMasterySkipQuestion, tools.ToolMasteryDeferObjective,
+		tools.ToolSearchKnowledge, tools.ToolReadDocument, tools.ToolListDocuments,
+		tools.ToolWikiSearch, tools.ToolWikiReadPage,
+	}, tutor.Config.AllowedTools)
+	require.False(t, tutor.Config.WebSearchEnabled)
+	// Opened from a path's session, not the agent picker; hidden from
+	// management, it runs on the workspace's model.
+	require.NotContains(t, types.GetBuiltinAgentIDs(), types.BuiltinMasteryTutorID)
+	require.True(t, types.UsesWorkspaceModelFallback(&types.CustomAgent{
+		ID: types.BuiltinMasteryTutorID, IsBuiltin: true,
+	}))
+
+	data, err = os.ReadFile("../../config/prompt_templates/agent_system_prompt.yaml")
+	require.NoError(t, err)
+	var file struct {
+		Templates []config.PromptTemplate `yaml:"templates"`
+	}
+	require.NoError(t, yaml.Unmarshal(data, &file))
+	var template *config.PromptTemplate
+	for i := range file.Templates {
+		if file.Templates[i].ID == tutor.Config.SystemPromptID {
+			template = &file.Templates[i]
+		}
+	}
+	require.NotNil(t, template, "the agent's system_prompt_id names a template")
+	require.NotEmpty(t, template.I18n["zh-CN"].Content)
+
+	protocol := map[string][]string{
+		"en": {
+			"the turn ends there", "ends on a colon", "<engine_ruling>",
+			"do not call `mastery_grade` for it again", "not every turn poses a question",
+		},
+		"zh-CN": {
+			"本轮到此为止", "以冒号结尾", "<engine_ruling>",
+			"不要再为它调用 `mastery_grade`", "并不是每一轮都要出题",
+		},
+	}
+	mounted := []string{
+		"mastery_status", "mastery_quiz", "mastery_grade", "mastery_assess",
+		"mastery_skip_question", "mastery_defer_objective",
+		"answer_pending", "probe", "practice", "assess", "review", "complete",
+	}
+	notMounted := []string{
+		"mastery_build", "mastery_revise", "mastery_mode", "mastery_profile",
+		"mastery_repair_question", "mastery_record", "mastery_paths", "mastery_switch",
+		"read_source", "Topic Materials", "ask_user", "learner_profile", "intake",
+	}
+	leftover := regexp.MustCompile(`\{[a-z_]+\}`)
+	texts := map[string]string{"en": template.Content, "zh-CN": template.I18n["zh-CN"].Content}
+	for language, content := range texts {
+		guide := mastery.StatusGuide(content)
+		require.False(t, leftover.MatchString(guide), "%s: a token the server does not fill", language)
+		require.Contains(t, guide, mastery.WorkingBriefInstruction, language)
+		require.Contains(t, guide, mastery.OpenQuestionInstruction, language)
+		for _, said := range protocol[language] {
+			require.Contains(t, content, said, language)
+		}
+		for _, tool := range mounted {
+			require.Contains(t, content, tool, language)
+		}
+		for _, absent := range notMounted {
+			require.NotContains(t, content, absent, language)
 		}
 	}
 }

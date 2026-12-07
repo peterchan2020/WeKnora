@@ -240,6 +240,17 @@ var toolHandlePolicies = map[string]toolHandlePolicy{
 	// never carry knowledge identifiers.
 	"work_wait":   {},
 	"work_cancel": {},
+	// The tutor's tools speak of the path's own objectives, questions and the
+	// learner's words. The knowledge base a path draws on appears once, in
+	// mastery_status: a durable id the model already holds a handle for is
+	// compacted like any other, but nothing is mined for sources — a question
+	// is grounded by searching the knowledge base, not by the path's metadata.
+	"mastery_status":          {},
+	"mastery_quiz":            {},
+	"mastery_grade":           {},
+	"mastery_assess":          {},
+	"mastery_skip_question":   {},
+	"mastery_defer_objective": {},
 }
 
 // HasToolPolicy reports whether a tool has an explicit model-handle policy.

@@ -18,6 +18,10 @@ type ToolExecContext struct {
 	ToolCallID         string
 	UserID             string // principal storage ID of the originating session; used by HITL gates for authorization (issue #1173)
 	EventBus           *event.EventBus
+	// UserQuery is the text of the user's message this turn answers, as they
+	// wrote it. A tool that must act on what the user actually said — never on
+	// a version a model authored — reads it here.
+	UserQuery string
 	// ApprovalCtx is the parent ctx WITHOUT defaultToolExecTimeout; used when the tool
 	// must wait for human approval that may exceed normal tool exec timeout (issue #1173).
 	// Falls back to the per-tool execCtx when nil.

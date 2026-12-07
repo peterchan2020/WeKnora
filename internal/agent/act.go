@@ -206,6 +206,12 @@ var toolDisplayNames = map[string]string{
 	agenttools.ToolWriteSandboxFile:          "写入沙箱文件",
 	agenttools.ToolEditSandboxFile:           "编辑沙箱文件",
 	agenttools.ToolShellExec:                 "执行沙箱命令",
+	agenttools.ToolMasteryStatus:             "查看精通进度",
+	agenttools.ToolMasteryQuiz:               "出题",
+	agenttools.ToolMasteryGrade:              "判分",
+	agenttools.ToolMasteryAssess:             "评估理解",
+	agenttools.ToolMasterySkipQuestion:       "跳过本题",
+	agenttools.ToolMasteryDeferObjective:     "暂缓目标",
 }
 
 // toolHintSensitiveArgs lists tools whose arguments should NOT be shown in hints
@@ -629,6 +635,7 @@ func (e *AgentEngine) runToolCallAnswered(
 		EventBus:           e.eventBus,
 		ToolCallID:         tc.ID,
 		UserID:             principal.StorageID(),
+		UserQuery:          e.turnQuery(),
 		// ApprovalCtx keeps the round-level ctx without the per-tool execution timeout,
 		// so MCP tool human-approval (issue #1173) can legitimately block longer.
 		ApprovalCtx: toolCtx,

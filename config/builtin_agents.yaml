@@ -335,3 +335,66 @@ builtin_agents:
       vector_threshold: 0.5
       rerank_top_k: 10
       rerank_threshold: 0.3
+
+  # Opened from a mastery path's chat session, never from the agent picker: the
+  # tutor's tools act on the path the session is bound to and on nothing else.
+  # Like the other internal agents it has no model of its own — the run takes
+  # the chat model from the path's knowledge base or the system default — and
+  # that model is also the one that judges what a stored answer key cannot
+  # settle.
+  - id: "builtin-mastery-tutor"
+    avatar: "🎓"
+    is_builtin: true
+    i18n:
+      default:
+        name: "Mastery Tutor"
+        description: "One-on-one tutor that walks a learner through a mastery path, one gated objective at a time"
+      zh-CN:
+        name: "精通之路导师"
+        description: "一对一导师，带着学习者沿精通之路逐个攻克设有掌握门槛的目标"
+      zh-TW:
+        name: "精通之路導師"
+        description: "一對一導師，帶著學習者沿精通之路逐個攻克設有掌握門檻的目標"
+      ja-JP:
+        name: "習熟パスチューター"
+        description: "習熟パスに沿ってゲート付きの目標を一つずつクリアしていく、一対一のチューター"
+      ko-KR:
+        name: "숙달 경로 튜터"
+        description: "숙달 경로를 따라 게이트가 있는 목표를 하나씩 통과하도록 이끄는 일대일 튜터"
+    config:
+      agent_mode: "smart-reasoning"
+      agent_type: "custom"
+      system_prompt_id: "mastery_tutor"
+      temperature: 0.7
+      max_completion_tokens: 0
+      max_iterations: 30
+      # A session opened on a path is bound to the path's knowledge base, and
+      # the run is scoped to that base whatever the request names.
+      kb_selection_mode: "selected"
+      retrieve_kb_only_when_mentioned: false
+      history_turns: 20
+      # No ask_user: a mastery question is its own card and ends the turn
+      # instead of suspending the run, and anything else the tutor wants to
+      # ask it asks in its own words. The Wiki tools register only when the
+      # path's knowledge base has a Wiki.
+      allowed_tools:
+        - "mastery_status"
+        - "mastery_quiz"
+        - "mastery_grade"
+        - "mastery_assess"
+        - "mastery_skip_question"
+        - "mastery_defer_objective"
+        - "search_knowledge"
+        - "read_document"
+        - "list_documents"
+        - "wiki_search"
+        - "wiki_read_page"
+      web_search_enabled: false
+      web_search_max_results: 0
+      reflection_enabled: false
+      multi_turn_enabled: true
+      embedding_top_k: 10
+      keyword_threshold: 0.3
+      vector_threshold: 0.5
+      rerank_top_k: 10
+      rerank_threshold: 0.3

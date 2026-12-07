@@ -7,6 +7,7 @@ package agent
 
 import (
 	"context"
+	"encoding/json"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -138,4 +139,27 @@ func TestOpeningRulingIsToldApartFromTheModelsCalls(t *testing.T) {
 	require.False(t, isOpeningRuling(mixed))
 	require.Equal(t, 1, countTotalToolCalls([]types.AgentStep{mixed}),
 		"only the model's call is work a failing round could draw on")
+}
+
+// The tools that act on what the learner wrote read the turn's own message
+// from their execution context: the query the turn began with, as the learner
+// wrote it — not anything a model put in the call.
+func TestToolExecContextCarriesTheTurnsMessage(t *testing.T) {
+	engine := newTestEngine(t, &mockChat{})
+	engine.toolRegistry = agenttools.NewToolRegistry()
+	engine.beginTurn("  the learner's own words  ", nil, &types.AgentState{})
+	var got string
+	engine.toolRegistry.RegisterTool(&orderedTestTool{
+		BaseTool: agenttools.NewBaseTool(agenttools.ToolMasteryGrade, "", json.RawMessage(`{"type":"object"}`)),
+		run: func(ctx context.Context) *types.ToolResult {
+			meta, ok := agenttools.ToolExecFromContext(ctx)
+			require.True(t, ok)
+			got = meta.UserQuery
+			return &types.ToolResult{Success: true}
+		},
+	})
+	engine.executeToolCallsParallel(context.Background(), &types.ChatResponse{ToolCalls: []types.LLMToolCall{
+		{ID: "a", Function: types.FunctionCall{Name: agenttools.ToolMasteryGrade, Arguments: `{"answer":"x"}`}},
+	}}, &types.AgentStep{}, 0, "session", "message")
+	require.Equal(t, "  the learner's own words  ", got)
 }

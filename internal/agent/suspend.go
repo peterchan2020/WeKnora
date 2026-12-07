@@ -163,6 +163,14 @@ func (e *AgentEngine) beginTurn(query string, imageURLs []string, state *types.A
 	e.progress.collaborationDeliveries = nil
 }
 
+// turnQuery is the user's message this turn answers, for the tools that act
+// on what the user actually wrote.
+func (e *AgentEngine) turnQuery() string {
+	e.progress.mu.Lock()
+	defer e.progress.mu.Unlock()
+	return e.progress.query
+}
+
 func (e *AgentEngine) recordSteerMessage(id, content string) {
 	e.progress.mu.Lock()
 	defer e.progress.mu.Unlock()

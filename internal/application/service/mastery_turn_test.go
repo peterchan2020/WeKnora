@@ -140,4 +140,37 @@ func TestMasteryToolsAllowedFollowsTheWhitelist(t *testing.T) {
 	require.False(t, masteryToolsAllowed(nil))
 }
 
+// The tutor's tools are registered where the agent's allowlist names them,
+// and only where there is a mastery service to run them.
+func TestMasteryToolsFollowTheAllowlist(t *testing.T) {
+	all := []string{
+		tools.ToolMasteryStatus, tools.ToolMasteryQuiz, tools.ToolMasteryGrade,
+		tools.ToolMasteryAssess, tools.ToolMasterySkipQuestion, tools.ToolMasteryDeferObjective,
+	}
+	register := func(mastery interfaces.MasteryService, allowed ...string) *tools.ToolRegistry {
+		registry := tools.NewToolRegistry()
+		svc := &agentService{masteryService: mastery}
+		require.NoError(t, svc.registerTools(tagTargetContext(), registry,
+			&types.AgentConfig{AllowedTools: allowed}, nil, &fakeMasteryChat{}, "session-1", nil))
+		return registry
+	}
+
+	registry := register(&fakeMasteryOpener{}, all...)
+	require.ElementsMatch(t, all, registry.ListTools())
+	for _, name := range all {
+		tool, err := registry.GetTool(name)
+		require.NoError(t, err, name)
+		require.Equal(t, name, tool.Name())
+	}
+
+	// An agent that names the status alone gets the status alone: the default
+	// tool set never poses a mastery question.
+	registry = register(&fakeMasteryOpener{}, tools.ToolMasteryStatus, tools.ToolThinking)
+	require.ElementsMatch(t, []string{tools.ToolMasteryStatus, tools.ToolThinking}, registry.ListTools())
+
+	// Without the mastery service none are registered, and nothing fails.
+	registry = register(nil, all...)
+	require.Empty(t, registry.ListTools())
+}
+
 var _ chat.Chat = (*fakeMasteryChat)(nil)

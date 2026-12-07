@@ -29,10 +29,7 @@ func (s *agentService) openMasteryTurn(ctx context.Context, engine interfaces.Ag
 		return
 	}
 	// The tutor's own model judges what the stored key cannot settle.
-	modelID := ""
-	if chatModel != nil {
-		modelID = chatModel.GetModelID()
-	}
+	modelID := chatModelID(chatModel)
 	opening, err := s.masteryService.OpenTurn(ctx, tenantID, sessionID, messageID,
 		config.MasteryAnswer, config.MasterySkip, modelID)
 	if err != nil {
@@ -50,4 +47,13 @@ func (s *agentService) openMasteryTurn(ctx context.Context, engine interfaces.Ag
 func masteryToolsAllowed(config *types.AgentConfig) bool {
 	return config != nil &&
 		slices.Contains(tools.EffectiveAllowedTools(config.AllowedTools), tools.ToolMasteryQuiz)
+}
+
+// chatModelID is the model that judges what a stored key cannot settle: the
+// tutor's own. Empty is the workspace's utility model.
+func chatModelID(model chat.Chat) string {
+	if model == nil {
+		return ""
+	}
+	return model.GetModelID()
 }

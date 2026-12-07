@@ -70,10 +70,12 @@ func TestAnswersWithTerminalCardsRejectsLengthTruncation(t *testing.T) {
 }
 
 // The tool-call hint chip renders arguments for most tools; a mastery quiz
-// call must never show them, since any value could be the answer key.
+// call must never show them, since any value could be the answer key. It is
+// named like the tutor's other tools, which have none to hide.
 func TestFormatToolHintHidesMasteryQuizArguments(t *testing.T) {
-	require.Equal(t, "mastery_quiz", formatToolHint(agenttools.ToolMasteryQuiz,
+	require.Equal(t, "出题", formatToolHint(agenttools.ToolMasteryQuiz,
 		map[string]any{"question": "Which rate applies?", "expected_answer": "12.5%"}))
+	require.Equal(t, `判分("B")`, formatToolHint(agenttools.ToolMasteryGrade, map[string]any{"answer": "B"}))
 }
 
 // A quiz call cut off at the completion-token cap is refused, but it is still

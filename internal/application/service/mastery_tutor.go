@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Tencent/WeKnora/internal/agent/tools"
 	"github.com/Tencent/WeKnora/internal/logger"
 	"github.com/Tencent/WeKnora/internal/mastery"
 	"github.com/Tencent/WeKnora/internal/types"
@@ -37,6 +38,10 @@ const (
 func (s *masteryService) Status(ctx context.Context, tenantID uint64, pathID string,
 	options mastery.StatusOptions,
 ) (*mastery.ToolOutcome, error) {
+	// The clock is the service's: a caller that names no time means now.
+	if options.Now == 0 {
+		options.Now = s.now()
+	}
 	path, err := s.paths.GetPath(ctx, tenantID, pathID)
 	if err != nil {
 		return nil, err
@@ -164,7 +169,7 @@ func (s *masteryService) gradeCardAnswer(ctx context.Context, tenantID uint64, p
 		return nil, rejected(staleCard, mastery.StaleCardRejection)
 	}
 	return grade, types.AgentSteps{rulingStep(callID, masteryGradeTool, args, &types.ToolResult{
-		Success: true, Output: outcome.Content, Data: outcome.Metadata,
+		Success: true, Output: outcome.Content, Data: tools.MasteryToolData(masteryGradeTool, outcome.Metadata),
 	})}
 }
 

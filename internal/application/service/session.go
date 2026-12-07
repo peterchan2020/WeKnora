@@ -165,6 +165,9 @@ type sessionService struct {
 	hostDesktop           bool
 	hostSkillTree         HostSkillTree
 	memoryService         interfaces.MemoryService // Service for cross-session long-term memory
+	// masteryService finds the path a chat session is bound to: a turn on a
+	// mastery path teaches from the path's own knowledge base.
+	masteryService interfaces.MasteryService
 	// sandboxConfigRepo and tenantSkillRepo answer "which installed skills can
 	// this turn actually invoke". They are repositories rather than
 	// TenantSkillService because that service depends on this one.
@@ -206,6 +209,7 @@ func NewSessionService(cfg *config.Config,
 	sandboxPolicy WorkspaceSandboxPolicy,
 	hostSandbox HostSandboxManager,
 	memoryService interfaces.MemoryService,
+	masteryService interfaces.MasteryService,
 	sandboxConfigRepo repository.TenantSandboxConfigRepository,
 	tenantSkillRepo repository.TenantSkillRepository,
 	busyGate *SessionBusyGate,
@@ -234,6 +238,7 @@ func NewSessionService(cfg *config.Config,
 		hostDesktop:           hostSandbox.Desktop,
 		hostSkillTree:         hostSandbox.SkillTree,
 		memoryService:         memoryService,
+		masteryService:        masteryService,
 		sandboxConfigRepo:     sandboxConfigRepo,
 		tenantSkillRepo:       tenantSkillRepo,
 		busyGate:              busyGate,

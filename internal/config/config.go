@@ -401,6 +401,11 @@ type OIDCAuthConfig struct {
 type PromptTemplateI18n struct {
 	Name        string `yaml:"name"        json:"name"`
 	Description string `yaml:"description" json:"description"`
+	// Content is the template's own text in this locale, for the templates
+	// written to be said in the reader's language (see
+	// ResolveCustomAgentPromptsInLanguage). A locale that carries none reads
+	// the template's default content.
+	Content string `yaml:"content,omitempty" json:"content,omitempty"`
 }
 
 // PromptTemplate 提示词模板

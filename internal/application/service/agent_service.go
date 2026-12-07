@@ -1690,6 +1690,17 @@ func (s *agentService) registerTools(
 		case tools.ToolWikiDeletePage:
 			toolToRegister = tools.NewWikiDeletePageTool(s.wikiPageService, writableWikiKBIDs, wikiRoutes)
 
+		case tools.ToolMasteryStatus, tools.ToolMasteryQuiz, tools.ToolMasteryGrade, tools.ToolMasteryAssess,
+			tools.ToolMasterySkipQuestion, tools.ToolMasteryDeferObjective:
+			// Each one finds the path from the session's own binding, and the
+			// tutor's model is the one that judges what a stored key cannot
+			// settle.
+			if s.masteryService == nil {
+				logger.Warnf(ctx, "Mastery tool %s not registered: this build has no mastery service", toolName)
+				continue
+			}
+			toolToRegister = tools.NewMasteryTool(toolName, s.masteryService, chatModelID(chatModel))
+
 		case tools.ToolShellExec, tools.ToolReadFile, tools.LegacyToolReadSkill, tools.LegacyToolExecuteSkillScript,
 			tools.ToolListSandboxFiles, tools.LegacyToolReadSandboxFile, tools.ToolWriteSandboxFile,
 			tools.ToolEditSandboxFile, tools.ToolRequestSecureForm, tools.ToolBrowserFillSecret:

@@ -58,7 +58,8 @@ func GrantsProductDocs(agent *CustomAgent) bool {
 // rerank model from the workspace.
 func UsesWorkspaceModelFallback(agent *CustomAgent) bool {
 	return agent != nil && agent.IsBuiltin &&
-		(agent.ID == BuiltinWikiFixerID || agent.ID == BuiltinWeKnoraAssistantID)
+		(agent.ID == BuiltinWikiFixerID || agent.ID == BuiltinWeKnoraAssistantID ||
+			agent.ID == BuiltinMasteryTutorID)
 }
 
 // RunsInSharedKBWorkspace reports whether a built-in agent opened on one
@@ -701,12 +702,13 @@ var BuiltinAgentRegistry = map[string]func(uint64) *CustomAgent{}
 // builtinAgentIDsOrdered defines the fixed display order of built-in agents
 // that are exposed in the user-facing agent list (ListAgents).
 //
-// NOTE: BuiltinWikiFixerID, BuiltinSkillInstallerID and
-// BuiltinWeKnoraAssistantID are intentionally excluded here. They are internal
+// NOTE: BuiltinWikiFixerID, BuiltinSkillInstallerID, BuiltinWeKnoraAssistantID
+// and BuiltinMasteryTutorID are intentionally excluded here. They are internal
 // agents opened from a specific surface — the wiki fixer from the Wiki editor,
 // the skill installer from the sandbox-config skill upload flow, the assistant
-// from its global drawer — and should not clutter the tenant's agent picker. They remain
-// fully usable via GetAgentByID because the YAML entries still register them in
+// from its global drawer, the tutor from a mastery path's chat session — and
+// should not clutter the tenant's agent picker. They remain fully usable via
+// GetAgentByID because the YAML entries still register them in
 // BuiltinAgentRegistry.
 var builtinAgentIDsOrdered = []string{
 	BuiltinQuickAnswerID,

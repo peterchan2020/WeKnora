@@ -205,6 +205,25 @@ func (s *masteryService) SessionPath(ctx context.Context, tenantID uint64, sessi
 	return s.paths.GetSessionBinding(ctx, tenantID, sessionID)
 }
 
+// SessionKnowledgeBase is the knowledge base of the path a chat session is
+// bound to: what a tutor's turn on that session teaches from. Empty when the
+// session is on no path, or the binding outlived its path.
+func (s *masteryService) SessionKnowledgeBase(ctx context.Context, tenantID uint64, sessionID string,
+) (string, error) {
+	binding, err := s.paths.GetSessionBinding(ctx, tenantID, sessionID)
+	if err != nil || binding == nil {
+		return "", err
+	}
+	path, err := s.paths.GetPath(ctx, tenantID, binding.PathID)
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	return path.KnowledgeBaseID, nil
+}
+
 // UnbindSession detaches a chat session from its path.
 func (s *masteryService) UnbindSession(ctx context.Context, tenantID uint64, sessionID string,
 ) (bool, error) {

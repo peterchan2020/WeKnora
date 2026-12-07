@@ -5,6 +5,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/Tencent/WeKnora/internal/mastery"
 	"github.com/Tencent/WeKnora/internal/types"
 )
 
@@ -408,11 +409,81 @@ func compactToolSummary(success bool, errMsg string, data map[string]interface{}
 		return compactSecureFormSummary(data)
 	case "browser_fill_secret":
 		return compactFillSecretSummary(data)
+	// A mastery card keeps in history what the next turn's tutor needs to know
+	// happened — a question was posed, how an attempt was ruled — and not the
+	// payloads or the guidance that came with them, which the next turn's
+	// snapshot states afresh.
+	case mastery.DisplayTypeMasteryQuestion:
+		if summary := compactMasteryQuestion(data); summary != "" {
+			return summary
+		}
+	case mastery.DisplayTypeMasteryGrade:
+		if summary := compactMasteryGrade(data); summary != "" {
+			return summary
+		}
+	case mastery.DisplayTypeMasteryStatus:
+		return "Mastery path status read (payload omitted from history)"
 	}
 	if displayType := stringField(data, "display_type"); displayType != "" {
 		return fmt.Sprintf("Tool completed (%s; payload omitted from history)", displayType)
 	}
 	return "Tool completed (payload omitted from history)"
+}
+
+// compactMasteryQuestion is what history keeps of a posed mastery question.
+// The question itself is already in the call's arguments; what the result adds
+// is which objective it tests and which attempt it is.
+func compactMasteryQuestion(data map[string]interface{}) string {
+	card, _ := data[mastery.QuestionCardKey].(map[string]interface{})
+	if card == nil {
+		return ""
+	}
+	summary := "Mastery question " + stringField(card, "question_id") + " is on the learner's card"
+	objective, _ := card["objective"].(map[string]interface{})
+	named := stringField(objective, "name")
+	if named == "" {
+		named = stringField(objective, "id")
+	}
+	if named != "" {
+		summary += " (objective: " + named + ")"
+	}
+	if attempt := intField(card, "attempt"); attempt > 1 {
+		summary += fmt.Sprintf(", attempt %d at the objective", attempt)
+	}
+	return summary + "."
+}
+
+// compactMasteryGrade is what history keeps of a ruled attempt: the verdict,
+// and where it left the objective.
+func compactMasteryGrade(data map[string]interface{}) string {
+	payload, _ := data[ToolMasteryGrade].(map[string]interface{})
+	if payload == nil {
+		return ""
+	}
+	result, _ := payload["result"].(map[string]interface{})
+	if result == nil {
+		result = map[string]interface{}{}
+	}
+	verdict := stringField(result, "result")
+	if verdict == "" {
+		switch result["is_correct"] {
+		case true:
+			verdict = "correct"
+		case false:
+			verdict = "incorrect"
+		default:
+			verdict = "ungraded"
+		}
+	}
+	summary := "Mastery question " + stringField(result, "question_id") + " was graded " + verdict
+	if payload["replayed"] == true {
+		summary += " (the verdict already stored)"
+	}
+	if payload["mastery"] != nil {
+		summary += fmt.Sprintf("; objective mastery %v against %v on the %s gate, mastered %v",
+			payload["mastery"], payload["threshold"], stringField(payload, "gate"), payload["mastered"])
+	}
+	return summary + "."
 }
 
 // compactSecureFormSummary rebuilds what request_secure_form told the model.

@@ -242,9 +242,12 @@ func (s *AgentCollaboration) resolveDelegated(
 		return "", err
 	}
 	tenant, _ := types.TenantIDFromContext(ctx)
+	// The tutor acts on the mastery path its own session is bound to, which a
+	// delegated child session has none of.
 	if a == nil || a.TenantID != tenant || !a.IsAgentMode() || types.GrantsOperationCatalog(a) ||
 		id == types.BuiltinWikiFixerID ||
-		id == types.BuiltinSkillInstallerID {
+		id == types.BuiltinSkillInstallerID ||
+		id == types.BuiltinMasteryTutorID {
 		return "", errors.New("only same-workspace reasoning agents without management privileges may be delegated")
 	}
 	saved := delegatedConfig{Agent: *a, Access: level, AssistantParent: assistantParent}

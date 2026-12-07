@@ -14,6 +14,7 @@ import (
 	"github.com/Tencent/WeKnora/internal/agent/tools"
 	"github.com/Tencent/WeKnora/internal/event"
 	"github.com/Tencent/WeKnora/internal/logger"
+	"github.com/Tencent/WeKnora/internal/mastery"
 	"github.com/Tencent/WeKnora/internal/models/chat"
 	"github.com/Tencent/WeKnora/internal/models/rerank"
 	modelruntime "github.com/Tencent/WeKnora/internal/models/runtime"
@@ -597,10 +598,16 @@ func (s *sessionService) buildAgentConfig(
 			skillConfigID, len(tenantSkills))
 	}
 
-	// Resolve knowledge bases using shared helper
+	// Resolve knowledge bases using shared helper. A session on a mastery path
+	// teaches from the path's own knowledge base: where the request names no
+	// source of its own, that base is the scope, whatever the agent's
+	// selection mode would have chosen.
 	kbIDs, knowledgeIDs, err := s.resolveKnowledgeBases(ctx, req)
 	if err != nil {
 		return nil, err
+	}
+	if pathKB := s.masteryPathKnowledgeBase(ctx, req); pathKB != "" {
+		kbIDs, knowledgeIDs = []string{pathKB}, nil
 	}
 	agentConfig.KnowledgeBases = kbIDs
 	agentConfig.KnowledgeIDs = knowledgeIDs
@@ -614,9 +621,17 @@ func (s *sessionService) buildAgentConfig(
 	applyPerRequestSkillScope(ctx, agentConfig, customAgent.Config.SkillsSelectionMode, req.SkillNames)
 	applyPerRequestMCPScope(ctx, agentConfig, customAgent.Config.MCPServices, isSharedAgent, req.MCPServiceIDs)
 
-	// Use custom agent's system prompt if specified
-	if systemPrompt, _ := s.cfg.ResolveCustomAgentPrompts(customAgent); systemPrompt != "" {
+	// Use custom agent's system prompt if specified, in the language the
+	// request reads it in when its template has one.
+	language := types.LanguageFromContextOrDefault(ctx)
+	if systemPrompt, _ := s.cfg.ResolveCustomAgentPromptsInLanguage(customAgent, language); systemPrompt != "" {
 		agentConfig.UseCustomSystemPrompt = true
+		if masteryToolsAllowed(agentConfig) {
+			// A run that can pose mastery questions states once how its
+			// status snapshot is read: the fixed guidance the snapshot leaves
+			// out is filled into the prompt here.
+			systemPrompt = mastery.StatusGuide(systemPrompt)
+		}
 		agentConfig.SystemPrompt = systemPrompt
 	}
 
@@ -698,6 +713,32 @@ func (s *sessionService) buildAgentConfig(
 	// from the resolved model's declared window, which is not known yet.
 
 	return agentConfig, nil
+}
+
+// masteryPathKnowledgeBase is the knowledge base of the path a request's
+// session is bound to, when the request names no source of its own: a turn on
+// a mastery path is scoped to that one base rather than to the agent's
+// selection mode. Empty off a path, and for a request that picks its sources.
+func (s *sessionService) masteryPathKnowledgeBase(ctx context.Context, req *types.QARequest) string {
+	if s.masteryService == nil || req.Session == nil || req.Session.ID == "" {
+		return ""
+	}
+	if len(req.KnowledgeBaseIDs) > 0 || len(req.KnowledgeIDs) > 0 || len(req.TagScopes) > 0 {
+		return ""
+	}
+	tenantID, ok := types.TenantIDFromContext(ctx)
+	if !ok {
+		return ""
+	}
+	pathKB, err := s.masteryService.SessionKnowledgeBase(ctx, tenantID, req.Session.ID)
+	if err != nil {
+		// The turn keeps the scope it resolved; the tutor's tools say what the
+		// path refuses.
+		logger.Warnf(ctx, "[Mastery] path knowledge base could not be read, session %s: %v",
+			req.Session.ID, err)
+		return ""
+	}
+	return pathKB
 }
 
 func mergeResolvedTagKnowledgeIDs(

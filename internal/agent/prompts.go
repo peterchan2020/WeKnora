@@ -480,6 +480,18 @@ func formatToolGuidanceWithDesktop(
 			"observation, pause/resume and human help. Do not bypass a pause or browser challenge " +
 			"through another tool.\n")
 	}
+	// The turn protocol of a mastery path, stated wherever its quiz is
+	// registered: an agent may run the tutor's tools without the tutor's own
+	// prompt, and posing a question is the one call that ends the turn.
+	if has("mastery_quiz") {
+		b.WriteString("Mastery: a successful mastery_quiz ends the turn — the question goes on the " +
+			"learner's answer card and nothing after that call runs, so write what you have to say to " +
+			"them first and make the quiz call last. An answer sent from the card is graded by the " +
+			"engine as the next turn begins: its verdict is stated in that turn's <mastery> runtime " +
+			"block, so give feedback instead of calling mastery_grade for it again. The status " +
+			"snapshot in the same block is the path's state for this turn; trust its `next` for " +
+			"what to work on.\n")
+	}
 
 	return b.String()
 }

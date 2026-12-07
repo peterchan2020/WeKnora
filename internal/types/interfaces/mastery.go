@@ -72,6 +72,9 @@ type MasteryService interface {
 	// SessionPath is the path a chat session of the tenant is bound to: nil
 	// when it is on no path.
 	SessionPath(ctx context.Context, tenantID uint64, sessionID string) (*types.MasteryPathSession, error)
+	// SessionKnowledgeBase is the knowledge base of the path a chat session is
+	// bound to, "" when the session is on no path or the path is gone.
+	SessionKnowledgeBase(ctx context.Context, tenantID uint64, sessionID string) (string, error)
 	// UnbindSession detaches a chat session from its path, and reports whether
 	// it was bound.
 	UnbindSession(ctx context.Context, tenantID uint64, sessionID string) (bool, error)

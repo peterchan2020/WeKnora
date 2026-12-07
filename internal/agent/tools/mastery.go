@@ -13,7 +13,12 @@ matching DeepTutor's sensitive-parameter marking on mastery_quiz
 (HKUDS/DeepTutor a3bbcc70b, Apache-2.0).
 */
 
-import "strings"
+import (
+	"slices"
+	"strings"
+
+	"github.com/Tencent/WeKnora/internal/mastery"
+)
 
 // The tutor's tools on a mastery path. mastery_quiz poses a question and
 // ends the turn; the others act on what the path holds.
@@ -24,7 +29,51 @@ const (
 	ToolMasteryAssess         = "mastery_assess"
 	ToolMasterySkipQuestion   = "mastery_skip_question"
 	ToolMasteryDeferObjective = "mastery_defer_objective"
+	// ToolGroupMastery is the agent editor's section for the tutor's tools.
+	ToolGroupMastery = "mastery"
 )
+
+// masteryTools lists the tutor's tools in the order they are offered.
+var masteryTools = []string{
+	ToolMasteryStatus, ToolMasteryQuiz, ToolMasteryGrade, ToolMasteryAssess,
+	ToolMasterySkipQuestion, ToolMasteryDeferObjective,
+}
+
+// IsMasteryTool reports whether name is one of the tutor's tools.
+func IsMasteryTool(name string) bool {
+	return slices.Contains(masteryTools, name)
+}
+
+// MasteryDisplayType is the card a mastery tool's result draws, "" for the
+// tools that draw none. It rides in the result's data as display_type, the
+// way every other tool names its card.
+func MasteryDisplayType(toolName string) string {
+	switch toolName {
+	case ToolMasteryQuiz:
+		return mastery.DisplayTypeMasteryQuestion
+	case ToolMasteryGrade:
+		return mastery.DisplayTypeMasteryGrade
+	case ToolMasteryStatus:
+		return mastery.DisplayTypeMasteryStatus
+	}
+	return ""
+}
+
+// MasteryToolData is what a mastery tool's result carries besides its text:
+// the engine's payloads and, for the tools that draw a card, the display type
+// the client renders it by. The engine's own rulings on the learner's card
+// are published through the same function, so a card reads one shape whether
+// the tutor's call or the turn's opening produced it.
+func MasteryToolData(toolName string, metadata map[string]any) map[string]any {
+	data := make(map[string]any, len(metadata)+1)
+	for key, value := range metadata {
+		data[key] = value
+	}
+	if display := MasteryDisplayType(toolName); display != "" {
+		data["display_type"] = display
+	}
+	return data
+}
 
 // rawCallArgsKey is where the engine keeps a provider's arguments that could
 // not be parsed (cut off mid-emission, malformed JSON): the raw text itself,

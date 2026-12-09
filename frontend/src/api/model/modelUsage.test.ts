@@ -135,7 +135,20 @@ test('maps agent bindings to the configuration section that owns them', () => {
   assert.equal(modelUsageAgentSection(['vlm_model']), 'multimodal')
   assert.equal(modelUsageAgentSection(['asr_model']), 'multimodal')
   assert.equal(modelUsageAgentSection(['follow_up_model']), 'suggestions')
+  assert.equal(modelUsageAgentSection(['mastery_outline_model']), 'mastery')
+  assert.equal(modelUsageAgentSection(['mastery_judge_model']), 'mastery')
+  assert.equal(modelUsageBindingI18nKey('mastery_outline_model'), 'modelSettings.usage.bindings.mastery_outline_model')
+  assert.equal(modelUsageBindingI18nKey('mastery_judge_model'), 'modelSettings.usage.bindings.mastery_judge_model')
   assert.equal(modelUsageAgentSection(['future_binding']), 'model')
   assert.equal(modelUsageAgentSection(['chat_model', 'vlm_model']), 'model')
   assert.equal(modelUsageAgentSection(['vlm_model', 'follow_up_model']), 'multimodal')
+  // The first binding names the section, as for every other agent binding.
+  assert.deepEqual(
+    modelUsageResourceRoute('agent', 'agent-1', ['mastery_judge_model']),
+    { path: '/platform/agents', query: { edit: 'agent-1', section: 'mastery' } },
+  )
+  assert.deepEqual(
+    modelUsageResourceRoute('agent', 'agent-1', ['chat_model', 'mastery_judge_model']),
+    { path: '/platform/agents', query: { edit: 'agent-1', section: 'model' } },
+  )
 })

@@ -142,7 +142,7 @@ test('skills and sandbox share one editor section', () => {
   assert.match(navItems, /icon: SKILL_ICON/)
   assert.doesNotMatch(navItems, /key: 'sandbox'/)
 
-  const capabilityGroup = source.match(/pickItems\(\['multimodal', 'tools', 'mcp', 'skills'\]\)/)
+  const capabilityGroup = source.match(/pickItems\(\['multimodal', 'tools', 'mcp', 'skills', 'mastery'\]\)/)
   assert.ok(capabilityGroup, 'expected the capability group to list skills without a separate sandbox tab')
 
   assert.match(source, /v-show="currentSection === 'skills' && isAgentMode"/)
@@ -152,6 +152,47 @@ test('skills and sandbox share one editor section', () => {
   assert.match(source, /:disabled="!canEnableSkills"/)
   assert.match(source, /sandbox-option/)
   assert.doesNotMatch(source, /skill-info-box/)
+})
+
+test('the mastery path models are set in a section only agents that use them get', () => {
+  // The eight values the tutor used to hard-code are all offered: which model
+  // designs a route and which rules on an answer, and for designing, judging
+  // and reading an image a temperature and a token limit.
+  // Each is bound to the agent config under its own key.
+  for (const field of [
+    'outline_model_id', 'judge_model_id',
+    'outline_temperature', 'outline_max_tokens',
+    'judge_temperature', 'judge_max_tokens',
+    'image_temperature', 'image_max_tokens',
+  ]) {
+    assert.match(source, new RegExp(`'${field}'`), `expected the editor to set ${field}`)
+  }
+
+  // Only an agent that mounts a mastery tool which asks a model gets the tab,
+  // and only the groups whose tools it mounts are drawn.
+  const navItems = source.match(/const navItems = computed\(\(\) => \{([\s\S]*?)^\}\);/m)?.[1]
+  assert.match(navItems, /if \(masteryGroups\.value\.length > 0\)/)
+  assert.match(navItems, /key: 'mastery', icon: 'education'/)
+  assert.match(source, /v-show="currentSection === 'mastery' && masteryGroups\.length > 0"/)
+  assert.match(source, /masterySectionsOf\(formData\.value\.config\.allowed_tools\)/)
+
+  // A model left empty follows the chat model, and the placeholder says whose.
+  assert.match(source, /:placeholder="masteryFollowsChatModel"/)
+  assert.match(source, /agentEditor\.mastery\.followsNamed/)
+
+  // TDesign's slider also calls change when it is redrawn with a new value, so
+  // "reset" must not read the built-in value it was just given back as an edit.
+  assert.match(source, /temperature === masteryTemperature\(call\)\) return/)
+  assert.match(source, /formData\.config\.mastery\[call\.temperatureKey\] = null/)
+
+  // Unset means the built-in value: what is saved is only what was set, what
+  // belongs to a tool the agent does not mount is dropped, and a section with
+  // nothing left is not sent at all.
+  assert.match(source, /mastery: emptyMasteryConfig\(\)/)
+  assert.match(source, /agentData\.config\.mastery = normalizeMasteryConfig\(agentData\.config\.mastery\)/)
+  assert.match(source, /const mastery = masteryConfigToSave\(config\.mastery, masterySectionsOf\(allowedToolsToSave\(\)\)\)/)
+  assert.match(source, /else delete config\.mastery/)
+  assert.doesNotMatch(source, /formData\.value\.config\.mastery = mastery/)
 })
 
 test('agent skill picker uses the catalog and only enables ready installs', () => {

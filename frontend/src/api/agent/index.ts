@@ -31,6 +31,20 @@ export interface QuestionSuggestionConfig {
   };
 }
 
+// 精通之路（学习路线导师）在对话模型之外发起的模型调用。
+// 未设置 = 跟随内置默认：模型跟随辅导本轮对话的模型，温度 / token 上限取内置值。
+export interface MasteryConfig {
+  outline_model_id?: string;            // 设计学习路线的模型；为空 = 跟随对话模型
+  judge_model_id?: string;              // 判定开放式答案的模型；为空 = 跟随对话模型
+  // 温度为 null / 上限为 0 表示取内置值
+  outline_temperature?: number | null;  // 设计路线：内置 0.3
+  outline_max_tokens?: number;          // 设计路线的回复上限：内置 8192
+  judge_temperature?: number | null;    // 判定答案：内置 0.1
+  judge_max_tokens?: number;            // 判定的回复上限：内置 8192
+  image_temperature?: number | null;    // 为设计路线读图取材：内置 0.2
+  image_max_tokens?: number;            // 读图的回复上限：内置 1500
+}
+
 export interface CustomAgentConfig {
   // ===== 基础设置 =====
   agent_mode?: 'quick-answer' | 'smart-reasoning';  // 运行模式：quick-answer=RAG模式, smart-reasoning=ReAct Agent模式
@@ -140,6 +154,10 @@ export interface CustomAgentConfig {
   fallback_prompt?: string;         // 兜底提示词（模型生成时）
   // 意图提示词：非检索意图（问候、闲聊等）时覆盖主系统提示词
   intent_prompts?: Record<string, string>;
+
+  // ===== 精通之路设置 =====
+  // 仅当智能体挂载了精通之路的工具时生效（内置「精通之路」，或自选了这些工具）
+  mastery?: MasteryConfig;
 
   // ===== 已废弃字段（保留兼容）=====
   welcome_message?: string;

@@ -743,6 +743,85 @@
         </div>
       </div>
 
+      <!-- 精通之路：设计路线（含读图）与判定答案，各自用哪个模型、怎么调用。
+           只在智能体挂了会调用模型的精通之路工具时才有这一节。 -->
+      <div v-show="currentSection === 'mastery' && masteryGroups.length > 0" class="section">
+        <div class="section-header">
+          <h2>{{ $t('agentEditor.mastery.title') }}</h2>
+          <p class="section-description">{{ $t('agentEditor.mastery.description') }}</p>
+        </div>
+
+        <div class="settings-group">
+          <template v-for="group in masteryGroups" :key="group.key">
+            <div class="setting-row setting-row-group-title">
+              <label>{{ $t(group.titleKey) }}</label>
+            </div>
+
+            <!-- 这一步用哪个模型；留空跟随对话模型 -->
+            <div class="setting-row">
+              <div class="setting-info">
+                <label>{{ $t(group.modelLabelKey) }}</label>
+                <p class="desc">{{ $t(group.modelDescKey) }}</p>
+              </div>
+              <div class="setting-control">
+                <ModelSelector model-type="KnowledgeQA"
+                  :selected-model-id="formData.config.mastery[group.modelKey]"
+                  :all-models="allModels" clearable
+                  @update:selected-model-id="(val: string) => formData.config.mastery[group.modelKey] = val"
+                  @add-model="handleAddModel('llm')" :placeholder="masteryFollowsChatModel" />
+              </div>
+            </div>
+
+            <template v-for="call in group.calls" :key="call.key">
+              <!-- 温度：未设置时滑块停在内置值上，拖动即自定义，可一键恢复 -->
+              <div class="setting-row">
+                <div class="setting-info">
+                  <label>{{ $t(call.temperatureLabelKey) }}</label>
+                  <p class="desc">
+                    {{ $t(call.temperatureDescKey) }}
+                    <span class="mastery-value-note">{{ masteryTemperatureHint(call) }}</span>
+                  </p>
+                </div>
+                <div class="setting-control">
+                  <div class="slider-wrapper">
+                    <t-slider :value="masteryTemperature(call)" :min="0" :max="1" :step="0.1"
+                      @change="(value: unknown) => setMasteryTemperature(call, value)" />
+                    <span class="slider-value">{{ masteryTemperature(call) }}</span>
+                    <t-button v-if="formData.config.mastery[call.temperatureKey] != null" class="mastery-reset"
+                      theme="default" size="small" variant="text"
+                      @click="formData.config.mastery[call.temperatureKey] = null">
+                      {{ $t('agentEditor.mastery.reset') }}
+                    </t-button>
+                  </div>
+                </div>
+              </div>
+
+              <!-- 回复上限：0 表示内置值；自定义后按输入值保存 -->
+              <div class="setting-row">
+                <div class="setting-info">
+                  <label>{{ $t(call.maxTokensLabelKey) }}</label>
+                  <p class="desc">{{ $t(call.maxTokensDescKey) }}</p>
+                </div>
+                <div class="setting-control max-tokens-control">
+                  <t-radio-group :value="formData.config.mastery[call.maxTokensKey] > 0 ? 'custom' : 'default'"
+                    @change="(mode: unknown) => setMasteryTokensMode(call, mode)">
+                    <t-radio-button value="default">{{ $t('agentEditor.mastery.defaultOption')
+                      }}</t-radio-button>
+                    <t-radio-button value="custom">{{ $t('agentEditor.mastery.customOption')
+                      }}</t-radio-button>
+                  </t-radio-group>
+                  <span v-if="!(formData.config.mastery[call.maxTokensKey] > 0)" class="max-tokens-value">
+                    {{ MASTERY_CALL_DEFAULTS[call.key].maxTokens }}
+                  </span>
+                  <t-input-number v-else v-model="formData.config.mastery[call.maxTokensKey]"
+                    :min="MASTERY_MIN_CALL_TOKENS" :max="MASTERY_MAX_CALL_TOKENS" :step="256" theme="column" />
+                </div>
+              </div>
+            </template>
+          </template>
+        </div>
+      </div>
+
       <!-- 附件上传 -->
       <div v-show="currentSection === 'multimodal'" class="section">
         <div class="section-header">
@@ -1920,6 +1999,15 @@ import {
 import { type ModelConfig } from '@/api/model';
 import { type AgentNotReadyReasonKey, agentRequiresRerankModel } from '@/utils/agent-readiness';
 import { normalizeLegacyToolNames } from '@/utils/legacy-tool-names';
+import {
+  MASTERY_CALL_DEFAULTS,
+  MASTERY_MAX_CALL_TOKENS,
+  MASTERY_MIN_CALL_TOKENS,
+  emptyMasteryConfig,
+  masteryConfigToSave,
+  masterySectionsOf,
+  normalizeMasteryConfig,
+} from '@/utils/agentMasterySettings';
 import { installSkillCatalog, type SkillCatalogItem } from '@/api/skill';
 import { installUpgradable, servedPreviousText, upgradeVersions } from '@/utils/skillUpgrade';
 import { type WebSearchProviderEntity } from '@/api/web-search-provider';
@@ -2567,12 +2655,15 @@ const toolTexts = computed<Record<string, ToolText>>(() => ({
   wiki_update_issue: { label: t('agentEditor.tools.wikiUpdateIssue'), description: t('agentEditor.tools.wikiUpdateIssueDesc') },
   data_analysis: { label: t('agentEditor.tools.dataAnalysis'), description: t('agentEditor.tools.dataAnalysisDesc') },
   data_schema: { label: t('agentEditor.tools.dataSchema'), description: t('agentEditor.tools.dataSchemaDesc') },
+  mastery_design_path: { label: t('agentEditor.tools.masteryDesignPath'), description: t('agentEditor.tools.masteryDesignPathDesc') },
+  mastery_confirm_path: { label: t('agentEditor.tools.masteryConfirmPath'), description: t('agentEditor.tools.masteryConfirmPathDesc') },
   mastery_status: { label: t('agentEditor.tools.masteryStatus'), description: t('agentEditor.tools.masteryStatusDesc') },
   mastery_quiz: { label: t('agentEditor.tools.masteryQuiz'), description: t('agentEditor.tools.masteryQuizDesc') },
   mastery_grade: { label: t('agentEditor.tools.masteryGrade'), description: t('agentEditor.tools.masteryGradeDesc') },
   mastery_assess: { label: t('agentEditor.tools.masteryAssess'), description: t('agentEditor.tools.masteryAssessDesc') },
   mastery_skip_question: { label: t('agentEditor.tools.masterySkipQuestion'), description: t('agentEditor.tools.masterySkipQuestionDesc') },
   mastery_defer_objective: { label: t('agentEditor.tools.masteryDeferObjective'), description: t('agentEditor.tools.masteryDeferObjectiveDesc') },
+  mastery_repair_question: { label: t('agentEditor.tools.masteryRepairQuestion'), description: t('agentEditor.tools.masteryRepairQuestionDesc') },
 }));
 
 // 工具分组元信息
@@ -2874,6 +2965,10 @@ const navItems = computed(() => {
     items.push({ key: 'tools', icon: 'tools', label: t('agent.editor.toolsConfig') });
     items.push({ key: 'mcp', icon: 'server', label: t('agentEditor.mcp.label') });
     items.push({ key: 'skills', icon: SKILL_ICON, label: t('agent.editor.skillsConfig') });
+    // 精通之路：只在挂了会调用模型的精通之路工具时才有这一节
+    if (masteryGroups.value.length > 0) {
+      items.push({ key: 'mastery', icon: 'education', label: t('agentEditor.mastery.navLabel') });
+    }
   }
   // 发布（仅编辑模式）
   if (editorMode.value === 'edit' && editorAgent.value?.id && !editorAgent.value?.is_builtin && !authStore.isLiteMode) {
@@ -2901,7 +2996,7 @@ const navGroups = computed(() => {
     {
       key: 'capability',
       label: t('agentEditor.navGroups.capability'),
-      items: pickItems(['multimodal', 'tools', 'mcp', 'skills']),
+      items: pickItems(['multimodal', 'tools', 'mcp', 'skills', 'mastery']),
     },
     {
       key: 'integration',
@@ -3021,6 +3116,8 @@ const defaultFormData = {
         allow_regenerate: false,
       },
     },
+    // 精通之路：对话模型之外的模型调用，全部未设置即按内置值运行
+    mastery: emptyMasteryConfig(),
     // 已废弃字段（保留兼容）
     welcome_message: '',
   }
@@ -3051,6 +3148,97 @@ const addStarterSuggestion = () => {
 
 const removeStarterSuggestion = (index: number) => {
   formData.value.config.question_suggestions.starters.items.splice(index, 1);
+};
+
+// ===== 精通之路：对话模型之外的三类模型调用 =====
+// 每组是「选一个模型 + 若干次调用」；每次调用有自己的温度与回复上限，未设置取内置值。
+const MASTERY_GROUPS = [
+  {
+    key: 'outline',
+    titleKey: 'agentEditor.mastery.outlineTitle',
+    modelKey: 'outline_model_id',
+    modelLabelKey: 'agentEditor.mastery.outlineModel',
+    modelDescKey: 'agentEditor.mastery.outlineModelDesc',
+    // 为设计路线读图的是同一个模型，所以归在这一组。
+    calls: [
+      {
+        key: 'outline',
+        temperatureKey: 'outline_temperature',
+        maxTokensKey: 'outline_max_tokens',
+        temperatureLabelKey: 'agentEditor.mastery.outlineTemperature',
+        temperatureDescKey: 'agentEditor.mastery.outlineTemperatureDesc',
+        maxTokensLabelKey: 'agentEditor.mastery.outlineMaxTokens',
+        maxTokensDescKey: 'agentEditor.mastery.outlineMaxTokensDesc',
+      },
+      {
+        key: 'image',
+        temperatureKey: 'image_temperature',
+        maxTokensKey: 'image_max_tokens',
+        temperatureLabelKey: 'agentEditor.mastery.imageTemperature',
+        temperatureDescKey: 'agentEditor.mastery.imageTemperatureDesc',
+        maxTokensLabelKey: 'agentEditor.mastery.imageMaxTokens',
+        maxTokensDescKey: 'agentEditor.mastery.imageMaxTokensDesc',
+      },
+    ],
+  },
+  {
+    key: 'judge',
+    titleKey: 'agentEditor.mastery.judgeTitle',
+    modelKey: 'judge_model_id',
+    modelLabelKey: 'agentEditor.mastery.judgeModel',
+    modelDescKey: 'agentEditor.mastery.judgeModelDesc',
+    calls: [
+      {
+        key: 'judge',
+        temperatureKey: 'judge_temperature',
+        maxTokensKey: 'judge_max_tokens',
+        temperatureLabelKey: 'agentEditor.mastery.judgeTemperature',
+        temperatureDescKey: 'agentEditor.mastery.judgeTemperatureDesc',
+        maxTokensLabelKey: 'agentEditor.mastery.judgeMaxTokens',
+        maxTokensDescKey: 'agentEditor.mastery.judgeMaxTokensDesc',
+      },
+    ],
+  },
+] as const;
+
+type MasteryCall = (typeof MASTERY_GROUPS)[number]['calls'][number];
+
+// 挂了哪些精通之路工具，决定这一节里哪几组出现：没挂的工具，其设置调了也没有效果。
+const masteryGroups = computed(() => {
+  const sections = masterySectionsOf(formData.value.config.allowed_tools);
+  return MASTERY_GROUPS.filter(group => sections[group.key]);
+});
+
+// 模型留空即跟随对话模型：占位里带上对话模型的名字，让用户知道留空会用哪一个。
+const masteryFollowsChatModel = computed(() => {
+  const chatModel = allModels.value.find(model => model.id === formData.value.config.model_id);
+  return chatModel?.name
+    ? t('agentEditor.mastery.followsNamed', { name: chatModel.name })
+    : t('agentEditor.mastery.follows');
+});
+
+// 温度未设置（null）时，滑块显示并返回内置值。
+const masteryTemperature = (call: MasteryCall): number =>
+  formData.value.config.mastery[call.temperatureKey] ?? MASTERY_CALL_DEFAULTS[call.key].temperature;
+
+// 拖过滑块就是设置了，哪怕停在内置值上；「恢复内置默认」把它清回未设置。
+// TDesign 的滑块在外部值变化时也回调 change：「恢复内置默认」清空后，它把收到的内置值
+// 当作一次变动报回来。报回的正是它当前显示的值，不是用户的操作，不写。
+const setMasteryTemperature = (call: MasteryCall, value: unknown) => {
+  const temperature = Number(value);
+  if (!Number.isFinite(temperature) || temperature === masteryTemperature(call)) return;
+  formData.value.config.mastery[call.temperatureKey] = temperature;
+};
+
+const masteryTemperatureHint = (call: MasteryCall): string =>
+  formData.value.config.mastery[call.temperatureKey] == null
+    ? t('agentEditor.mastery.builtinValue', { value: MASTERY_CALL_DEFAULTS[call.key].temperature })
+    : t('agentEditor.mastery.customValue');
+
+// 回复上限为 0 即内置值；切到「自定义」时从内置值起步，在它基础上改。
+const setMasteryTokensMode = (call: MasteryCall, mode: unknown) => {
+  formData.value.config.mastery[call.maxTokensKey] =
+    mode === 'custom' ? MASTERY_CALL_DEFAULTS[call.key].maxTokens : 0;
 };
 
 const applyDefaultModelsIfEmpty = () => {
@@ -3663,6 +3851,8 @@ watch(() => props.visible, async (val) => {
 
       // 补全可能缺失的字段
       agentData.config = { ...defaultFormData.config, ...agentData.config };
+      // 精通之路设置：早于这一节保存的智能体没有它，补成全部未设置。
+      agentData.config.mastery = normalizeMasteryConfig(agentData.config.mastery);
       if (agentData.config.thinking == null) {
         agentData.config.thinking = false;
       }
@@ -5138,7 +5328,12 @@ const handleSave = async () => {
 
   if (hostOnly.value) formData.value.config.sandbox_config_id = ''
 
-  const payload = { ...formData.value, config: serializeAgentPrompts({ ...formData.value.config, allowed_tools: allowedToolsToSave() }, promptTemplates.value) };
+  // 精通之路设置只留真正设置了的项，没挂对应工具的不留；一项都不剩就不带这一节，后端按内置值运行。
+  const config = { ...formData.value.config, allowed_tools: allowedToolsToSave() };
+  const mastery = masteryConfigToSave(config.mastery, masterySectionsOf(allowedToolsToSave()));
+  if (mastery) config.mastery = mastery;
+  else delete config.mastery;
+  const payload = { ...formData.value, config: serializeAgentPrompts(config, promptTemplates.value) };
   saving.value = true;
   try {
     if (editorMode.value === 'create') {
@@ -5426,6 +5621,26 @@ const handleSave = async () => {
     border-radius: var(--app-radius-sm);
     animation: agent-field-flash 0.8s ease-in-out 3;
   }
+}
+
+// 分组内的标题行（精通之路：设计学习路线 / 判定答案）
+.setting-row-group-title {
+  padding-bottom: 4px;
+  border-bottom: none;
+
+  label {
+    font-weight: 600;
+  }
+}
+
+// 精通之路温度旁的取值说明（内置默认 / 已自定义）是中性说明，不是警告
+.mastery-value-note {
+  color: var(--td-text-color-placeholder);
+}
+
+// 精通之路温度滑块旁的「恢复内置默认」，不随滑块压缩
+.mastery-reset {
+  flex: none;
 }
 
 @keyframes agent-field-flash {

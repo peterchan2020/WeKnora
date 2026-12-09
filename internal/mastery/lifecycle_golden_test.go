@@ -370,13 +370,27 @@ func (s *replayStore) run(t *testing.T, step map[string]any) (map[string]any, er
 		}, nil
 	}
 
+	if op == "given" {
+		// The premise a repair script opens with. It ran as recorded, and the
+		// lifecycle fixture holds these steps' own results.
+		for _, raw := range step["steps"].([]any) {
+			if _, err := s.run(t, raw.(map[string]any)); err != nil {
+				return nil, err
+			}
+		}
+		return nil, nil
+	}
 	if op == "tool" {
 		// Through the tool itself, as the tutor calls it.
 		outcome, err := s.runTool(t, step)
 		if err != nil {
 			return nil, err
 		}
-		return map[string]any{"success": outcome.Success, "metadata": outcome.Metadata}, nil
+		result := map[string]any{"success": outcome.Success, "metadata": outcome.Metadata}
+		if !outcome.Success {
+			result["content"] = outcome.Content
+		}
+		return result, nil
 	}
 
 	var result map[string]any
@@ -544,6 +558,8 @@ func (s *replayStore) runTool(t *testing.T, step map[string]any) (*ToolOutcome, 
 		return SkipTool(store)
 	case "mastery_defer_objective":
 		return DeferTool(store, args)
+	case "mastery_repair_question":
+		return RepairTool(ctx, store, args, replayJudge(t, step), source)
 	}
 	t.Fatalf("lifecycle tool %q is not replayed here", tool)
 	return nil, nil
@@ -551,11 +567,15 @@ func (s *replayStore) runTool(t *testing.T, step map[string]any) (*ToolOutcome, 
 
 // requireToolOutcome checks a tool step against what upstream recorded of the
 // same call: whether it succeeded, and — for a success — every payload it
-// handed back, under its key. A failure's text is not recorded upstream.
+// handed back, under its key. A failure's text is recorded only where what it
+// tells the tutor matters, as a repair's refusals do.
 func requireToolOutcome(t *testing.T, path string, recorded, result map[string]any) {
 	t.Helper()
 	reported := recorded["result"].(map[string]any)
 	require.Equal(t, reported["success"] == true, result["success"] == true, path+" success")
+	if text, recordedText := reported["content"].(string); recordedText {
+		require.Equal(t, text, result["content"], path+" refusal")
+	}
 	metadata, _ := reported["metadata"].(map[string]any)
 	got, _ := result["metadata"].(map[string]any)
 	require.Len(t, got, len(metadata), path+" payloads")
@@ -608,7 +628,18 @@ func requireReplayError(t *testing.T, doc map[string]any, err error) {
 }
 
 func TestLifecycleGolden(t *testing.T) {
-	fixture := goldenObject(t, "lifecycle_cases.json")
+	replayLifecycleFixture(t, goldenObject(t, "lifecycle_cases.json"))
+}
+
+func TestRepairGolden(t *testing.T) {
+	replayLifecycleFixture(t, goldenObject(t, "repair_cases.json"))
+}
+
+// replayLifecycleFixture runs every script of a lifecycle fixture through the
+// port, step by recorded step: the outcome, the events, and the state each one
+// left behind.
+func replayLifecycleFixture(t *testing.T, fixture map[string]any) {
+	t.Helper()
 	for _, entry := range fixtureEntries(t, fixture["cases"]) {
 		name := entry["name"].(string)
 		t.Run(name, func(t *testing.T) {
@@ -625,7 +656,11 @@ func TestLifecycleGolden(t *testing.T) {
 			for index, raw := range steps {
 				recorded := raw.(map[string]any)
 				step := recorded["step"].(map[string]any)
-				expected := recorded["result"].(map[string]any)
+				// A premise step records no outcome of its own.
+				var expected map[string]any
+				if recorded["result"] != nil {
+					expected = recorded["result"].(map[string]any)
+				}
 				path := fmt.Sprintf("steps[%d] %s", index, step["op"])
 				if tool, ok := step["tool"].(string); ok {
 					path += " " + tool
@@ -633,6 +668,9 @@ func TestLifecycleGolden(t *testing.T) {
 				seen := len(store.events)
 				result, err := store.run(t, step)
 				switch {
+				case step["op"] == "given":
+					// Ran, and trusted to the lifecycle fixture.
+					require.NoError(t, err)
 				case step["op"] == "tool":
 					// A tool's refusals are its result; only a store failure
 					// is an error here.
@@ -644,16 +682,20 @@ func TestLifecycleGolden(t *testing.T) {
 					require.NoError(t, err)
 					requireJSONEqual(t, path+".result", expected, toComparableDocument(t, result))
 				}
-				requireJSONEqual(t, path+".events", recorded["events"],
-					toComparableDocument(t, store.events[seen:]))
+				if step["op"] != "given" {
+					requireJSONEqual(t, path+".events", recorded["events"],
+						toComparableDocument(t, store.events[seen:]))
+				}
 				current := toComparableDocument(t, store.state())
-				if recorded["state"] == nil {
+				switch {
+				case step["op"] == "given":
+				case recorded["state"] == nil:
 					// Nothing moved upstream: the path is exactly as before.
 					if mismatches := compareValues(path, previous, current); len(mismatches) > 0 {
 						t.Fatalf("a step that changed nothing upstream moved the path:\n%s",
 							mismatches[0])
 					}
-				} else {
+				default:
 					requireJSONEqual(t, path+".state", recorded["state"], current)
 				}
 				previous = current

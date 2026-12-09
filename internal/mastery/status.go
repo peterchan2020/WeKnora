@@ -71,6 +71,20 @@ const (
 // mastery path.
 const NoPathMessage = "No mastery path is active on this turn; mastery tools are unavailable."
 
+// StatusUnavailableNotice is what a turn on a mastery path opens with when
+// the path's status could not be read: no snapshot, and nothing ruled on the
+// learner's card. DeepTutor's loop goes on without its pre-pass when the read
+// fails, its tutor falling back to the status tool. Here the absence of the
+// block is what says a conversation is on no path — and has the tutor design
+// one — so the turn opens on a block that says the status is unknown, and
+// names the status tool as the way to know.
+const StatusUnavailableNotice = "[Mastery] The path's status could not be read before this turn, so " +
+	"no snapshot is given and nothing was ruled on the learner's card. Call mastery_status " +
+	"first and go by what it reports: only when it says no path is active is this " +
+	"conversation on none. If mastery_status fails too, tell the learner plainly that " +
+	"their progress cannot be read right now and to try again shortly; do not design a " +
+	"route, and do not quiz, grade or assess."
+
 // NoBuiltPathMessage is the result of a mastery tool on a path that has no
 // outline for the tool to act on.
 func NoBuiltPathMessage(tool string) string {
@@ -608,6 +622,20 @@ func compactPending(interaction map[string]any) map[string]any {
 	}
 	return out
 }
+
+// StateReferenceNotice says how a shared state value in a tool result is read.
+// Ported from DeepTutor's STATE_REFERENCE_NOTICE
+// (deeptutor/capabilities/mastery/history.py), without its snapshot locators:
+// a snapshot is kept whole with the turn that read it. The engine that shares
+// the state states it once in the system prompt of a run that does
+// (AgentEngine.buildSystemPrompt).
+const StateReferenceNotice = "\n\n[Historical mastery state sharing]\n" +
+	`A {"$mastery_same_value": {"tool_call_id": "...", "pointer": "/..."}} ` +
+	"inside a tool result means EXACTLY the same JSON value at that " +
+	"pointer in the named tool result's full payload. " +
+	"The referenced value is included in this request, not external memory. " +
+	"Only repeated state is shared; unique past state and learner " +
+	"exchanges are retained. Historical status is not current progress."
 
 // StatusGuide fills the guide template with the fixed guidance the snapshot
 // leaves out.

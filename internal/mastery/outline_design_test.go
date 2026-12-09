@@ -60,6 +60,15 @@ func module(name, landmark string, points ...string) map[string]any {
 	return region
 }
 
+// routeOf is a reply whose regions are given as they came, whatever they are.
+func routeOf(modules ...any) string {
+	encoded, err := json.Marshal(map[string]any{"description": "A route.", "modules": modules})
+	if err != nil {
+		panic(err)
+	}
+	return string(encoded)
+}
+
 var outlineThemes = []OutlineTheme{
 	{Landmark: "Vector spaces", Pages: []string{"Basis", "Dimension"}},
 	{Landmark: "Linear maps", Pages: []string{"Kernel"}},
@@ -129,14 +138,14 @@ func TestDesignOutlineKeepsARouteThatValidates(t *testing.T) {
 
 	exchange := script.exchanges[0]
 	for text, said := range map[string]string{
-		"3-8 modules":                               exchange.System,
-		`"themes" are this knowledge base's`:        exchange.System,
-		`The knowledge base lists its "documents"`:  exchange.System,
-		`"excerpts" are passages`:                   exchange.System,
-		"[Language] Write ALL reader-facing text":   exchange.System,
-		"Learner destination: Diagonalise a matrix": exchange.User,
-		`"landmark":"Eigenvalues"`:                  exchange.User,
-		`"documents":["Lecture 1"]`:                 exchange.User,
+		"3-8 modules":                                 exchange.System,
+		`"themes" are this knowledge base's`:          exchange.System,
+		`"documents" are the learner's own materials`: exchange.System,
+		`"excerpts" are passages`:                     exchange.System,
+		"[Language] Write ALL reader-facing text":     exchange.System,
+		"Learner destination: Diagonalise a matrix":   exchange.User,
+		`"landmark":"Eigenvalues"`:                    exchange.User,
+		`"documents":["Lecture 1"]`:                   exchange.User,
 	} {
 		if !strings.Contains(said, text) {
 			t.Errorf("the request does not say %q", text)
@@ -153,8 +162,11 @@ func TestDesignOutlineKeepsARouteThatValidates(t *testing.T) {
 	}
 }
 
-// A reply that fails validation is handed back once, with what was wrong
-// with it, and the repaired reply is what becomes the route.
+// A reply with a region that cannot be used is not lost for it: a route is
+// drafted forgivingly, as upstream drafts one, and keeps its usable regions.
+// It is then handed back once with what was wrong — the region left out, and
+// the theme it left unplaced — and the repaired reply is what becomes the
+// route.
 func TestDesignOutlineHandsABadReplyBackOnce(t *testing.T) {
 	broken := route("A route.", module("Vectors", "Vector spaces"), module("Maps", "Linear maps", "Kernel"))
 	repaired := route("A route.", module("Vectors", "Vector spaces", "Basis"),
@@ -172,8 +184,13 @@ func TestDesignOutlineHandsABadReplyBackOnce(t *testing.T) {
 	if retry.Reply != broken {
 		t.Error("the retry does not carry the reply it repairs")
 	}
-	if !strings.Contains(retry.Retry, "Route region 1 needs at least one waypoint") {
-		t.Errorf("the retry does not say what was wrong: %q", retry.Retry)
+	for _, wrong := range []string{
+		"region 1: module has no usable waypoints",
+		"The route gives none of these themes a module",
+	} {
+		if !strings.Contains(retry.Retry, wrong) {
+			t.Errorf("the retry does not say %q: %q", wrong, retry.Retry)
+		}
 	}
 	if retry.System != script.exchanges[0].System || retry.User != script.exchanges[0].User {
 		t.Error("a retry is the same request, with the reply left in it")
@@ -181,6 +198,118 @@ func TestDesignOutlineHandsABadReplyBackOnce(t *testing.T) {
 	if len(design.Modules) != 3 || len(design.Modules[0].KnowledgePoints) != 1 ||
 		design.Modules[2].KnowledgePoints[0].Name != "Trace" {
 		t.Errorf("the repaired route is not the one kept: %+v", design.Modules)
+	}
+	if len(design.Discarded) != 0 {
+		t.Errorf("the repaired route leaves no region out: %+v", design.Discarded)
+	}
+}
+
+// A route is drafted forgivingly, as upstream drafts one: one malformed
+// region among useful content costs that region alone, and is reported rather
+// than failing the whole design.
+func TestDesignOutlineDropsABadRegionAndSaysSo(t *testing.T) {
+	// A region that is not an object, one without a name, and one without
+	// objectives: the three usable ones stand, and the retry is asked for the
+	// rest without undoing them.
+	mixed := routeOf(
+		"not even an object",
+		map[string]any{
+			"objective":        "Read nothing",
+			"knowledge_points": []any{map[string]any{"name": "Nowhere", "type": "concept"}},
+		},
+		module("Vectors", "Vector spaces", "Basis"),
+		map[string]any{"name": "Empty"},
+		module("Maps", "Linear maps", "Kernel"),
+		module("Spectra", "Eigenvalues", "Trace"),
+	)
+	script := &outlineScript{replies: []string{mixed, mixed}}
+	design, err := DesignOutline(t.Context(), "path-1", outlineRequest(script))
+	if err != nil {
+		t.Fatalf("DesignOutline: %v", err)
+	}
+	if len(script.exchanges) != 2 {
+		t.Fatalf("asked %d times", len(script.exchanges))
+	}
+	want := []DiscardedModule{
+		{Index: 1, Reason: "module is not an object"},
+		{Index: 2, Reason: "module name is missing"},
+		{Index: 4, Reason: "knowledge_points is not a list"},
+	}
+	if len(design.Discarded) != len(want) {
+		t.Fatalf("discarded %+v, want %+v", design.Discarded, want)
+	}
+	for i := range want {
+		if design.Discarded[i] != want[i] {
+			t.Errorf("discarded %d is %+v, want %+v", i, design.Discarded[i], want[i])
+		}
+	}
+	if len(design.Modules) != 3 || design.Modules[0].Name != "Vectors" || design.Modules[2].Name != "Spectra" {
+		t.Errorf("the usable regions are not the route: %+v", design.Modules)
+	}
+	if len(design.UnplacedThemes) != 0 {
+		t.Errorf("every theme has its module: %v", design.UnplacedThemes)
+	}
+	for _, said := range []string{
+		"region 1: module is not an object; region 2: module name is missing; " +
+			"region 4: knowledge_points is not a list",
+	} {
+		if !strings.Contains(script.exchanges[1].Retry, said) {
+			t.Errorf("the retry does not name the regions left out: %q", script.exchanges[1].Retry)
+		}
+	}
+
+	// A retry that repairs them by dropping good regions is no repair: the
+	// route that held stands.
+	worse := route("A route.", module("Vectors", "Vector spaces", "Basis"))
+	script = &outlineScript{replies: []string{mixed, worse}}
+	design, err = DesignOutline(t.Context(), "path-1", outlineRequest(script))
+	if err != nil {
+		t.Fatalf("DesignOutline: %v", err)
+	}
+	if len(design.Modules) != 3 || len(design.Discarded) != 3 {
+		t.Errorf("a retry that drops two usable regions is not kept: %+v, discarded %+v",
+			design.Modules, design.Discarded)
+	}
+
+	// One that merges them into the regions that held teaches as much, and
+	// leaves nothing out: it is the route.
+	merged := route("A route.", module("Vectors", "Vector spaces", "Basis", "Nowhere"),
+		module("Maps", "Linear maps", "Kernel"), module("Spectra", "Eigenvalues", "Trace", "Nowhere"))
+	script = &outlineScript{replies: []string{mixed, merged}}
+	design, err = DesignOutline(t.Context(), "path-1", outlineRequest(script))
+	if err != nil {
+		t.Fatalf("DesignOutline: %v", err)
+	}
+	if len(design.Modules) != 3 || len(design.Discarded) != 0 || taught(design) != 5 {
+		t.Errorf("the merged route is not the one kept: %+v, discarded %+v", design.Modules, design.Discarded)
+	}
+}
+
+// A reply whose regions are all unusable is no route, as upstream's draft
+// refuses one with nothing usable. The retry is told which regions were
+// dropped and why; the error that gives up stays upstream's own words.
+func TestDesignOutlineTellsARetryWhatWasDropped(t *testing.T) {
+	pointless := routeOf(
+		map[string]any{"objective": "Read nothing"},
+		map[string]any{"name": "Empty"},
+	)
+	script := &outlineScript{replies: []string{pointless, route("A route.",
+		module("Vectors", "Vector spaces", "Basis"))}}
+	if _, err := DesignOutline(t.Context(), "path-1", outlineRequest(script)); err != nil {
+		t.Fatalf("DesignOutline: %v", err)
+	}
+	if want := "The generated route contains no usable objectives " +
+		"(region 1: module name is missing; region 2: knowledge_points is not a list)"; !strings.Contains(
+		script.exchanges[1].Retry, want) {
+		t.Errorf("the retry does not say what was dropped: %q", script.exchanges[1].Retry)
+	}
+
+	// Asked twice with the themes and twice without, as a route that never
+	// comes is.
+	script = &outlineScript{replies: []string{pointless, pointless, pointless, pointless}}
+	_, err := DesignOutline(t.Context(), "path-1", outlineRequest(script))
+	if err == nil || err.Error() != "The generated route contains no usable objectives" {
+		t.Errorf("giving up is said in upstream's words, err %v", err)
 	}
 }
 
@@ -198,7 +327,9 @@ func TestDesignOutlineReportsThemesItCouldNotPlace(t *testing.T) {
 	if len(script.exchanges) != 2 {
 		t.Fatalf("asked %d times", len(script.exchanges))
 	}
-	if want := "The route gives none of these themes a module, and every theme must belong to at least one module: Eigenvalues"; !strings.Contains(script.exchanges[1].Retry, want) {
+	const want = "The route gives none of these themes a module, " +
+		"and every theme must belong to at least one module: Eigenvalues"
+	if !strings.Contains(script.exchanges[1].Retry, want) {
 		t.Errorf("the retry does not name the themes left out: %q", script.exchanges[1].Retry)
 	}
 	if len(design.UnplacedThemes) != 1 || design.UnplacedThemes[0] != "Eigenvalues" {
@@ -226,11 +357,19 @@ func TestDesignOutlineReportsThemesItCouldNotPlace(t *testing.T) {
 // one string counts as well as one named in a list.
 func TestDesignOutlineMatchesALandmarkLoosely(t *testing.T) {
 	placed := route("A route.",
-		map[string]any{"name": "Vectors", "objective": "Read vectors", "themes": " vector  SPACES ",
-			"knowledge_points": []any{map[string]any{"name": "Basis", "type": "memory"}}},
+		map[string]any{
+			"name":             "Vectors",
+			"objective":        "Read vectors",
+			"themes":           " vector  SPACES ",
+			"knowledge_points": []any{map[string]any{"name": "Basis", "type": "memory"}},
+		},
 		module("Maps", "Linear Maps", "Kernel"),
-		map[string]any{"name": "Spectra", "objective": "Read spectra", "themes": []any{nil, "Eigenvalues"},
-			"knowledge_points": []any{map[string]any{"name": "Trace", "type": "procedure"}}},
+		map[string]any{
+			"name":             "Spectra",
+			"objective":        "Read spectra",
+			"themes":           []any{nil, "Eigenvalues"},
+			"knowledge_points": []any{map[string]any{"name": "Trace", "type": "procedure"}},
+		},
 	)
 	script := &outlineScript{replies: []string{placed}}
 	design, err := DesignOutline(t.Context(), "path-1", outlineRequest(script))
@@ -277,7 +416,7 @@ func TestDesignOutlineFallsBackToTheGoalWhenTheThemesFail(t *testing.T) {
 	if fallback.Reply != "" || fallback.Retry != "" {
 		t.Errorf("the fallback is a fresh request: %+v", fallback)
 	}
-	if !strings.Contains(fallback.System, `The knowledge base lists its "documents"`) ||
+	if !strings.Contains(fallback.System, `"documents" are the learner's own materials`) ||
 		!strings.Contains(fallback.User, `"excerpts"`) {
 		t.Error("the fallback keeps what the base holds beyond the themes")
 	}
@@ -310,13 +449,14 @@ func TestDesignOutlineGivesUpWithoutARoute(t *testing.T) {
 		t.Errorf("err %v, asked %d times", err, len(script.exchanges))
 	}
 
-	// A route whose regions hold nothing is as bad on the second try, with
-	// the themes and without them; the error says what was last wrong.
+	// A route whose regions hold nothing usable is as bad on the second try,
+	// with the themes and without them; the error says what was last wrong —
+	// a draft drops its bad regions, so what is left is no route at all.
 	pointless := route("A route.", map[string]any{"name": "Vectors"})
 	script = &outlineScript{replies: []string{pointless, pointless, pointless, pointless}}
 	_, err = DesignOutline(t.Context(), "path-1", outlineRequest(script))
 	var outline *OutlineError
-	if !errors.As(err, &outline) || err.Error() != "Route region 1 needs at least one waypoint" ||
+	if !errors.As(err, &outline) || err.Error() != "The generated route contains no usable objectives" ||
 		len(script.exchanges) != 4 {
 		t.Errorf("err %v, asked %d times", err, len(script.exchanges))
 	}
@@ -363,7 +503,8 @@ func TestOutlinePromptsStayBoundedAndClosed(t *testing.T) {
 	if strings.Count(shown, "长") != 8*outlineTitleRunes {
 		t.Error("a passage's title is cut")
 	}
-	if !strings.Contains(user, "Topic name: Linear algebra\n") || !strings.Contains(user, "Learner destination: Diagonalise a matrix\n") {
+	if !strings.Contains(user, "Topic name: Linear algebra\n") ||
+		!strings.Contains(user, "Learner destination: Diagonalise a matrix\n") {
 		t.Error("a name or a goal does not break the request's lines")
 	}
 	if len(OutlineThemes(nil, nil, nil)) != 0 {
@@ -372,8 +513,10 @@ func TestOutlinePromptsStayBoundedAndClosed(t *testing.T) {
 
 	request.Materials = OutlineMaterials{KnowledgeBaseName: "Linear algebra"}
 	system, user = outlinePrompts(request, false)
-	for _, absent := range []string{`"themes" are`, `The knowledge base lists`, `"excerpts" are`, `"themes":[`,
-		`"documents"`} {
+	for _, absent := range []string{
+		`"themes" are`, `"documents" are`, `"excerpts" are`, `"themes":[`,
+		`"documents"`,
+	} {
 		if strings.Contains(system+user, absent) {
 			t.Errorf("a base with only a name is still asked for %q", absent)
 		}
@@ -391,7 +534,10 @@ func TestOutlinePromptsFollowTheLearnersLanguage(t *testing.T) {
 	for _, tc := range []struct{ language, base, field, directive string }{
 		{"zh-CN", "你是精通式学习的课程架构师", `"themes":["地标页名称"]`, "请严格使用中文（简体）撰写"},
 		{"zh-TW", "你是精通式学习的课程架构师", `"themes":["地标页名称"]`, "请严格使用繁體中文撰写"},
-		{"en-US", "You are an expert curriculum architect", `"themes":["landmark title"]`, "reader-facing text (description, module and objective names) in English."},
+		{
+			"en-US", "You are an expert curriculum architect", `"themes":["landmark title"]`,
+			"reader-facing text (description, module and objective names) in English.",
+		},
 		{"ja-JP", "You are an expert curriculum architect", `"themes":["landmark title"]`, "strictly in 日本語"},
 		{"fr-CA", "You are an expert curriculum architect", `"themes":["landmark title"]`, "strictly in Français"},
 		{"", "You are an expert curriculum architect", `"themes":["landmark title"]`, "in English."},
@@ -424,7 +570,8 @@ func TestOutlinePromptsFollowTheLearnersLanguage(t *testing.T) {
 	if system, _ = outlinePrompts(request, false); !strings.Contains(system, "生成 3-8 个模块") {
 		t.Error("without themes the default floor is back")
 	}
-	if retry := outlineRetry("zh-CN", "Route region 2 is invalid"); !strings.HasPrefix(retry, "你上一条回复被驳回：Route region 2 is invalid\n") {
+	retry := outlineRetry("zh-CN", "Route region 2 is invalid")
+	if !strings.HasPrefix(retry, "你上一条回复被驳回：Route region 2 is invalid\n") {
 		t.Errorf("Chinese retry %q", retry)
 	}
 	if retry := outlineRetry("en-US", ""); retry != "" {
@@ -442,15 +589,23 @@ func TestProvisionalNameIsTheGoalsOpeningClause(t *testing.T) {
 		"Diagonalise a matrix. Then prove it.": "Diagonalise a matrix",
 		"学会对角化。然后证明谱定理。":                       "学会对角化",
 		"Master linear algebra! Really?":       "Master linear algebra",
-		"Master linear algebra, matrices and all, from first principles to the spectral theorem in one go": "Master linear algebra, matrices…",
-		" \n。 ": "",
-		"long goal without punctuation is cut at thirty-two characters exactly here": "long goal without punctuation is…",
+		" \n。 ":                                "",
 	} {
 		if got := ProvisionalName(in); got != want {
 			t.Errorf("ProvisionalName(%q) = %q, want %q", in, got, want)
 		}
 	}
-	if got := ProvisionalName("学会线性代数，掌握对角化的完整流程并且能够独立证明谱定理的正确性，以及它在工程中的应用"); got != "学会线性代数，掌握对角化的完整流程并且能够独立证明谱定理的正确性…" {
+	// A clause longer than a card is cut, by character.
+	for in, want := range map[string]string{
+		"Master linear algebra, matrices and all, from the first principles on": "Master linear algebra, matrices…",
+		"long goal without punctuation is cut at thirty-two characters":         "long goal without punctuation is…",
+	} {
+		if got := ProvisionalName(in); got != want {
+			t.Errorf("ProvisionalName(%q) = %q, want %q", in, got, want)
+		}
+	}
+	long := "学会线性代数，掌握对角化的完整流程并且能够独立证明谱定理的正确性，以及它在工程中的应用"
+	if got := ProvisionalName(long); got != "学会线性代数，掌握对角化的完整流程并且能够独立证明谱定理的正确性…" {
 		t.Errorf("a long Chinese clause is cut by character: %q", got)
 	}
 }
@@ -485,7 +640,8 @@ func TestOutlineThemesFollowTheGraph(t *testing.T) {
 	if len(themes) != 2 {
 		t.Fatalf("%d themes: %+v", len(themes), themes)
 	}
-	if themes[0].Landmark != "Vector spaces" || strings.Join(themes[0].Pages, ",") != "Linear maps,Basis,Dimension,Eigenvalues" {
+	if themes[0].Landmark != "Vector spaces" ||
+		strings.Join(themes[0].Pages, ",") != "Linear maps,Basis,Dimension,Eigenvalues" {
 		t.Errorf("largest theme first, led by its first-ranked page: %+v", themes[0])
 	}
 	if themes[1].Landmark != "Limits" || strings.Join(themes[1].Pages, ",") != "Continuity,Derivatives" {
@@ -497,7 +653,8 @@ func TestOutlineThemesFollowTheGraph(t *testing.T) {
 	lone := append(append([]string{}, bigSlugs...), "orphan")
 	pages["orphan"] = GraphPage{PageType: "concept", Title: "Orphan concept"}
 	big["orphan"] = []string{}
-	if themes = OutlineThemes(lone, big, pages); themes[len(themes)-1].Landmark != "Orphan concept" || len(themes[len(themes)-1].Pages) != 0 {
+	if themes = OutlineThemes(lone, big, pages); themes[len(themes)-1].Landmark != "Orphan concept" ||
+		len(themes[len(themes)-1].Pages) != 0 {
 		t.Errorf("a page with no links is its own theme: %+v", themes)
 	}
 	many := make([]string, 40)

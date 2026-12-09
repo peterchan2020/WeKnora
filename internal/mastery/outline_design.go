@@ -63,6 +63,10 @@ const (
 	outlineNameRunes        = 120
 	outlineGoalRunes        = 2000
 	OutlineDescriptionRunes = 500
+	// outlineRevisionRunes and outlineRouteRunes bound what a revision is
+	// told: the learner's request, and the route it changes.
+	outlineRevisionRunes = 1500
+	outlineRouteRunes    = 8000
 	// ProvisionalNameRunes is the longest name derived from a goal: a goal is
 	// a paragraph, a name has to fit on a card.
 	ProvisionalNameRunes = 32
@@ -96,6 +100,13 @@ type OutlineMaterials struct {
 	Themes []OutlineTheme
 	// Excerpts are passages retrieved for the goal, best first.
 	Excerpts []OutlineExcerpt
+	// Sources are the documents by the material that holds them, as
+	// Documents lists them flat: what the coverage report names a document
+	// left out by.
+	Sources []OutlineSource
+	// Unavailable are the materials that could not be read for this design.
+	// The route is designed without what they hold, and says so.
+	Unavailable []OutlineUnavailable
 }
 
 // OutlineExchange is one request to the model that designs routes: its
@@ -117,9 +128,26 @@ type OutlineRequest struct {
 	Goal      string
 	Language  string
 	Materials OutlineMaterials
+	// Revision is a change the learner asked for on a route they were shown,
+	// with that route as they saw it. Empty on a first design. This is this
+	// repository's own: upstream designs a topic once.
+	Revision *OutlineRevision
+	// MustCover names documents a previous route left out, which this one has
+	// to give a module to: the missing of that route's coverage, sent when the
+	// learner asks for them to be covered. At most forty are named.
+	MustCover []string
 	// Ask requests one reply from the model that designs routes. The reply
 	// is its text as written: the JSON object is read out of it here.
 	Ask func(ctx context.Context, exchange OutlineExchange) (string, error)
+}
+
+// OutlineRevision is what revising a route is told beyond its goal and
+// materials: the learner's request, and the route it changes.
+type OutlineRevision struct {
+	// Request is what the learner asked to change, as they wrote it.
+	Request string
+	// Route is the route as it stands, as JSON.
+	Route string
 }
 
 // DesignedOutline is a route that validated.
@@ -135,14 +163,24 @@ type DesignedOutline struct {
 	WithoutThemes bool
 	// Replies is how many replies the design took.
 	Replies int
+	// Discarded are the modules of the kept reply that could not be used —
+	// a route is drafted forgivingly, as upstream drafts one, so one
+	// malformed region among useful content costs that region alone.
+	Discarded []DiscardedModule
+	// Coverage is which documents the route left out. Nil when the model was
+	// handed no document to account for.
+	Coverage *OutlineCoverage
+	// Unavailable is the material that could not be read for the design, as
+	// the materials named it.
+	Unavailable []OutlineUnavailable
 }
 
 // DesignOutline has the model design a route and keeps only one that
 // validates. A reply that does not is handed back to the model once, with
-// what was wrong with it. A route that still leaves themes unplaced is kept
-// and reports them. When the themes cannot be made into a valid route at
-// all, the route is designed once more from the goal and the excerpts alone.
-// pathID is the path the modules' ids are made from.
+// what was wrong with it. A route that still leaves themes unplaced, or
+// modules discarded, is kept and reports them. When the themes cannot be made
+// into a valid route at all, the route is designed once more from the goal and
+// the excerpts alone. pathID is the path the modules' ids are made from.
 func DesignOutline(ctx context.Context, pathID string, request OutlineRequest) (*DesignedOutline, error) {
 	design, err := designOutline(ctx, pathID, request, true)
 	if err != nil && len(request.Materials.Themes) > 0 && outlineFault(err) {
@@ -165,8 +203,9 @@ func outlineFault(err error) bool {
 }
 
 // designOutline asks until a route validates or the model has had its one
-// retry. A route that validated while leaving themes unplaced is kept over
-// whatever the retry came to.
+// retry. A route that validated while leaving themes unplaced or modules
+// discarded is kept, and asked once to close the gap; what the retry comes to
+// stands in its place only by leaving less out.
 func designOutline(ctx context.Context, pathID string, request OutlineRequest, withThemes bool,
 ) (*DesignedOutline, error) {
 	themes := request.Materials.Themes
@@ -188,7 +227,7 @@ func designOutline(ctx context.Context, pathID string, request OutlineRequest, w
 			break // what validated stands; the retry never arrived
 		}
 		replies++
-		design, err := readOutline(pathID, themes, len(request.Materials.Documents), text)
+		design, err := readOutline(pathID, themes, request.Materials, text)
 		if err != nil {
 			if kept != nil {
 				break // the retry undid a route that had validated
@@ -196,14 +235,16 @@ func designOutline(ctx context.Context, pathID string, request OutlineRequest, w
 			if attempt == 1 {
 				return nil, err
 			}
-			reply, problem = text, err.Error()
+			reply, problem = text, retryProblem(err)
 			continue
 		}
-		kept = design
-		if len(design.UnplacedThemes) == 0 || attempt == 1 {
+		if kept == nil || standsInFor(design, kept) {
+			kept = design
+		}
+		if attempt == 1 || leftOut(kept) == 0 {
 			break
 		}
-		reply, problem = text, outlineUnplaced(request.Language, design.UnplacedThemes)
+		reply, problem = text, outlineRepair(request.Language, kept)
 	}
 	if kept == nil {
 		return nil, errOutlineReply
@@ -218,10 +259,36 @@ func designOutline(ctx context.Context, pathID string, request OutlineRequest, w
 	return kept, nil
 }
 
+// leftOut is how much of what it was given a route failed to use: themes
+// without a module, and modules that could not be used.
+func leftOut(design *DesignedOutline) int {
+	return len(design.UnplacedThemes) + len(design.Discarded)
+}
+
+// standsInFor reports whether a retry may take the place of the route that
+// held: only by teaching at least as much — as many usable objectives, so
+// that merging regions to fit the limit is no loss — while leaving no more of
+// what it was given out. A retry that repairs the regions asked for by
+// dropping good ones is not a repair.
+func standsInFor(retry, kept *DesignedOutline) bool {
+	return taught(retry) >= taught(kept) && leftOut(retry) <= leftOut(kept)
+}
+
+// taught is how many objectives of a route a learner can work through.
+func taught(design *DesignedOutline) int {
+	count := 0
+	for _, module := range design.Modules {
+		count += len(module.KnowledgePoints)
+	}
+	return count
+}
+
 // readOutline is the route a reply carries, once it validated: its regions
-// materialized strictly, its objective graph consistent, and the themes it
-// says it is built from read off its regions.
-func readOutline(pathID string, themes []OutlineTheme, documents int, reply string,
+// materialized as a draft — forgivingly, as upstream drafts a route, so one
+// malformed region among useful content costs that region alone and is
+// reported — its objective graph consistent, the themes it says it is built
+// from read off its regions, and which documents it left out computed.
+func readOutline(pathID string, themes []OutlineTheme, materials OutlineMaterials, reply string,
 ) (*DesignedOutline, error) {
 	value, ok := FirstJSONValue(reply)
 	if !ok {
@@ -235,16 +302,31 @@ func readOutline(pathID string, themes []OutlineTheme, documents int, reply stri
 	if !isList {
 		return nil, &OutlineError{Message: "The generated route has no module list"}
 	}
+	var discarded []DiscardedModule
 	modules, err := MaterializeModules(pathID, rawModules, MaterializeOptions{
-		Strict: true, ModuleLimit: OutlineModuleLimit(documents, len(themes)),
+		ModuleLimit: OutlineModuleLimit(len(materials.Documents), len(themes)), Discarded: &discarded,
 	})
 	if err != nil {
+		// A draft drops its bad regions; when nothing usable is left, which
+		// were dropped is what the retry needs to know.
+		var outline *OutlineError
+		if errors.As(err, &outline) && len(discarded) > 0 {
+			outline.Discarded = discarded
+		}
 		return nil, err
 	}
 	if err := ValidateObjectiveRelations(modules, nil); err != nil {
 		return nil, err
 	}
-	design := &DesignedOutline{Modules: modules}
+	if discarded == nil {
+		discarded = []DiscardedModule{}
+	}
+	design := &DesignedOutline{
+		Modules: modules, Discarded: discarded, Unavailable: materials.Unavailable,
+	}
+	if coverage := OutlineCoverageReport(boundedSources(materials), rawModules); coverage.Documents > 0 {
+		design.Coverage = &coverage
+	}
 	if description, isText := data["description"].(string); isText {
 		design.Description = clampRunes(PyStrip(description), OutlineDescriptionRunes)
 	}
@@ -256,6 +338,28 @@ func readOutline(pathID string, themes []OutlineTheme, documents int, reply stri
 		design.UnplacedThemes = append(design.UnplacedThemes, theme.Landmark)
 	}
 	return design, nil
+}
+
+// boundedSources is the sources' documents within what a design is shown, as
+// Documents lists them flat: the first OutlineMaxDocuments across the sources
+// in order, and no source left holding none.
+func boundedSources(materials OutlineMaterials) []OutlineSource {
+	left := OutlineMaxDocuments
+	sources := make([]OutlineSource, 0, len(materials.Sources))
+	for _, source := range materials.Sources {
+		kept := OutlineSource{Label: source.Label}
+		for _, name := range source.Documents {
+			if left == 0 {
+				break
+			}
+			left--
+			kept.Documents = append(kept.Documents, name)
+		}
+		if len(kept.Documents) > 0 {
+			sources = append(sources, kept)
+		}
+	}
+	return sources
 }
 
 // placedThemes is the landmarks the route's regions say they are built from,
@@ -375,10 +479,16 @@ func outlinePrompts(request OutlineRequest, withThemes bool) (system, user strin
 
 	if outlineLanguage(request.Language) == "zh" {
 		system = fmt.Sprintf(outlineBaseZH, lowest, limit)
-		user = fmt.Sprintf(outlineUserZH, name, goal, outlineThemesField(len(materials.Themes) > 0, true), encoded)
+		user = fmt.Sprintf(outlineUserZH, name, goal,
+			outlineMustCover(request.Language, request.MustCover),
+			outlineThemesField(len(materials.Themes) > 0, true)+
+				outlineMaterialsField(len(materials.Documents) > 0, true), encoded)
 	} else {
 		system = fmt.Sprintf(outlineBaseEN, lowest, limit)
-		user = fmt.Sprintf(outlineUserEN, name, goal, outlineThemesField(len(materials.Themes) > 0, false), encoded)
+		user = fmt.Sprintf(outlineUserEN, name, goal,
+			outlineMustCover(request.Language, request.MustCover),
+			outlineThemesField(len(materials.Themes) > 0, false)+
+				outlineMaterialsField(len(materials.Documents) > 0, false), encoded)
 	}
 	if len(materials.Themes) > 0 {
 		system += pickText(outlineThemesZH, outlineThemesEN, request.Language)
@@ -389,7 +499,35 @@ func outlinePrompts(request OutlineRequest, withThemes bool) (system, user strin
 	if len(materials.Excerpts) > 0 {
 		system += pickText(outlineExcerptsZH, outlineExcerptsEN, request.Language)
 	}
-	return system + outlineLanguageDirective(request.Language), user
+	if len(materials.Unavailable) > 0 {
+		system += outlineUnavailable(request.Language, materials.Unavailable)
+	}
+	return system + outlineLanguageDirective(request.Language), user + outlineRevision(request)
+}
+
+// outlineRevision is the part of the user message that revises a route: the
+// route the learner was shown and what they asked to change, both as they
+// wrote it. Empty on a first design.
+func outlineRevision(request OutlineRequest) string {
+	revision := request.Revision
+	if revision == nil {
+		return ""
+	}
+	asked := clampRunes(strings.Join(strings.Fields(revision.Request), " "), outlineRevisionRunes)
+	if asked == "" {
+		return ""
+	}
+	route := clampRunes(strings.TrimSpace(revision.Route), outlineRouteRunes)
+	if outlineLanguage(request.Language) == "zh" {
+		return "\n\n<previous_route>\n这是学习者看过的上一版路线：\n" + route +
+			"\n</previous_route>\n<route_revision>\n学习者要求这样调整（原话）：\n" + asked +
+			"\n按它修改路线：要求涉及的部分照改，其余部分保持上一版的结构和内容。" +
+			"只返回 JSON，给出修改后的完整路线。\n</route_revision>"
+	}
+	return "\n\n<previous_route>\nThis is the route the learner was shown:\n" + route +
+		"\n</previous_route>\n<route_revision>\nThe learner asked for this change (their words):\n" + asked +
+		"\nRevise the route accordingly: change what the request touches and keep the rest of the " +
+		"previous route's structure and content. Return the whole revised route as JSON only.\n</route_revision>"
 }
 
 // outlinePayload is the materials as the model is shown them. Standard JSON
@@ -468,6 +606,111 @@ func outlineThemesField(present, zh bool) string {
 		return `"themes":["地标页名称"],`
 	}
 	return `"themes":["landmark title"],`
+}
+
+// outlineMaterialsField is the "materials" entry of the Return example:
+// present when there are documents to account for.
+func outlineMaterialsField(present, zh bool) string {
+	if !present {
+		return ""
+	}
+	if zh {
+		return `"materials":["文件名"],`
+	}
+	return `"materials":["document name"],`
+}
+
+// outlineMustCover is the part of the request that names the documents a
+// previous route left out and this one has to give a module to, as DeepTutor's
+// must_cover block. Empty when there are none; a blank name is none. The
+// first forty are named.
+func outlineMustCover(language string, mustCover []string) string {
+	names := make([]string, 0, minInt(40, len(mustCover)))
+	for _, raw := range mustCover {
+		if len(names) == 40 {
+			break
+		}
+		if name := PyStrip(raw); name != "" {
+			names = append(names, name)
+		}
+	}
+	if len(names) == 0 {
+		return ""
+	}
+	header := "The previous route left these documents out. This one must give every " +
+		"single one of them a place:"
+	if outlineLanguage(language) == "zh" {
+		header = "上一版路线漏掉了下面这些文件，这一版必须为每一个都安排位置："
+	}
+	return "\n" + header + "\n- " + strings.Join(names, "\n- ") + "\n"
+}
+
+// outlineUnavailable names the materials that could not be read, so that the
+// route does not pretend to be built from what they hold.
+func outlineUnavailable(language string, unavailable []OutlineUnavailable) string {
+	labels := make([]string, 0, len(unavailable))
+	for _, source := range unavailable {
+		if label := PyStrip(source.Label); label != "" {
+			labels = append(labels, label)
+		}
+	}
+	if len(labels) == 0 {
+		return ""
+	}
+	joined := strings.Join(labels, "; ")
+	if outlineLanguage(language) == "zh" {
+		return "\n下面这些材料这次读不到，路线无法依据它们的内容来设计：" + joined +
+			"。不要描述或虚构它们的内容。仍可只按名称把一份材料安排进某个模块，并在模块名里说明。"
+	}
+	return "\nThese materials could not be read for this design, so the route cannot be built " +
+		"from what they hold: " + joined + ". Do not describe or invent their contents. " +
+		"A material may still be placed in a module by its name alone, saying so in the module name."
+}
+
+// outlineRepair says what a route left out — themes with no module, regions
+// that could not be used — for the model to put right.
+func outlineRepair(language string, design *DesignedOutline) string {
+	said := []string{}
+	if len(design.UnplacedThemes) > 0 {
+		said = append(said, outlineUnplaced(language, design.UnplacedThemes))
+	}
+	if len(design.Discarded) > 0 {
+		said = append(said, outlineDiscarded(language, design.Discarded))
+	}
+	return strings.Join(said, "\n")
+}
+
+// outlineDiscarded says which regions of a route could not be used, and why.
+func outlineDiscarded(language string, discarded []DiscardedModule) string {
+	joined := outlineRegions(discarded)
+	if outlineLanguage(language) == "zh" {
+		return "路线里下面这些区域没法用，已经不在路线里：" + joined +
+			"。请让每个区域都可用：要有名称、一句话的 objective，以及 2-7 个各有名称和 type 的目标。"
+	}
+	return "These regions of the route could not be used, and are not in it: " + joined +
+		". Return every region usable: each needs a name, a one-sentence objective, " +
+		"and 2-7 objectives that each have a name and a type."
+}
+
+// outlineRegions names the regions that could not be used, each by where it
+// stood in the reply and why it was left out.
+func outlineRegions(discarded []DiscardedModule) string {
+	regions := make([]string, 0, len(discarded))
+	for _, module := range discarded {
+		regions = append(regions, fmt.Sprintf("region %d: %s", module.Index, module.Reason))
+	}
+	return strings.Join(regions, "; ")
+}
+
+// retryProblem is what a rejected reply is told was wrong with it: the error,
+// and — when a draft dropped regions before coming to nothing — which, and
+// why.
+func retryProblem(err error) string {
+	var outline *OutlineError
+	if errors.As(err, &outline) && len(outline.Discarded) > 0 {
+		return outline.Message + " (" + outlineRegions(outline.Discarded) + ")"
+	}
+	return err.Error()
 }
 
 // outlineRetry is the user turn that hands a rejected reply back, empty on a
@@ -572,17 +815,17 @@ const outlineThemesEN = `
 `
 
 const outlineDocumentsEN = `
-The knowledge base lists its "documents": the learner's own materials, and the route must cover every one of them. No document may be left out because it looked peripheral. When there are more documents than modules allowed, group related documents into one module — merging is expected, dropping is not. If a document's subject cannot be told from its name or from the excerpts, still place it where its name suggests and say so in the module name rather than omitting it.
+"documents" are the learner's own materials — the files of the knowledge base and the files they uploaded — and the route must cover every one of them. No document may be left out because it looked peripheral. Give every module a "materials" list naming the documents it is built from, copied verbatim from this list: whether the route accounted for every document is read off these lists, so a module built from documents and naming none leaves them counted as left out. When there are more documents than modules allowed, group related documents into one module and name all of them in its "materials" — merging is expected, dropping is not. If a document's subject cannot be told from its name or from the excerpts, still place it where its name suggests and say so in the module name rather than omitting it.
 `
 
 const outlineExcerptsEN = `
-"excerpts" are passages this knowledge base holds on the learner's destination: they say what the goal is about in this material, and are not a table of its contents.
+"excerpts" are passages the learner's material holds on their destination: they say what the goal is about in this material, and are not a table of its contents.
 `
 
 const outlineUserEN = `Create a mastery route for this topic.
 Topic name: %s
 Learner destination: %s
-Return: {"description":"one inviting sentence","modules":[{"name":"region name","objective":"what the learner can do after this module",%s"knowledge_points":[{"name":"specific objective","type":"concept"}]}]}
+%sReturn: {"description":"one inviting sentence","modules":[{"name":"region name","objective":"what the learner can do after this module",%s"knowledge_points":[{"name":"specific objective","type":"concept"}]}]}
 
 <learning_materials>
 %s
@@ -601,17 +844,17 @@ const outlineThemesZH = `
 `
 
 const outlineDocumentsZH = `
-知识库里列出了 "documents"，那是学习者自己的材料，路线必须覆盖每一个文件。不能因为看起来次要就漏掉任何一个文件。文件数多于允许的模块数时，把相关的文件合并进同一个模块——合并是预期做法，丢掉不是。如果某个文件从文件名或摘录里看不出讲什么，也要按文件名的线索安排位置，并在模块名里说明，而不是把它省略掉。
+"documents" 是学习者自己的材料——知识库里的文件和上传的附件——路线必须覆盖每一个文件。不能因为看起来次要就漏掉任何一个文件。每个模块都要给一个 "materials" 列表，写明它是依据哪些文件设计的，文件名必须逐字照抄上面的写法：路线有没有覆盖每一个文件，就是从这些列表核对出来的，所以一个依据文件设计、却一个文件名都没写的模块，会让这些文件被算作漏掉。文件数多于允许的模块数时，把相关的文件合并进同一个模块，并在它的 "materials" 里把这些文件全部列出——合并是预期做法，丢掉不是。如果某个文件从文件名或摘录里看不出讲什么，也要按文件名的线索安排位置，并在模块名里说明，而不是把它省略掉。
 `
 
 const outlineExcerptsZH = `
-"excerpts" 是这个知识库里与学习目的地相关的段落：它们说明这个目标在本库材料里讲的是什么，而不是知识库的目录。
+"excerpts" 是学习者绑定的材料里与学习目的地相关的段落：它们说明这个目标在这些材料里讲的是什么，而不是材料的目录。
 `
 
 const outlineUserZH = `为下面的主题设计精通路线。
 主题名称：%s
 学习目的地：%s
-返回：{"description":"一句有吸引力的路线描述","modules":[{"name":"区域名称","objective":"学完这个模块后学习者能做什么",%s"knowledge_points":[{"name":"具体学习目标","type":"concept"}]}]}
+%s返回：{"description":"一句有吸引力的路线描述","modules":[{"name":"区域名称","objective":"学完这个模块后学习者能做什么",%s"knowledge_points":[{"name":"具体学习目标","type":"concept"}]}]}
 
 <learning_materials>
 %s

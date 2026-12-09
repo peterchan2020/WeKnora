@@ -10,7 +10,9 @@ output directory inside this repository:
 
 Every fixture records the DeepTutor commit it was generated at. Regenerate only
 when re-basing the port onto a new upstream commit, and re-run the Go replay
-tests afterwards.
+tests afterwards. One fixture alone is renewed with ``--only <file>``, and a
+fresh directory is proven before it replaces anything: the replay tests read
+``MASTERY_GOLDEN_DIR`` in place of testdata/golden.
 """
 
 from __future__ import annotations
@@ -1749,10 +1751,12 @@ def lifecycle_scripts(path_id):
     def direct(text, session_id="", turn_id="", **fields):
         return _step("grade_direct", text=text, session_id=session_id, turn_id=turn_id, **fields)
 
-    def tool(name, judge=None, rng=None, **kwargs):
+    def tool(name, judge=None, judge_error=None, rng=None, **kwargs):
         step = _step("tool", tool=name, kwargs={"_mastery_path_id": path_id, **kwargs})
         if judge is not None:
             step["judge"] = judge
+        if judge_error is not None:
+            step["judge_error"] = judge_error
         if rng is not None:
             step["rng"] = rng
         return step
@@ -1760,6 +1764,16 @@ def lifecycle_scripts(path_id):
     def assess(kp_id, message, turn_id, judge=None):
         return tool("mastery_assess", judge=judge, _session_id="s1", _turn_id=turn_id,
                     knowledge_point_id=kp_id, _learner_message=message)
+
+    def repair(action, reason, question_id="", expected_answer="", turn_id="t3", judge=None,
+               judge_error=None):
+        return tool("mastery_repair_question", judge=judge, judge_error=judge_error,
+                    _session_id="s1", _turn_id=turn_id, action=action, reason=reason,
+                    question_id=question_id, expected_answer=expected_answer)
+
+    def given(*steps):
+        """The premise a repair script opens with, replayed but not recorded."""
+        return _step("given", steps=list(steps))
 
     capital = {"A": "Lyon", "B": "Paris"}
     unavailable = "Assessment is unavailable; retry. No grade was saved."
@@ -1933,10 +1947,95 @@ def lifecycle_scripts(path_id):
             assess("kp_des", "validation rules", "t6",
                    [_verdict_row("kp_des", "partial", 0.88, "Still half.", missing="layout")]),
         ]),
+        # mastery_repair_question. These are recorded into repair_cases.json,
+        # apart from the rest: by its name, below.
+        ("repair_void_graded", [
+            given(reg("sum", "s1", "t1"), mark("s1", "t1"), direct("five", "s1", "t2")),
+            repair("void", "  The key is wrong.  ", turn_id="t3"),
+            tool("mastery_status", _session_id="s1"),
+        ]),
+        ("repair_void_open", [
+            given(reg("sum", "s1", "t1"), mark("s1", "t1")),
+            repair("void", "Ambiguous question.", question_id="q-sum", turn_id="t2"),
+            # Nothing is left to take the default: the question is closed.
+            repair("void", "Already closed.", turn_id="t3"),
+            repair("correct", "Re-key it anyway.", expected_answer="four", turn_id="t4"),
+            repair("correct", "Re-key it anyway.", expected_answer="four",
+                   question_id="q-sum", turn_id="t4"),
+        ]),
+        ("repair_void_names_an_older_question", [
+            given(reg("sum", "s1", "t1"), mark("s1", "t1"), direct("five", "s1", "t2"),
+                   reg("carry", "s1", "t3"), mark("s1", "t3"),
+                   answer("because columns overflow", "s1", "t4")),
+            # The graded one is named, so the open one stays on the card.
+            repair("void", "Key was wrong.", question_id="q-sum", turn_id="t5"),
+        ]),
+        ("repair_correct_exact", [
+            given(reg("sum", "s1", "t1"), mark("s1", "t1"), direct("five", "s1", "t2")),
+            repair("correct", "The key should read five.", expected_answer=" five ", turn_id="t3"),
+            # Wrong again under another key: the judge settles this one.
+            repair("correct", "No, six.", expected_answer="six", turn_id="t4",
+                   judge=[_verdict_row("q-sum", "incorrect", 0.9, "Six, not five.")]),
+        ]),
+        ("repair_correct_opens_error_record", [
+            given(reg("sum", "s1", "t1"), mark("s1", "t1"), direct("4", "s1", "t2")),
+            # Right under the printed key, wrong under the true one: the repair
+            # opens an error record, whose id is the script's one uuid draw.
+            repair("correct", "The key was misprinted.", expected_answer="5", turn_id="t3"),
+        ]),
+        ("repair_correct_choice", [
+            given(reg("capital", "s1", "t1"), mark("s1", "t1"), direct("A", "s1", "t2")),
+            repair("correct", "Lyon is the one to pick.", expected_answer="Lyon", turn_id="t3"),
+            repair("correct", "Rome?", expected_answer="Rome", turn_id="t4"),
+            repair("correct", "Back to Paris.", expected_answer=" B ", turn_id="t4"),
+        ]),
+        ("repair_correct_semantic", [
+            given(reg("carry", "s1", "t1"), mark("s1", "t1"),
+                   answer("because columns overflow", "s1", "t2"),
+                   _grade("because columns overflow",
+                          [_verdict_row("q-carry", "incorrect", 0.9, "Missed the nine limit.")],
+                          session_id="s1", turn_id="t2")),
+            repair("correct", "The key was too narrow.",
+                   expected_answer="Because a column overflows past nine.", turn_id="t3",
+                   judge=[_verdict_row("q-carry", "correct", 0.92, "Sound.")]),
+        ]),
+        ("repair_correct_semantic_refusals", [
+            given(reg("carry", "s1", "t1"), mark("s1", "t1"),
+                   answer("because columns overflow", "s1", "t2"),
+                   _grade("because columns overflow",
+                          [_verdict_row("q-carry", "incorrect", 0.9, "Missed the nine limit.")],
+                          session_id="s1", turn_id="t2")),
+            # An uncertain judge, a judge that cannot be reached, and a grade
+            # short of a correction: only the last one saves anything.
+            repair("correct", "A narrower key.", expected_answer="Nine, then one ten.", turn_id="t3",
+                   judge=[_verdict_row("q-carry", "ungraded", 0.5, "Unclear.")]),
+            repair("correct", "A narrower key.", expected_answer="Nine, then one ten.", turn_id="t3",
+                   judge_error=unavailable),
+            repair("correct", "A narrower key.", expected_answer="Nine, then one ten.", turn_id="t3",
+                   judge=[_verdict_row("q-carry", "partial", 0.9, "Half.")]),
+        ]),
+        ("repair_refusals", [
+            repair("bogus", "Why not", turn_id="t1"),
+            repair("void", "   ", turn_id="t1"),
+            repair("void", "Nothing to repair.", turn_id="t1"),
+            repair("correct", "Nothing to repair either.", expected_answer="x", turn_id="t1"),
+            given(reg("sum", "s1", "t1")),
+            repair("correct", "A new key.", turn_id="t2"),
+            repair("correct", "", expected_answer="4", turn_id="t2"),
+            repair("void", "No such question.", question_id="nope", turn_id="t2"),
+            # The action and the reason arrive as the tutor wrote them.
+            repair(" VOID ", "  Ambiguous, the learner says.  ", turn_id="t2"),
+        ]),
     ]
 
 
-def lifecycle_cases() -> dict:
+# The repair scripts are told by their name, and recorded into a fixture of
+# their own: the lifecycle fixture is as large as a single write renewing it
+# can be, and the repair one is renewed on its own.
+REPAIR_PREFIX = "repair_"
+
+
+def _record_lifecycle(scripts, fixture: str) -> dict:
     import asyncio
     import tempfile
 
@@ -1949,6 +2048,7 @@ def lifecycle_cases() -> dict:
         mastery_tools.MasteryQuizTool(), mastery_tools.MasteryGradeTool(),
         mastery_tools.MasteryAssessTool(), mastery_tools.MasterySkipQuestionTool(),
         mastery_tools.MasteryDeferObjectiveTool(), mastery_tools.MasteryStatusTool(),
+        mastery_tools.MasteryRepairQuestionTool(),
     )}
 
     def scripted_judge(rows):
@@ -1992,8 +2092,13 @@ def lifecycle_cases() -> dict:
                 semantic.judge_answers = failing_judge(step["judge_error"])
             result = asyncio.run(tools[step["tool"]].execute(**step["kwargs"]))
             # A structured result's content is that structure as JSON text.
-            return {"success": result.success, "metadata": _plain(result.metadata),
-                    **({} if result.metadata is not None else {"content": result.content})}
+            recorded = {"success": result.success, "metadata": _plain(result.metadata),
+                        **({} if result.metadata is not None else {"content": result.content})}
+            if not result.success and step["tool"] == "mastery_repair_question":
+                # A repair's refusals are what steers the tutor next, so the
+                # repair fixture keeps their wording.
+                recorded["content"] = result.content
+            return recorded
         if op == "register":
             question = step["question"]
             question = PendingQuestion(**question) if question else None
@@ -2105,7 +2210,7 @@ def lifecycle_cases() -> dict:
     cases = []
     try:
         with _FixedClock(NOW):
-            for name, script in lifecycle_scripts("__PATH__"):
+            for name, script in scripts:
                 # Interaction ids are unique across a store: one store per script.
                 with tempfile.TemporaryDirectory() as tmp:
                     path_id = f"lc-{name}"
@@ -2121,9 +2226,12 @@ def lifecycle_cases() -> dict:
                     uuid_start = _UUID_NEXT
                     steps = []
                     previous = initial
-                    for step in script:
+
+                    def prepare(step):
+                        """A step as it ran: the path's id, the question as the
+                        model's default factory stamped it, and the judge rows
+                        that name the open question."""
                         step = json.loads(json.dumps(step).replace('"__PATH__"', json.dumps(path_id)))
-                        # The question as the model's default factory stamped it.
                         if step["op"] in ("register", "set_pending") and step.get("question"):
                             step["question"] = PendingQuestion(
                                 **POSED[step["question"]]).model_dump(mode="json")
@@ -2131,6 +2239,20 @@ def lifecycle_cases() -> dict:
                             if row["question_id"] == "*":
                                 active = harness.service.store.get_active_interaction(harness.path_id)
                                 row["question_id"] = active.question.question_id
+                        return step
+
+                    for step in script:
+                        if step["op"] == "given":
+                            # A repair script's premise: it ran, and the
+                            # lifecycle fixture records these steps on their own.
+                            parts = [prepare(part) for part in step["steps"]]
+                            for part in parts:
+                                run(harness, part)
+                            state, _, seen = snapshot(harness, 0)
+                            previous = state
+                            steps.append({"step": {**step, "steps": parts}, "events": []})
+                            continue
+                        step = prepare(step)
                         try:
                             result = run(harness, step)
                         except Exception as exc:  # noqa: BLE001
@@ -2152,7 +2274,21 @@ def lifecycle_cases() -> dict:
             mastery_tools._sync_qualitative_to_question_bank,
             semantic.judge_answers,
         ) = saved
-    return {**header("lifecycle"), "now": NOW, "cases": cases}
+    return {**header(fixture), "now": NOW, "cases": cases}
+
+
+def lifecycle_cases() -> dict:
+    """The question lifecycle, without the repair scripts."""
+    scripts = [case for case in lifecycle_scripts("__PATH__")
+               if not case[0].startswith(REPAIR_PREFIX)]
+    return _record_lifecycle(scripts, "lifecycle")
+
+
+def repair_cases() -> dict:
+    """Voiding or re-keying a question, and what each refusal leaves alone."""
+    scripts = [case for case in lifecycle_scripts("__PATH__")
+               if case[0].startswith(REPAIR_PREFIX)]
+    return _record_lifecycle(scripts, "repair")
 
 
 # ── outline: materialize a route, validate the objective graph ──────────────
@@ -2422,8 +2558,11 @@ def main() -> None:
     parser.add_argument("--repo", required=True, type=Path,
                         help="DeepTutor repository root whose engine generates the fixtures")
     parser.add_argument("--output", required=True, type=Path)
+    parser.add_argument("--only", default="", type=str,
+                        help="write just these fixtures, comma-separated")
     args = parser.parse_args()
     args.output.mkdir(parents=True, exist_ok=True)
+    only = {name.strip() for name in args.only.split(",") if name.strip()}
     fixtures = {
         "round_cases.json": round_cases,
         "similarity_cases.json": similarity_cases,
@@ -2443,14 +2582,20 @@ def main() -> None:
         "quiz_cases.json": quiz_cases,
         "status_cases.json": status_cases,
         "lifecycle_cases.json": lifecycle_cases,
+        "repair_cases.json": repair_cases,
         "outline_cases.json": outline_cases,
         "communities_cases.json": communities_cases,
         "reply_cases.json": reply_cases,
     }
+    unknown = only - fixtures.keys()
+    if unknown:
+        parser.error("no fixture named " + ", ".join(sorted(unknown)))
     # The graph fixture is adjacency lists and community indices: arrays of
     # numbers that an indent only spreads over lines, so it is written compact.
     compact = {"communities_cases.json"}
     for filename, builder in fixtures.items():
+        if only and filename not in only:
+            continue
         payload = builder()
         (args.output / filename).write_text(
             json.dumps(payload, ensure_ascii=False, allow_nan=False,

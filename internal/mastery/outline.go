@@ -53,6 +53,10 @@ var moduleObjectiveKeys = []string{"objective", "goal", "purpose", "summary", "d
 // rather than having a region or waypoint quietly dropped.
 type OutlineError struct {
 	Message string
+	// Discarded are the regions a forgiving pass left out before the route
+	// came to nothing. Not part of the message — which is upstream's own —
+	// but what a retry is told besides it.
+	Discarded []DiscardedModule
 }
 
 func (e *OutlineError) Error() string { return e.Message }

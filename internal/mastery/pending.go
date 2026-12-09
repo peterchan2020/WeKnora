@@ -497,6 +497,37 @@ func PublicPendingQuestionOf(pending *PendingQuestion) *PublicPendingQuestion {
 	return projected
 }
 
+// WasPosedFrom reports whether question — a mastery_quiz call's question
+// argument, as the model wrote it — is the text this question was posed from.
+// The prompt the engine keeps is that argument stripped, or cut where the
+// argument echoed its own options; in the latter case what follows the prompt
+// in the argument is that list, so two of the choices must appear there. A
+// text that merely opens with the prompt is another question's.
+//
+// A call made while another question was open re-presents that one's card and
+// registers nothing, so its question is no record's; the key must not be read
+// as that call's own.
+func (p *PendingQuestion) WasPosedFrom(question string) bool {
+	if p == nil {
+		return false
+	}
+	question, prompt := PyStrip(question), PyStrip(p.Prompt)
+	if question == "" || prompt == "" || !strings.HasPrefix(question, prompt) {
+		return false
+	}
+	rest := strings.ToLower(PyStrip(question[len(prompt):]))
+	if rest == "" {
+		return true
+	}
+	mentioned := 0
+	for _, option := range p.Options {
+		if body := strings.ToLower(PyStrip(option.Body)); body != "" && strings.Contains(rest, body) {
+			mentioned++
+		}
+	}
+	return mentioned >= 2
+}
+
 // ── text_display helpers ─────────────────────────────────────────────────────
 
 // escapedUnicodeRunPattern matches dense \uXXXX runs (3+ escapes), mirroring

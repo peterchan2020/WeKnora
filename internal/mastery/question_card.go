@@ -20,12 +20,14 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-// Display names of the two cards a mastery question travels in: the posed
-// question, and the graded result that replaces it on the answered card.
+// Display names of the cards a mastery question travels in: the posed
+// question, and the graded result that replaces it on the answered card. A
+// designed route travels in its own, awaiting the learner's confirmation.
 const (
 	DisplayTypeMasteryQuestion = "mastery_question"
 	DisplayTypeMasteryGrade    = "mastery_grade"
 	DisplayTypeMasteryStatus   = "mastery_status"
+	DisplayTypeMasteryRoute    = "mastery_route"
 )
 
 // AttemptNumber reports which attempt on this objective the next answer will

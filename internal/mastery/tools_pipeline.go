@@ -46,6 +46,11 @@ type ToolOutcome struct {
 	Success  bool
 	Content  string
 	Metadata map[string]any
+	// AssessmentOutcome is what a mastery_assess call came to, in the terms
+	// DeepTutor's _assessment_outcome callback reports them; empty for every
+	// other tool and for an assessment that was refused before any explanation
+	// was submitted. See notices.go.
+	AssessmentOutcome string
 }
 
 // ToolArgs are a tool call's arguments as the model wrote them, plus what the
@@ -669,6 +674,9 @@ func AssessTool(ctx context.Context, store SemanticStore, args ToolArgs, judge J
 	}, judge)
 	if err != nil {
 		if outcome, refused := lifecycleFailure(err); refused {
+			// Nothing of the explanation reached the gate: the turn says so
+			// beside whatever the tutor goes on to write.
+			outcome.AssessmentOutcome = AssessmentNotRecorded
 			return outcome, nil
 		}
 		return nil, err
@@ -680,10 +688,17 @@ func AssessTool(ctx context.Context, store SemanticStore, args ToolArgs, judge J
 		for key, value := range receipt {
 			payload[key] = value
 		}
+		// Without a session nothing is kept for a follow-up, so this answer
+		// was simply not recorded.
+		outcomeName := AssessmentNotRecorded
+		if PyStrip(sessionID) != "" {
+			outcomeName = AssessmentNeedsClarification
+		}
 		return &ToolOutcome{
-			Success:  true,
-			Content:  toolJSONText(payload),
-			Metadata: map[string]any{"mastery_assess": payload},
+			Success:           true,
+			Content:           toolJSONText(payload),
+			Metadata:          map[string]any{"mastery_assess": payload},
+			AssessmentOutcome: outcomeName,
 		}, nil
 	}
 
@@ -698,6 +713,9 @@ func AssessTool(ctx context.Context, store SemanticStore, args ToolArgs, judge J
 		Success:  true,
 		Content:  toolJSONText(payload),
 		Metadata: map[string]any{"mastery_assess": payload},
+		// A final verdict clears whatever an earlier assessment of the turn
+		// had left unsaid to be said.
+		AssessmentOutcome: AssessmentRecorded,
 	}, nil
 }
 

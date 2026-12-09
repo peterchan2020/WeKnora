@@ -82,6 +82,11 @@ func (r *masteryPathRepository) CreatePath(ctx context.Context, path *types.Mast
 	if path.PendingExplanations == "" {
 		path.PendingExplanations = "[]"
 	}
+	if path.Sources == "" {
+		// Only a caller that set none: SetSources writes "[]" for a path
+		// designed from nothing, which is not the same case.
+		path.SetSources(path.SourceList())
+	}
 	return r.db.WithContext(ctx).Create(path).Error
 }
 
@@ -191,6 +196,35 @@ func (r *masteryPathRepository) UnbindSession(ctx context.Context, tenantID uint
 	return result.RowsAffected > 0, nil
 }
 
+// FindInteractions reads questions by id across one learner's paths. The
+// learner is named because a question's id is its own per path: the lookup
+// runs on the (path, question) key over the learner's paths instead of
+// scanning every question the tenant holds.
+func (r *masteryPathRepository) FindInteractions(ctx context.Context, tenantID uint64, userID string,
+	ids []string,
+) ([]*mastery.Interaction, error) {
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	paths := r.db.WithContext(ctx).Model(&types.MasteryPath{}).Select("id").
+		Where("tenant_id = ? AND user_id = ?", tenantID, userID)
+	var rows []types.MasteryInteraction
+	if err := r.db.WithContext(ctx).
+		Where("path_id IN (?) AND interaction_id IN ?", paths, ids).
+		Find(&rows).Error; err != nil {
+		return nil, err
+	}
+	out := make([]*mastery.Interaction, 0, len(rows))
+	for _, row := range rows {
+		interaction, err := decodeInteraction(row.Doc)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, interaction)
+	}
+	return out, nil
+}
+
 // ── the transaction ─────────────────────────────────────────────────────────
 
 // masteryTx is one unit of work over a path, and the engine's view of it.
@@ -263,6 +297,8 @@ func (t *masteryTx) commit() error {
 		updates["updated_at"] = clockTime(t.now)
 		updates["name"], updates["goal"], updates["status"] = t.path.Name, t.path.Goal, t.path.Status
 		updates["description"] = t.path.Description
+		updates["sources"], updates["knowledge_base_id"] = t.path.Sources, t.path.KnowledgeBaseID
+		updates["passages"] = t.path.Passages
 		t.path.State = string(state)
 	}
 	// Both kinds of change commit under the revision the path was read at: a

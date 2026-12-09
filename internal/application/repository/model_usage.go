@@ -35,7 +35,7 @@ func knowledgeBaseModelUsageBindings(kb *types.KnowledgeBase, modelID string) []
 }
 
 func customAgentModelUsageBindings(agent *types.CustomAgent, modelID string) []types.ModelUsageBinding {
-	bindings := make([]types.ModelUsageBinding, 0, 6)
+	bindings := make([]types.ModelUsageBinding, 0, 8)
 	if agent.Config.ModelID == modelID {
 		bindings = append(bindings, types.ModelUsageBindingChatModel)
 	}
@@ -54,6 +54,16 @@ func customAgentModelUsageBindings(agent *types.CustomAgent, modelID string) []t
 	if agent.Config.QuestionSuggestions != nil &&
 		agent.Config.QuestionSuggestions.FollowUps.ModelID == modelID {
 		bindings = append(bindings, types.ModelUsageBindingFollowUpModel)
+	}
+	// A mastery tutor may name a model of its own for each of its two side
+	// calls; one left unset follows the tutor's chat model and binds nothing.
+	if mastery := agent.Config.Mastery; mastery != nil {
+		if mastery.OutlineModelID == modelID {
+			bindings = append(bindings, types.ModelUsageBindingMasteryOutlineModel)
+		}
+		if mastery.JudgeModelID == modelID {
+			bindings = append(bindings, types.ModelUsageBindingMasteryJudgeModel)
+		}
 	}
 	return bindings
 }
@@ -93,8 +103,9 @@ func scopeCustomAgentsByModelID(db *gorm.DB, modelID string) *gorm.DB {
 			"config->>'model_id' = ? OR config->>'rerank_model_id' = ? OR "+
 				"config->>'vlm_model_id' = ? OR config->>'asr_model_id' = ? OR "+
 				"config->>'query_understand_model_id' = ? OR "+
-				"config->'question_suggestions'->'follow_ups'->>'model_id' = ?",
-			modelID, modelID, modelID, modelID, modelID, modelID,
+				"config->'question_suggestions'->'follow_ups'->>'model_id' = ? OR "+
+				"config->'mastery'->>'outline_model_id' = ? OR config->'mastery'->>'judge_model_id' = ?",
+			modelID, modelID, modelID, modelID, modelID, modelID, modelID, modelID,
 		)
 	}
 	return db.Where(
@@ -103,8 +114,10 @@ func scopeCustomAgentsByModelID(db *gorm.DB, modelID string) *gorm.DB {
 			"json_extract(config, '$.vlm_model_id') = ? OR "+
 			"json_extract(config, '$.asr_model_id') = ? OR "+
 			"json_extract(config, '$.query_understand_model_id') = ? OR "+
-			"json_extract(config, '$.question_suggestions.follow_ups.model_id') = ?",
-		modelID, modelID, modelID, modelID, modelID, modelID,
+			"json_extract(config, '$.question_suggestions.follow_ups.model_id') = ? OR "+
+			"json_extract(config, '$.mastery.outline_model_id') = ? OR "+
+			"json_extract(config, '$.mastery.judge_model_id') = ?",
+		modelID, modelID, modelID, modelID, modelID, modelID, modelID, modelID,
 	)
 }
 

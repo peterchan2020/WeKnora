@@ -140,6 +140,63 @@ func mustMasteryJSON(t *testing.T, value any) []byte {
 	return data
 }
 
+// A question's id is its own per path, so reading by id names the learner:
+// their paths are searched on the (path, question) key, and no question of
+// anyone else's comes back.
+func TestMasteryPathRepositoryFindsQuestionsAcrossALearnersPaths(t *testing.T) {
+	masteryBackends(t, func(t *testing.T, db *gorm.DB) {
+		ctx := context.Background()
+		repo := masteryRepository(db)
+		for _, spec := range []struct{ id, user string }{
+			{"path-1", "learner"}, {"path-2", "learner"}, {"path-3", "someone-else"},
+			{"path-4", "learner"},
+		} {
+			path := masteryPath(t, spec.id)
+			path.UserID = spec.user
+			require.NoError(t, repo.CreatePath(ctx, path))
+		}
+		// Each path poses one question — one is all a path holds open. The
+		// learner's paths and someone else's do not see each other's questions.
+		register := func(pathID, questionID, prompt string) {
+			question := masterySumQuestion()
+			question.QuestionID, question.Prompt = questionID, prompt
+			require.NoError(t, repo.Mutate(ctx, 7, pathID, func(tx interfaces.MasteryPathTx) error {
+				_, _, err := mastery.RegisterQuestion(tx, question,
+					mastery.RegisterParams{SessionID: "s1", TurnID: "t1"})
+				return err
+			}))
+		}
+		register("path-1", "q-sum", "What is 2 + 2?")
+		register("path-2", "q-mul", "What is 2 × 2?")
+		register("path-3", "q-theirs", "Whose is this?")
+		register("path-4", "q-again", "And again?")
+
+		got, err := repo.FindInteractions(ctx, 7, "learner", []string{"q-sum", "q-mul", "q-theirs", "q-missing"})
+		require.NoError(t, err)
+		require.Len(t, got, 2)
+		prompts := map[string]string{}
+		for _, interaction := range got {
+			prompts[interaction.InteractionID] = interaction.Question.Prompt
+			require.Equal(t, "4", interaction.Question.ExpectedAnswer, "the key comes back with the question")
+		}
+		require.Equal(t, map[string]string{"q-sum": "What is 2 + 2?", "q-mul": "What is 2 × 2?"}, prompts,
+			"the learner's own, across their paths, and no one else's")
+
+		// The same id on a second path of the learner's comes back twice.
+		require.NoError(t, db.Model(&types.MasteryInteraction{}).
+			Where("path_id = ? AND interaction_id = ?", "path-4", "q-again").
+			Update("interaction_id", "q-sum").Error)
+		got, err = repo.FindInteractions(ctx, 7, "learner", []string{"q-sum"})
+		require.NoError(t, err)
+		require.Len(t, got, 2, "which path meant it is the caller's to know")
+
+		// Nothing asked, nothing read.
+		got, err = repo.FindInteractions(ctx, 7, "learner", nil)
+		require.NoError(t, err)
+		require.Empty(t, got)
+	})
+}
+
 func TestMasteryPathRepositoryCommitsOneUnitOfWork(t *testing.T) {
 	masteryBackends(t, func(t *testing.T, db *gorm.DB) {
 		ctx := context.Background()

@@ -205,6 +205,8 @@ export default {
         rerank_model: '重排序模型',
         query_understand_model: '问题理解模型',
         follow_up_model: '追问模型',
+        mastery_outline_model: '精通之路·路线设计模型',
+        mastery_judge_model: '精通之路·答案判定模型',
         extract_model: '记忆提取模型',
         unknown: '其他模型配置'
       }

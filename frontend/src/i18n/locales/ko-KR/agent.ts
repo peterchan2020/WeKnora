@@ -935,6 +935,10 @@ export default {
       wikiUpdateIssueDesc: 'Wiki 페이지 문제의 처리 상태 업데이트',
       webSearch: '웹 검색',
       webFetch: '웹 페이지 가져오기',
+      masteryDesignPath: '학습 경로 설계',
+      masteryDesignPathDesc: '대화에 연결한 자료로 학습 경로를 설계해 확인용 카드로 학습자에게 보여 줍니다. 설계하면 이 턴은 끝납니다',
+      masteryConfirmPath: '경로 시작',
+      masteryConfirmPathDesc: '학습자가 동의하면 카드의 경로를 시작합니다. 카드의 시작 버튼은 이 단계 없이 바로 실행합니다',
       masteryStatus: '학습 진도 확인',
       masteryStatusDesc: '마스터리 경로의 지도, 다음 학습 목표, 답변 대기 중인 문제를 읽습니다',
       masteryQuiz: '문제 출제',
@@ -947,6 +951,8 @@ export default {
       masterySkipQuestionDesc: '답변 대기 중인 문제를 시도 없이 중단합니다',
       masteryDeferObjective: '목표 미루기',
       masteryDeferObjectiveDesc: '학습 목표를 마스터한 것으로 표시하지 않고 나중으로 미룹니다',
+      masteryRepairQuestion: '문제 수정',
+      masteryRepairQuestionDesc: '잘못된 문제를 무효화하거나, 틀린 정답 키를 수정해 저장된 답변을 다시 채점합니다',
       groupBase: '기본',
       groupRag: '지식베이스 검색 (RAG)',
       groupWikiRead: 'Wiki 읽기',
@@ -1073,6 +1079,36 @@ export default {
       categoryClarify: '명확화',
       categoryDeepen: '심화',
       categoryAction: '다음 단계'
+    },
+    mastery: {
+      navLabel: '마스터리 경로',
+      title: '마스터리 경로 모델 설정',
+      description: '학습 경로 설계, 서술형 답변 판정, 설계를 위한 이미지 읽기에 각각 어떤 모델을 어떻게 사용할지 설정합니다. 비워 두거나 "기본값"으로 두면 내장 값으로 동작합니다.',
+      follows: '비워 두면 대화 모델을 따릅니다',
+      followsNamed: '비워 두면 대화 모델을 따릅니다 ({name})',
+      builtinValue: '기본값 {value}',
+      customValue: '사용자 지정됨',
+      reset: '기본값으로 되돌리기',
+      defaultOption: '기본값',
+      customOption: '사용자 지정',
+      outlineTitle: '학습 경로 설계',
+      outlineModel: '경로 설계 모델',
+      outlineModelDesc: '연결한 자료를 바탕으로 학습 경로를 설계합니다.',
+      outlineTemperature: '경로 설계 온도',
+      outlineTemperatureDesc: '낮을수록 자료에 가깝게 유지됩니다.',
+      outlineMaxTokens: '경로 설계 응답 한도',
+      outlineMaxTokensDesc: '설계 응답에 쓸 수 있는 최대 Token 수.',
+      judgeTitle: '답변 판정',
+      judgeModel: '답변 판정 모델',
+      judgeModelDesc: '표준 답변만으로는 채점할 수 없는 학습자의 서술형 답변을 판정합니다.',
+      judgeTemperature: '답변 판정 온도',
+      judgeTemperatureDesc: '낮게 유지하면 같은 답변이 같게 판정됩니다.',
+      judgeMaxTokens: '답변 판정 응답 한도',
+      judgeMaxTokensDesc: '판정 응답에 쓸 수 있는 최대 Token 수.',
+      imageTemperature: '이미지 읽기 온도',
+      imageTemperatureDesc: '설계 전에 경로 설계 모델이 이미지에서 학습할 내용을 읽어 냅니다.',
+      imageMaxTokens: '이미지 읽기 응답 한도',
+      imageMaxTokensDesc: '이미지 한 장에 대한 설명에 쓸 수 있는 최대 Token 수.'
     },
     navGroups: {
       basic: '기본',
@@ -1317,6 +1353,7 @@ export default {
       skipMessage: '이 문제를 건너뜁니다',
       checking: '제출했습니다. 튜터가 확인하고 있습니다.',
       skippedNote: '건너뛰었습니다. 이 문제는 시도로 기록되지 않습니다.',
+      voidedNote: '무효화되었습니다. 이 문제는 숙달도에 반영되지 않습니다.',
       rejected: '답변을 제출하지 못했습니다. 확인한 뒤 다시 시도하세요.',
       staleNote: '이 문제는 이미 완료되어 이번 답변은 채점되지 않았습니다.',
       correct: '정답',
@@ -1343,7 +1380,100 @@ export default {
         complete: '완료'
       },
       emptyPath: '이 경로에는 아직 개요가 없어 연습할 내용이 없습니다.',
-      dueReviews: '복습할 목표 {count}개'
+      dueReviews: '복습할 목표 {count}개',
+      types: {
+        memory: '지식',
+        concept: '개념',
+        procedure: '절차',
+        design: '설계'
+      },
+      route: {
+        tag: '숙달 경로',
+        tagDraft: '경로 확인 대기',
+        tagActive: '진행 중',
+        tagDesigning: '설계 중',
+        heroTitle: '목표를 정하면 하나씩 함께 넘어 갑니다',
+        heroLead: '익히고 싶은 내용을 적어 주세요. 자료는 입력창에 이미 있는 방법으로 연결하면 됩니다. {\'@\'} 지식 베이스나 파일, 이미지, 첨부 파일 모두 가능하며 따로 지식 베이스를 고르지 않아도 됩니다.',
+        designingTitle: '학습 경로를 설계하는 중…',
+        designing: '자료를 읽고 모듈을 구성하고 있습니다. 보통 수십 초가 걸리며 언제든지 멈출 수 있습니다.',
+        title: '학습 경로',
+        awaiting: '확인 대기',
+        active: '진행 중',
+        outline: '모듈 {modules}개 · 지식 포인트 {points}개',
+        sources: '근거 자료',
+        kinds: {
+          knowledge_base: '지식 베이스',
+          knowledge: '파일',
+          attachment: '첨부 파일',
+          image: '이미지'
+        },
+        moreModules: '나머지 모듈 {count}개 펼치기',
+        unplaced: '자료에 아직 경로에 들어가지 않은 주제가 있습니다: {themes}.',
+        addThemes: '경로에 추가',
+        addThemesMessage: '경로에 빠진 주제 {themes}을(를) 경로에 추가해 줘',
+        covered: '선택한 파일 {count}개가 모두 이 경로에 포함되어 있습니다',
+        uncovered: '파일 {count}개가 이 경로에 들어가지 않았습니다',
+        moreFiles: '외 {count}개',
+        cover: '이 파일들도 포함',
+        coverMessage: '경로에 빠진 파일도 포함해서 경로를 다시 설계해 줘: {documents}',
+        coverHint: '그대로 두어도 됩니다. 「경로 조정」에서 요청할 수도 있습니다.',
+        unreadable: '이 자료들은 읽을 수 없어 경로에 반영되지 않았습니다: {sources}.',
+        sourceUnreadable: '읽을 수 없음',
+        start: '학습 시작',
+        startMessage: '이 경로의 학습을 시작합니다',
+        adjust: '경로 조정',
+        adjustPrefix: '경로 조정: ',
+        redesign: '다시 설계',
+        redesignMessage: '학습 경로를 다시 설계해 줘',
+        progress: '진도 보기',
+        progressQuestion: '학습 진도를 보여 줘',
+        current: '현재: {where}',
+        version: '{version}판',
+        changed: '이 판은 요청대로 조정했습니다: {request}',
+        superseded: '학습 경로 · {version}판, {by}판으로 대체됨',
+        dock: '학습 경로 확인 대기',
+        bindMention: '지식 베이스 또는 파일',
+        bindAttachment: '첨부 파일 업로드',
+        bindImage: '이미지 업로드',
+        retry: '다시 시도',
+        restoreGoal: '목표를 입력창에 다시 넣기',
+        rephrase: '다른 표현으로 시도',
+        rephrasePrefix: '익히고 싶은 것은: ',
+        notice: {
+          missing: {
+            title: '학습 자료가 아직 없습니다',
+            body: '경로는 연결한 자료를 바탕으로 설계합니다. 입력창에 이미 있는 방법으로 아무 자료나 연결한 뒤 목표를 다시 보내 주세요.'
+          },
+          unreadable: {
+            title: '자료에서 글자를 읽을 수 없습니다',
+            body: '연결한 이미지나 파일에 읽을 수 있는 글자가 없어 경로를 설계하지 못했습니다. 글자가 있는 자료로 바꾸거나 자료를 더 연결해 다시 시도하세요.'
+          },
+          notFound: {
+            title: '연결한 자료를 찾을 수 없습니다',
+            body: '경로의 근거가 될 지식 베이스나 파일이 더 이상 없습니다. 다시 연결한 뒤 목표를 다시 보내 주세요.'
+          },
+          unavailable: {
+            title: '이번에는 경로를 설계하지 못했습니다',
+            body: '모델이 이 자료로 완전한 경로를 만들지 못했습니다. 자료가 적거나 목표와 관련이 적을 때 생기기 쉽습니다. 자료를 더 연결하거나 목표를 구체적으로 적어 주세요.'
+          },
+          noModel: {
+            title: '아직 사용할 수 있는 채팅 모델이 없습니다',
+            body: '경로 설계에는 채팅 모델이 필요합니다. 먼저 모델을 설정한 뒤 다시 시도하세요.'
+          },
+          stale: {
+            title: '이 경로는 더 이상 현재 경로가 아닙니다',
+            body: '대화가 다른 경로로 옮겨가 이번 클릭은 실행되지 않았습니다. 최신 경로 카드에서 조작하세요.'
+          },
+          gone: {
+            title: '이 경로는 학습을 시작할 수 없습니다',
+            body: '보관 처리되었거나 아직 배울 내용이 없습니다. 새 경로를 설계할 수 있습니다.'
+          },
+          failed: {
+            title: '이번에는 작업을 완료하지 못했습니다',
+            body: '경로는 바뀌지 않았습니다. 다시 시도하거나, 그래도 안 되면 새로 설계하세요.'
+          }
+        }
+      }
     },
     skillFiles: {
       heading: '스킬 파일',

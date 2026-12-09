@@ -436,6 +436,8 @@ export default {
         rerank_model: 'Re-ranking model',
         query_understand_model: 'Query understanding model',
         follow_up_model: 'Follow-up model',
+        mastery_outline_model: 'Mastery route design model',
+        mastery_judge_model: 'Mastery answer judging model',
         extract_model: 'Memory extraction model',
         unknown: 'Other model setting'
       }

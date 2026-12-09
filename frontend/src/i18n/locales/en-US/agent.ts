@@ -1306,6 +1306,7 @@ export default {
       skipMessage: 'Skip this question',
       checking: 'Answer submitted — your tutor is checking it.',
       skippedNote: 'Skipped — no attempt was recorded for this question.',
+      voidedNote: 'Voided — this question no longer counts towards mastery.',
       rejected: 'Your answer could not be submitted. Please review it and retry.',
       staleNote: 'This question was already completed, so this reply was not graded.',
       correct: 'Correct',
@@ -1332,7 +1333,100 @@ export default {
         complete: 'Complete'
       },
       emptyPath: 'This path has no outline yet, so there is nothing to practise.',
-      dueReviews: '{count} objectives due for review'
+      dueReviews: '{count} objectives due for review',
+      types: {
+        memory: 'Facts',
+        concept: 'Concepts',
+        procedure: 'Procedures',
+        design: 'Design'
+      },
+      route: {
+        tag: 'Mastery path',
+        tagDraft: 'Route to confirm',
+        tagActive: 'In progress',
+        tagDesigning: 'Designing',
+        heroTitle: 'Set a goal, and we take it apart together',
+        heroLead: 'Write down what you want to master. Bind material the way the input box already does — {\'@\'} a knowledge base or file, an image, an attachment — with no separate knowledge-base step.',
+        designingTitle: 'Designing the learning route…',
+        designing: 'Reading the material and arranging the modules. This usually takes tens of seconds; you can stop at any time.',
+        title: 'Learning route',
+        awaiting: 'To confirm',
+        active: 'In progress',
+        outline: '{modules} modules · {points} knowledge points',
+        sources: 'Built from',
+        kinds: {
+          knowledge_base: 'Knowledge base',
+          knowledge: 'File',
+          attachment: 'Attachment',
+          image: 'Image'
+        },
+        moreModules: 'Show {count} more modules',
+        unplaced: 'Topics in the material that no module covers yet: {themes}.',
+        addThemes: 'Add to the route',
+        addThemesMessage: 'Add the topics {themes} to the route',
+        covered: 'Every one of your {count} files has a place in this route',
+        uncovered: '{count} of your files did not make it into this route',
+        moreFiles: 'and {count} more',
+        cover: 'Cover these files too',
+        coverMessage: 'Design the route again, covering these files too: {documents}',
+        coverHint: 'Or leave them out — you can still adjust the route.',
+        unreadable: 'These materials could not be read, so the route is not built from what they hold: {sources}.',
+        sourceUnreadable: 'Could not be read',
+        start: 'Start learning',
+        startMessage: 'Start learning this route',
+        adjust: 'Adjust the route',
+        adjustPrefix: 'Adjust the route: ',
+        redesign: 'Design again',
+        redesignMessage: 'Design the learning route again',
+        progress: 'View progress',
+        progressQuestion: 'Show me my learning progress',
+        current: 'Now: {where}',
+        version: 'Version {version}',
+        changed: 'Adjusted as you asked: {request}',
+        superseded: 'Learning route · version {version}, replaced by version {by}',
+        dock: 'Learning route to confirm',
+        bindMention: 'Knowledge base or file',
+        bindAttachment: 'Upload attachment',
+        bindImage: 'Upload image',
+        retry: 'Try again',
+        restoreGoal: 'Put the goal back in the input box',
+        rephrase: 'Try another wording',
+        rephrasePrefix: 'What I want to master is: ',
+        notice: {
+          missing: {
+            title: 'Learning material is still missing',
+            body: 'A route is designed from the material you bind. Bind any of it the way the input box already does, then send your goal again.'
+          },
+          unreadable: {
+            title: 'No text could be read from the material',
+            body: 'The image or file you bound holds no readable text, so no route could be designed. Bind material with text, or bind more of it.'
+          },
+          notFound: {
+            title: 'The bound material is not found',
+            body: 'The knowledge base or file the route was to be built from is gone. Bind it again, then send your goal again.'
+          },
+          unavailable: {
+            title: 'The route could not be designed this time',
+            body: 'The model could not put a complete route together from this material. That happens when there is little of it, or it has little to do with the goal: bind more material, or make the goal more specific.'
+          },
+          noModel: {
+            title: 'No chat model is available yet',
+            body: 'Designing a route takes a chat model. Configure one first, then try again.'
+          },
+          stale: {
+            title: 'This route is no longer the current one',
+            body: 'The conversation has moved to another route, so this click did nothing. Use the newest route card.'
+          },
+          gone: {
+            title: 'This route cannot be started',
+            body: 'It may have been archived, or it holds nothing to study yet. You can design a new one.'
+          },
+          failed: {
+            title: 'That could not be done this time',
+            body: 'The route is unchanged. You can try again; if it still fails, design a new one.'
+          }
+        }
+      }
     },
     skillFiles: {
       heading: 'Skill files',
@@ -1697,6 +1791,36 @@ export default {
   },
   agentEditor: {
     builtinHint: 'This is a built-in agent. Name and description cannot be modified, but configuration parameters can be adjusted.',
+    mastery: {
+      navLabel: 'Mastery path',
+      title: 'Mastery path models',
+      description: 'Which model designs a learning route, rules on an open answer, and reads an image for a design, and how each is asked. Anything left empty or on "Built-in default" runs on its built-in value.',
+      follows: 'Leave empty to follow the chat model',
+      followsNamed: 'Leave empty to follow the chat model ({name})',
+      builtinValue: 'Built-in default: {value}',
+      customValue: 'Custom',
+      reset: 'Reset to built-in default',
+      defaultOption: 'Built-in default',
+      customOption: 'Custom',
+      outlineTitle: 'Designing a route',
+      outlineModel: 'Route design model',
+      outlineModelDesc: 'Designs the learning route from the bound material.',
+      outlineTemperature: 'Route design temperature',
+      outlineTemperatureDesc: 'Lower stays closer to the material.',
+      outlineMaxTokens: 'Route design token limit',
+      outlineMaxTokensDesc: 'The most tokens one design reply may use.',
+      judgeTitle: 'Judging answers',
+      judgeModel: 'Answer judging model',
+      judgeModelDesc: 'Rules on the open answer a learner gives when the stored key cannot settle it.',
+      judgeTemperature: 'Answer judging temperature',
+      judgeTemperatureDesc: 'Keep it low so the same answer is ruled the same way.',
+      judgeMaxTokens: 'Answer judging token limit',
+      judgeMaxTokensDesc: 'The most tokens one ruling may use.',
+      imageTemperature: 'Image reading temperature',
+      imageTemperatureDesc: 'Before a design, the route design model describes what an image holds that could be studied.',
+      imageMaxTokens: 'Image reading token limit',
+      imageMaxTokensDesc: 'The most tokens one image description may use.'
+    },
     navGroups: {
       basic: 'Basics',
       knowledge: 'Knowledge & Retrieval',
@@ -1860,6 +1984,10 @@ export default {
       wikiUpdateIssueDesc: 'Update the status of a Wiki page issue',
       webSearch: 'Web Search',
       webFetch: 'Web Fetch',
+      masteryDesignPath: 'Design the route',
+      masteryDesignPathDesc: 'Design a learning route from the material bound to the conversation and put it on the learner\'s card to confirm; designing it ends the turn',
+      masteryConfirmPath: 'Start the route',
+      masteryConfirmPathDesc: 'Start the route on the learner\'s card once they agree; the card\'s own start button does this without you',
       masteryStatus: 'Read progress',
       masteryStatusDesc: 'Read the mastery path: its map, the next objective and the open question',
       masteryQuiz: 'Pose a question',
@@ -1872,6 +2000,8 @@ export default {
       masterySkipQuestionDesc: 'Abandon the open question without an attempt or mastery credit',
       masteryDeferObjective: 'Defer an objective',
       masteryDeferObjectiveDesc: 'Leave an objective for later without marking it mastered',
+      masteryRepairQuestion: 'Repair a question',
+      masteryRepairQuestionDesc: 'Void an invalid question, or correct a wrong answer key and re-grade the stored reply',
       groupBase: 'Basic',
       groupRag: 'Knowledge Retrieval (RAG)',
       groupWikiRead: 'Wiki Read',

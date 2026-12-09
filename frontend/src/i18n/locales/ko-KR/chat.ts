@@ -126,40 +126,6 @@ export default {
     reconnectShort: '재연결 대기 중'
   },
   chat: {
-    mastery: {
-      entry: '마스터리 경로',
-      newPath: '마스터리 경로 만들기',
-      title: '마스터리 경로 만들기',
-      reviewTitle: '학습 경로 확인',
-      goal: '학습 목표',
-      goalPlaceholder: '무엇을 배우고 싶으신가요? 예: 고유값과 대각화를 이해하고 3×3 행렬을 대각화할 수 있기',
-      goalHint: '이루고 싶은 목표를 적어 주세요. 튜터가 지식베이스 내용을 바탕으로 학습 경로를 계획합니다.',
-      knowledgeBase: '지식베이스',
-      kbPlaceholder: '지식베이스 선택',
-      kbHint: '이 지식베이스의 문서, Wiki 개념 페이지, 관련 내용을 바탕으로 경로를 계획합니다.',
-      noKnowledgeBases: '사용할 수 있는 지식베이스가 없습니다. 먼저 지식베이스를 만들고 문서를 추가하세요.',
-      starter: '이 경로의 학습을 시작하고 싶습니다. 첫 번째 목표부터 시작해 주세요.',
-      name: '이름 (선택)',
-      namePlaceholder: '비워 두면 목표의 첫 문장이 사용됩니다',
-      generate: '경로 계획',
-      regenerate: '다시 계획',
-      start: '확인하고 학습 시작',
-      cancel: '취소',
-      generating: '지식베이스를 읽고 경로를 계획하고 있습니다…',
-      generatingHint: '보통 몇 초에서 1분 정도 걸립니다. 언제든지 취소할 수 있습니다.',
-      unplacedThemes: '다음 주제는 경로에 포함되지 않았습니다: {themes}',
-      types: {
-        memory: '지식',
-        concept: '개념',
-        procedure: '절차',
-        design: '설계'
-      },
-      errors: {
-        notFound: '지식베이스 또는 경로가 존재하지 않습니다. 다시 선택해 주세요.',
-        noRoute: '이 지식베이스로는 학습 경로를 계획하지 못했습니다. 목표나 지식베이스를 바꿔 다시 시도하세요.',
-        failed: '마스터리 경로를 만들지 못했습니다. 다시 시도해 주세요.'
-      }
-    },
     memoryUsedCount: '기억 {count}개를 참고했습니다',
     memoryForget: '이 기억 삭제',
     memoryForgotten: '기억을 삭제했습니다',
@@ -409,6 +375,7 @@ export default {
   input: {
     addModel: '모델 추가',
     placeholder: '질문이나 작업 내용을 입력하세요…',
+    masteryPlaceholder: '무엇을 익히고 싶으신가요? 학습 목표를 적어 주세요',
     agentMode: 'Agent 모드',
     normalMode: '일반 모드',
     normalModeDesc: '지식베이스 기반 RAG Q&A',

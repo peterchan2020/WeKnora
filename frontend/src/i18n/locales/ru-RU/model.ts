@@ -205,6 +205,8 @@ export default {
         rerank_model: 'Модель реранжирования',
         query_understand_model: 'Модель понимания запроса',
         follow_up_model: 'Модель уточняющих вопросов',
+        mastery_outline_model: 'Модель построения маршрута обучения',
+        mastery_judge_model: 'Модель оценки ответов на маршруте',
         extract_model: 'Модель извлечения памяти',
         unknown: 'Другая настройка модели'
       }

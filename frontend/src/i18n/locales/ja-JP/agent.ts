@@ -1306,6 +1306,7 @@ export default {
       skipMessage: 'この問題をスキップします',
       checking: '送信しました。チューターが確認しています。',
       skippedNote: 'スキップしました。この問題は試行として記録されません。',
+      voidedNote: '無効化しました。この問題は習得度に反映されません。',
       rejected: '解答を送信できませんでした。確認してもう一度お試しください。',
       staleNote: 'この問題はすでに完了しているため、この回答は採点されませんでした。',
       correct: '正解',
@@ -1332,7 +1333,100 @@ export default {
         complete: '完了'
       },
       emptyPath: 'このパスにはまだアウトラインがなく、練習できる内容がありません。',
-      dueReviews: '復習が必要な目標が {count} 件あります'
+      dueReviews: '復習が必要な目標が {count} 件あります',
+      types: {
+        memory: '知識',
+        concept: '概念',
+        procedure: '手順',
+        design: '設計'
+      },
+      route: {
+        tag: '習熟パス',
+        tagDraft: 'ルートは確認待ち',
+        tagActive: '学習中',
+        tagDesigning: '設計中',
+        heroTitle: '目標を決めれば、ひとつずつ一緒にクリアします',
+        heroLead: '身につけたいことを書いてください。資料は入力欄の既存の方法で紐づけられます。{\'@\'} でナレッジベースやファイル、画像、添付ファイルのどれでもよく、別途選ぶ必要はありません。',
+        designingTitle: '学習ルートを設計しています…',
+        designing: '資料を読んでモジュールを組み立てています。通常は数十秒かかります。いつでも停止できます。',
+        title: '学習ルート',
+        awaiting: '確認待ち',
+        active: '学習中',
+        outline: 'モジュール {modules} 件 · 知識ポイント {points} 件',
+        sources: '根拠にした資料',
+        kinds: {
+          knowledge_base: 'ナレッジベース',
+          knowledge: 'ファイル',
+          attachment: '添付ファイル',
+          image: '画像'
+        },
+        moreModules: '残り {count} 件のモジュールを表示',
+        unplaced: '資料にはまだルートに入っていないテーマがあります：{themes}。',
+        addThemes: 'ルートに追加',
+        addThemesMessage: 'ルートに入っていないテーマ {themes} をルートに追加して',
+        covered: '選んだ {count} 個のファイルはすべてこのルートに組み込まれています',
+        uncovered: '{count} 個のファイルがこのルートに入っていません',
+        moreFiles: 'ほか {count} 個',
+        cover: 'これらのファイルも含める',
+        coverMessage: 'ルートに入っていないファイルも含めて、ルートを設計し直して：{documents}',
+        coverHint: '含めなくても構いません。「ルートを調整」から依頼もできます。',
+        unreadable: 'これらの資料は読み込めなかったため、ルートには反映されていません：{sources}。',
+        sourceUnreadable: '読み込めませんでした',
+        start: '学習を始める',
+        startMessage: 'このルートの学習を始めます',
+        adjust: 'ルートを調整',
+        adjustPrefix: 'ルートを調整：',
+        redesign: '設計し直す',
+        redesignMessage: '学習ルートを設計し直して',
+        progress: '進捗を見る',
+        progressQuestion: '学習の進捗を見せて',
+        current: '現在：{where}',
+        version: '第 {version} 版',
+        changed: 'この版はあなたの要望に合わせて調整しました：{request}',
+        superseded: '学習ルート · 第 {version} 版（第 {by} 版に置き換え済み）',
+        dock: '学習ルートは確認待ちです',
+        bindMention: 'ナレッジベースやファイル',
+        bindAttachment: '添付ファイルを追加',
+        bindImage: '画像を追加',
+        retry: 'もう一度試す',
+        restoreGoal: '目標を入力欄に戻す',
+        rephrase: '言い方を変えて試す',
+        rephrasePrefix: '身につけたいのは：',
+        notice: {
+          missing: {
+            title: '学習資料がまだありません',
+            body: 'ルートは紐づけた資料をもとに設計します。入力欄の既存の方法でどれかを紐づけてから、目標をもう一度送ってください。'
+          },
+          unreadable: {
+            title: '資料から文字を読み取れません',
+            body: '紐づけた画像やファイルに読み取れる文字がなく、ルートを設計できませんでした。文字のある資料に変えるか、資料を増やして試してください。'
+          },
+          notFound: {
+            title: '紐づけた資料が見つかりません',
+            body: 'ルートの根拠にするナレッジベースやファイルがすでにありません。もう一度紐づけてから、目標を送ってください。'
+          },
+          unavailable: {
+            title: '今回はルートを設計できませんでした',
+            body: 'モデルがこの資料から完全なルートを組み立てられませんでした。資料が少ないか、目標と関係が薄いときに起こりやすいものです。資料を増やすか、目標をより具体的にしてください。'
+          },
+          noModel: {
+            title: '利用できるチャットモデルがまだありません',
+            body: 'ルートの設計にはチャットモデルが必要です。先にモデルを設定してから、もう一度試してください。'
+          },
+          stale: {
+            title: 'このルートは現在のルートではありません',
+            body: '会話は別のルートに移っているため、この操作は実行されませんでした。最新のルートカードで操作してください。'
+          },
+          gone: {
+            title: 'このルートは学習を始められません',
+            body: 'アーカイブされたか、まだ学べる内容がありません。新しいルートを設計できます。'
+          },
+          failed: {
+            title: '今回は操作を完了できませんでした',
+            body: 'ルートは変わっていません。もう一度試すか、それでもだめなら設計し直してください。'
+          }
+        }
+      }
     },
     skillFiles: {
       heading: 'スキルファイル',
@@ -1697,6 +1791,36 @@ export default {
   },
   agentEditor: {
     builtinHint: 'これは組み込みエージェントです。名前と説明は変更できませんが、設定パラメータは調整できます。',
+    mastery: {
+      navLabel: '習熟パス',
+      title: '習熟パスのモデル設定',
+      description: '学習ルートの設計、記述式の回答の判定、設計のための画像読み取りに、どのモデルをどの条件で使うかを設定します。空欄または「内蔵デフォルト」のままなら、内蔵値で動作します。',
+      follows: '空欄なら会話モデルに従います',
+      followsNamed: '空欄なら会話モデルに従います（{name}）',
+      builtinValue: '内蔵デフォルト {value}',
+      customValue: 'カスタム設定済み',
+      reset: '内蔵デフォルトに戻す',
+      defaultOption: '内蔵デフォルト',
+      customOption: 'カスタム',
+      outlineTitle: '学習ルートの設計',
+      outlineModel: 'ルート設計モデル',
+      outlineModelDesc: '紐づけた資料から学習ルートを設計します。',
+      outlineTemperature: 'ルート設計の温度',
+      outlineTemperatureDesc: '低いほど資料に忠実になります。',
+      outlineMaxTokens: 'ルート設計の応答上限',
+      outlineMaxTokensDesc: '設計の応答に使える最大 Token 数。',
+      judgeTitle: '回答の判定',
+      judgeModel: '回答判定モデル',
+      judgeModelDesc: '模範解答では直接採点できない、学習者の記述式の回答を判定します。',
+      judgeTemperature: '回答判定の温度',
+      judgeTemperatureDesc: '低く保つと、同じ回答が同じように判定されます。',
+      judgeMaxTokens: '回答判定の応答上限',
+      judgeMaxTokensDesc: '判定の応答に使える最大 Token 数。',
+      imageTemperature: '画像読み取りの温度',
+      imageTemperatureDesc: '設計の前に、ルート設計モデルが画像内の学習できる内容を読み取ります。',
+      imageMaxTokens: '画像読み取りの応答上限',
+      imageMaxTokensDesc: '画像1枚の説明に使える最大 Token 数。'
+    },
     navGroups: {
       basic: '基本',
       knowledge: 'ナレッジと検索',
@@ -1860,6 +1984,10 @@ export default {
       wikiUpdateIssueDesc: 'Wikiページの問題のステータスを更新します',
       webSearch: 'Web検索',
       webFetch: 'Webページ取得',
+      masteryDesignPath: '学習ルートを設計',
+      masteryDesignPathDesc: '会話に紐づけた資料から学習ルートを設計し、確認用のカードとして学習者に示します。設計するとこのターンは終了します',
+      masteryConfirmPath: 'ルートを開始',
+      masteryConfirmPathDesc: '学習者の同意を受けてカード上のルートを開始します。カードの開始ボタンならこのステップは不要です',
       masteryStatus: '進捗を確認',
       masteryStatusDesc: '習熟パスのマップ、次の学習目標、解答待ちの問題を読み取ります',
       masteryQuiz: '問題を出題',
@@ -1872,6 +2000,8 @@ export default {
       masterySkipQuestionDesc: '解答待ちの問題を試行なしで打ち切ります',
       masteryDeferObjective: '目標を後回しにする',
       masteryDeferObjectiveDesc: '学習目標を習得済みにせず後回しにします',
+      masteryRepairQuestion: '問題を修正',
+      masteryRepairQuestionDesc: '無効な問題を打ち切るか、誤った解答キーを修正して保存済みの解答を採点し直します',
       groupBase: '基本',
       groupRag: 'ナレッジベース検索（RAG）',
       groupWikiRead: 'Wiki読み取り',

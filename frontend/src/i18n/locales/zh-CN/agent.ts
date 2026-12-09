@@ -935,6 +935,10 @@ export default {
       wikiUpdateIssueDesc: '更新 Wiki 页面问题的处理状态',
       webSearch: '网络搜索',
       webFetch: '网页抓取',
+      masteryDesignPath: '设计学习路线',
+      masteryDesignPathDesc: '依据对话里绑定的资料设计学习路线，以卡片交给学习者确认；设计完成即结束本轮',
+      masteryConfirmPath: '开始学习路线',
+      masteryConfirmPathDesc: '学习者同意后开始卡片上的路线；卡片上的「开始学习」会直接完成这一步',
       masteryStatus: '查看学习进度',
       masteryStatusDesc: '读取精通之路的进度、下一个目标和待回答的题目',
       masteryQuiz: '出一道题',
@@ -947,6 +951,8 @@ export default {
       masterySkipQuestionDesc: '放弃当前待回答的题目，不计作一次尝试',
       masteryDeferObjective: '暂缓目标',
       masteryDeferObjectiveDesc: '把某个学习目标留到以后，不标记为已掌握',
+      masteryRepairQuestion: '修正题目',
+      masteryRepairQuestionDesc: '作废无效的题目，或更正写错的答案并重新批改已提交的作答',
       groupBase: '基础',
       groupRag: '知识库检索（RAG）',
       groupWikiRead: 'Wiki 读取',
@@ -1073,6 +1079,36 @@ export default {
       categoryClarify: '澄清',
       categoryDeepen: '深入',
       categoryAction: '下一步'
+    },
+    mastery: {
+      navLabel: '精通之路',
+      title: '精通之路模型设置',
+      description: '设计学习路线、判定开放式答案、为设计路线读图时，各自用哪个模型、怎么调用。留空或选「内置默认」即按内置值运行。',
+      follows: '留空则跟随对话模型',
+      followsNamed: '留空则跟随对话模型（{name}）',
+      builtinValue: '内置默认 {value}',
+      customValue: '已自定义',
+      reset: '恢复内置默认',
+      defaultOption: '内置默认',
+      customOption: '自定义',
+      outlineTitle: '设计学习路线',
+      outlineModel: '路线设计模型',
+      outlineModelDesc: '根据绑定的资料设计学习路线。',
+      outlineTemperature: '路线设计温度',
+      outlineTemperatureDesc: '越低越贴近资料。',
+      outlineMaxTokens: '路线设计回复上限',
+      outlineMaxTokensDesc: '一次设计回复最多的 Token 数。',
+      judgeTitle: '判定答案',
+      judgeModel: '答案判定模型',
+      judgeModelDesc: '标准答案无法直接判分时，由它评判学习者的开放式回答。',
+      judgeTemperature: '答案判定温度',
+      judgeTemperatureDesc: '取低值，让同一份回答的判定稳定。',
+      judgeMaxTokens: '答案判定回复上限',
+      judgeMaxTokensDesc: '一次判定回复最多的 Token 数。',
+      imageTemperature: '读图温度',
+      imageTemperatureDesc: '设计路线前，由路线设计模型读出图片里可供学习的内容。',
+      imageMaxTokens: '读图回复上限',
+      imageMaxTokensDesc: '一张图片的描述最多的 Token 数。'
     },
     navGroups: {
       basic: '基础',
@@ -1317,6 +1353,7 @@ export default {
       skipMessage: '跳过这道题',
       checking: '已提交，导师正在批改。',
       skippedNote: '已跳过——这道题不计作一次尝试。',
+      voidedNote: '已作废——这道题不再计入掌握度。',
       rejected: '答案没能提交，请检查后重试。',
       staleNote: '这道题已经完成，这次回答未被批改。',
       correct: '回答正确',
@@ -1343,7 +1380,100 @@ export default {
         complete: '已完成'
       },
       emptyPath: '这条路径还没有大纲，暂时没有可练习的内容。',
-      dueReviews: '{count} 个目标待复习'
+      dueReviews: '{count} 个目标待复习',
+      types: {
+        memory: '记忆',
+        concept: '概念',
+        procedure: '操作',
+        design: '设计'
+      },
+      route: {
+        tag: '精通之路',
+        tagDraft: '待确认路线',
+        tagActive: '进行中',
+        tagDesigning: '设计中',
+        heroTitle: '定一个目标，我带你逐个攻克',
+        heroLead: '写下你想掌握的内容。资料用输入框里现成的方式绑定：{\'@\'} 知识库或文件、图片、附件都可以，不用另外选库。',
+        designingTitle: '正在设计学习路线…',
+        designing: '正在读取资料并编排模块，通常需要几十秒，可以随时停止。',
+        title: '学习路线',
+        awaiting: '待确认',
+        active: '进行中',
+        outline: '{modules} 个模块 · {points} 个知识点',
+        sources: '依据资料',
+        kinds: {
+          knowledge_base: '知识库',
+          knowledge: '文件',
+          attachment: '附件',
+          image: '图片'
+        },
+        moreModules: '展开其余 {count} 个模块',
+        unplaced: '资料里还有没排进路线的主题：{themes}。',
+        addThemes: '补进路线',
+        addThemesMessage: '把没排进路线的主题 {themes} 补进路线',
+        covered: '你选的 {count} 个文件都已安排进这份路线',
+        uncovered: '{count} 个文件没有安排进这份路线',
+        moreFiles: '还有 {count} 个',
+        cover: '把这些文件也覆盖',
+        coverMessage: '把没有安排进路线的文件也覆盖进去：{documents}',
+        coverHint: '也可以不覆盖：你还能点「调整路线」让导师修改。',
+        unreadable: '这些材料这次读不到，路线没有依据它们的内容来设计：{sources}。',
+        sourceUnreadable: '读不到',
+        start: '开始学习',
+        startMessage: '开始学习这条路线',
+        adjust: '调整路线',
+        adjustPrefix: '调整路线：',
+        redesign: '重新设计',
+        redesignMessage: '重新设计学习路线',
+        progress: '查看进度',
+        progressQuestion: '看一下学习进度',
+        current: '当前：{where}',
+        version: '第 {version} 版',
+        changed: '这一版按你的要求调整：{request}',
+        superseded: '学习路线 · 第 {version} 版，已被第 {by} 版替代',
+        dock: '学习路线待确认',
+        bindMention: '知识库或文件',
+        bindAttachment: '上传附件',
+        bindImage: '上传图片',
+        retry: '再试一次',
+        restoreGoal: '把目标放回输入框',
+        rephrase: '换个说法再试',
+        rephrasePrefix: '我想学会的是：',
+        notice: {
+          missing: {
+            title: '还缺少学习资料',
+            body: '精通之路要依据你绑定的资料来设计路线。用输入框里现成的方式绑定任意一种，再把目标发给我。'
+          },
+          unreadable: {
+            title: '资料里读不出文字',
+            body: '绑定的图片或文件没有可读的文字，设计不出路线。换一份带文字的资料，或者多绑定一些再试。'
+          },
+          notFound: {
+            title: '绑定的资料不存在',
+            body: '要依据的知识库或文件已经不在了。重新绑定一份，再把目标发给我。'
+          },
+          unavailable: {
+            title: '这次没能设计出路线',
+            body: '模型没能从这些资料里整理出完整的路线。资料偏少或与目标关系不大时容易这样：多绑定一些资料，或把目标说得更具体。'
+          },
+          noModel: {
+            title: '还没有可用的对话模型',
+            body: '设计路线需要一个对话模型。先配置好模型，再回来重试。'
+          },
+          stale: {
+            title: '这条路线已不是当前路线',
+            body: '对话已经换到另一条路线上，这次点击没有生效。请到最新的路线卡片上操作。'
+          },
+          gone: {
+            title: '这条路线无法开始学习',
+            body: '路线可能已被归档，或者里面还没有可学的内容。可以重新设计一条。'
+          },
+          failed: {
+            title: '这次没能完成操作',
+            body: '路线没有变化。可以再试一次；如果仍然不行，就重新设计一条。'
+          }
+        }
+      }
     },
     skillFiles: {
       heading: '技能文件',

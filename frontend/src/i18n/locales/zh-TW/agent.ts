@@ -935,6 +935,10 @@ export default {
       wikiUpdateIssueDesc: '更新 Wiki 頁面問題的處理狀態',
       webSearch: '網路搜尋',
       webFetch: '網頁抓取',
+      masteryDesignPath: '設計學習路線',
+      masteryDesignPathDesc: '依據對話中繫結的資料設計學習路線，以卡片交給學習者確認；設計完成即結束本輪',
+      masteryConfirmPath: '開始學習路線',
+      masteryConfirmPathDesc: '學習者同意後開始卡片上的路線；卡片上的「開始學習」會直接完成這一步',
       masteryStatus: '查看學習進度',
       masteryStatusDesc: '讀取精通之路的進度、下一個目標和待回答的題目',
       masteryQuiz: '出一道題',
@@ -947,6 +951,8 @@ export default {
       masterySkipQuestionDesc: '放棄目前待回答的題目，不計作一次嘗試',
       masteryDeferObjective: '暫緩目標',
       masteryDeferObjectiveDesc: '把某個學習目標留到以後，不標記為已掌握',
+      masteryRepairQuestion: '修正題目',
+      masteryRepairQuestionDesc: '作廢無效的題目，或更正寫錯的答案並重新批改已提交的作答',
       groupBase: '基礎',
       groupRag: '知識庫檢索（RAG）',
       groupWikiRead: 'Wiki 讀取',
@@ -1073,6 +1079,36 @@ export default {
       categoryClarify: '澄清',
       categoryDeepen: '深入',
       categoryAction: '下一步'
+    },
+    mastery: {
+      navLabel: '精通之路',
+      title: '精通之路模型設定',
+      description: '設計學習路線、判定開放式答案、為設計路線讀圖時，各自用哪個模型、怎麼呼叫。留空或選「內建預設」即按內建值運行。',
+      follows: '留空則跟隨對話模型',
+      followsNamed: '留空則跟隨對話模型（{name}）',
+      builtinValue: '內建預設 {value}',
+      customValue: '已自訂',
+      reset: '恢復內建預設',
+      defaultOption: '內建預設',
+      customOption: '自訂',
+      outlineTitle: '設計學習路線',
+      outlineModel: '路線設計模型',
+      outlineModelDesc: '根據綁定的資料設計學習路線。',
+      outlineTemperature: '路線設計溫度',
+      outlineTemperatureDesc: '越低越貼近資料。',
+      outlineMaxTokens: '路線設計回覆上限',
+      outlineMaxTokensDesc: '一次設計回覆最多的 Token 數。',
+      judgeTitle: '判定答案',
+      judgeModel: '答案判定模型',
+      judgeModelDesc: '標準答案無法直接判分時，由它評判學習者的開放式回答。',
+      judgeTemperature: '答案判定溫度',
+      judgeTemperatureDesc: '取低值，讓同一份回答的判定穩定。',
+      judgeMaxTokens: '答案判定回覆上限',
+      judgeMaxTokensDesc: '一次判定回覆最多的 Token 數。',
+      imageTemperature: '讀圖溫度',
+      imageTemperatureDesc: '設計路線前，由路線設計模型讀出圖片裡可供學習的內容。',
+      imageMaxTokens: '讀圖回覆上限',
+      imageMaxTokensDesc: '一張圖片的描述最多的 Token 數。'
     },
     navGroups: {
       basic: '基礎',
@@ -1317,6 +1353,7 @@ export default {
       skipMessage: '跳過這道題',
       checking: '已提交，導師正在批改。',
       skippedNote: '已跳過——這道題不計作一次嘗試。',
+      voidedNote: '已作廢——這道題不再計入掌握度。',
       rejected: '答案沒能提交，請檢查後重試。',
       staleNote: '這道題已經完成，這次回答未被批改。',
       correct: '回答正確',
@@ -1343,7 +1380,100 @@ export default {
         complete: '已完成'
       },
       emptyPath: '這條路徑還沒有大綱，暫時沒有可練習的內容。',
-      dueReviews: '{count} 個目標待複習'
+      dueReviews: '{count} 個目標待複習',
+      types: {
+        memory: '記憶',
+        concept: '概念',
+        procedure: '操作',
+        design: '設計'
+      },
+      route: {
+        tag: '精通之路',
+        tagDraft: '待確認路線',
+        tagActive: '進行中',
+        tagDesigning: '設計中',
+        heroTitle: '定一個目標，我帶你逐個攻克',
+        heroLead: '寫下你想掌握的內容。資料用輸入框裡現成的方式繫結：{\'@\'} 知識庫或檔案、圖片、附件都可以，不用另外選庫。',
+        designingTitle: '正在設計學習路線…',
+        designing: '正在讀取資料並編排模組，通常需要幾十秒，可以隨時停止。',
+        title: '學習路線',
+        awaiting: '待確認',
+        active: '進行中',
+        outline: '{modules} 個模組 · {points} 個知識點',
+        sources: '依據資料',
+        kinds: {
+          knowledge_base: '知識庫',
+          knowledge: '檔案',
+          attachment: '附件',
+          image: '圖片'
+        },
+        moreModules: '展開其餘 {count} 個模組',
+        unplaced: '資料裡還有沒排進路線的主題：{themes}。',
+        addThemes: '補進路線',
+        addThemesMessage: '把沒排進路線的主題 {themes} 補進路線',
+        covered: '你選的 {count} 個檔案都已安排進這份路線',
+        uncovered: '{count} 個檔案沒有安排進這份路線',
+        moreFiles: '還有 {count} 個',
+        cover: '把這些檔案也涵蓋進來',
+        coverMessage: '把沒有安排進路線的檔案也涵蓋進去：{documents}',
+        coverHint: '也可以不涵蓋：你還能點「調整路線」讓導師修改。',
+        unreadable: '這些材料這次讀不到，路線沒有依據它們的內容來設計：{sources}。',
+        sourceUnreadable: '讀不到',
+        start: '開始學習',
+        startMessage: '開始學習這條路線',
+        adjust: '調整路線',
+        adjustPrefix: '調整路線：',
+        redesign: '重新設計',
+        redesignMessage: '重新設計學習路線',
+        progress: '查看進度',
+        progressQuestion: '看一下學習進度',
+        current: '目前：{where}',
+        version: '第 {version} 版',
+        changed: '這一版按你的要求調整：{request}',
+        superseded: '學習路線 · 第 {version} 版，已被第 {by} 版替代',
+        dock: '學習路線待確認',
+        bindMention: '知識庫或檔案',
+        bindAttachment: '上傳附件',
+        bindImage: '上傳圖片',
+        retry: '再試一次',
+        restoreGoal: '把目標放回輸入框',
+        rephrase: '換個說法再試',
+        rephrasePrefix: '我想學會的是：',
+        notice: {
+          missing: {
+            title: '還缺少學習資料',
+            body: '精通之路要依據你繫結的資料來設計路線。用輸入框裡現成的方式繫結任意一種，再把目標發給我。'
+          },
+          unreadable: {
+            title: '資料裡讀不出文字',
+            body: '繫結的圖片或檔案沒有可讀的文字，設計不出路線。換一份帶文字的資料，或多繫結一些再試。'
+          },
+          notFound: {
+            title: '繫結的資料不存在',
+            body: '要依據的知識庫或檔案已經不在了。重新繫結一份，再把目標發給我。'
+          },
+          unavailable: {
+            title: '這次沒能設計出路線',
+            body: '模型沒能從這些資料裡整理出完整的路線。資料偏少或與目標關係不大時容易這樣：多繫結一些資料，或把目標說得更具體。'
+          },
+          noModel: {
+            title: '還沒有可用的對話模型',
+            body: '設計路線需要一個對話模型。先設定好模型，再回來重試。'
+          },
+          stale: {
+            title: '這條路線已不是目前路線',
+            body: '對話已經換到另一條路線上，這次點擊沒有生效。請到最新的路線卡片上操作。'
+          },
+          gone: {
+            title: '這條路線無法開始學習',
+            body: '路線可能已被封存，或者裡面還沒有可學的內容。可以重新設計一條。'
+          },
+          failed: {
+            title: '這次沒能完成操作',
+            body: '路線沒有變化。可以再試一次；如果仍然不行，就重新設計一條。'
+          }
+        }
+      }
     },
     skillFiles: {
       heading: '技能檔案',

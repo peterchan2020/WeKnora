@@ -436,6 +436,8 @@ export default {
         rerank_model: 'リランクモデル',
         query_understand_model: 'クエリ理解モデル',
         follow_up_model: 'フォローアップモデル',
+        mastery_outline_model: '習熟パス・学習ルート設計モデル',
+        mastery_judge_model: '習熟パス・回答判定モデル',
         extract_model: 'メモリ抽出モデル',
         unknown: 'その他のモデル設定'
       }

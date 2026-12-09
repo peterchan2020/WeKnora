@@ -205,6 +205,8 @@ export default {
         rerank_model: '재정렬 모델',
         query_understand_model: '질의 이해 모델',
         follow_up_model: '후속 질문 모델',
+        mastery_outline_model: '마스터리 경로·학습 경로 설계 모델',
+        mastery_judge_model: '마스터리 경로·답변 판정 모델',
         extract_model: '메모리 추출 모델',
         unknown: '기타 모델 설정'
       }

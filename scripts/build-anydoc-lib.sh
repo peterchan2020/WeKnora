@@ -24,14 +24,14 @@ target=${TARGET:-$(rustc -vV | sed -n 's/^host: //p')}
 case "$target" in
   x86_64-apple-darwin) lib_dir=darwin_amd64 ;;
   aarch64-apple-darwin) lib_dir=darwin_arm64 ;;
-  x86_64-pc-windows-msvc) lib_dir=windows_amd64 ;;
+  x86_64-pc-windows-msvc|x86_64-pc-windows-gnu) lib_dir=windows_amd64 ;;
   x86_64-unknown-linux-gnu) lib_dir=linux_amd64_gnu ;;
   aarch64-unknown-linux-gnu) lib_dir=linux_arm64_gnu ;;
   x86_64-unknown-linux-musl) lib_dir=linux_amd64_musl ;;
   aarch64-unknown-linux-musl) lib_dir=linux_arm64_musl ;;
   *)
     echo "error: unsupported target '$target'." >&2
-    echo "Supported: {x86_64,aarch64}-{apple-darwin,unknown-linux-{gnu,musl}}, x86_64-pc-windows-msvc" >&2
+    echo "Supported: {x86_64,aarch64}-{apple-darwin,unknown-linux-{gnu,musl}}, x86_64-pc-windows-{msvc,gnu}" >&2
     exit 1
     ;;
 esac
@@ -155,7 +155,8 @@ strip_llvm_lto_sections() {
 
 dest="$crate_dir/lib/$lib_dir"
 mkdir -p "$dest"
-cp "$crate_dir/target/$target/release/$lib_name" "$dest/$lib_name"
+target_dir="${CARGO_TARGET_DIR:-$crate_dir/target}"
+cp "$target_dir/$target/release/$lib_name" "$dest/$lib_name"
 strip_llvm_lto_sections "$dest/$lib_name"
 
 echo "Wrote $dest/$lib_name"

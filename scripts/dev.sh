@@ -411,6 +411,13 @@ anydoc_host_archive() {
     case "$(uname -s)-$(uname -m)" in
         Darwin-arm64) echo "$PROJECT_ROOT/third_party/anydoc-go/lib/darwin_arm64/libanydoc_go.a" ;;
         Darwin-x86_64) echo "$PROJECT_ROOT/third_party/anydoc-go/lib/darwin_amd64/libanydoc_go.a" ;;
+        MINGW*-x86_64|MSYS*-x86_64)
+            if [ -f "$PROJECT_ROOT/third_party/anydoc-go/lib/windows_amd64/libanydoc_go.a" ]; then
+                echo "$PROJECT_ROOT/third_party/anydoc-go/lib/windows_amd64/libanydoc_go.a"
+            else
+                echo "$PROJECT_ROOT/third_party/anydoc-go/lib/windows_amd64/anydoc_go.lib"
+            fi
+            ;;
         Linux-x86_64)
             if [ -f "$PROJECT_ROOT/third_party/anydoc-go/lib/linux_amd64_gnu/libanydoc_go.a" ]; then
                 echo "$PROJECT_ROOT/third_party/anydoc-go/lib/linux_amd64_gnu/libanydoc_go.a"
@@ -434,15 +441,32 @@ anydoc_host_archive() {
 enable_anydoc_build_tag() {
     if [ -n "${GO_BUILD_TAGS+x}" ]; then
         export GO_BUILD_TAGS
-        return
-    fi
-    local archive
-    archive="$(anydoc_host_archive)"
-    if [ -n "$archive" ] && [ -f "$archive" ]; then
-        export GO_BUILD_TAGS=anydoc
-        log_info "检测到 anydoc 静态库，已启用 -tags anydoc"
     else
-        log_info "未检测到 anydoc 静态库，解析引擎不可用。需要时先运行: make anydoc-lib"
+        local archive
+        archive="$(anydoc_host_archive)"
+        if [ -n "$archive" ] && [ -f "$archive" ]; then
+            export GO_BUILD_TAGS=anydoc
+            log_info "检测到 anydoc 静态库，已启用 -tags anydoc"
+        else
+            log_info "未检测到 anydoc 静态库，解析引擎不可用。需要时先运行: make anydoc-lib"
+        fi
+    fi
+
+    # Windows + MinGW GNU ld segfaults linking rustc's COFF archive; redirect
+    # collect2 to the lld shim when anydoc build tag is active.
+    if [[ "$(uname -s)" == MINGW* || "$(uname -s)" == MSYS* ]]; then
+        case ",${GO_BUILD_TAGS// /,}," in
+            *,anydoc,*)
+                if [ -z "${COMPILER_PATH:-}" ] && [ -x "$HOME/.gcc-lld-shim/ld.exe" ]; then
+                    if command -v cygpath >/dev/null 2>&1; then
+                        export COMPILER_PATH="$(cygpath -m "$HOME/.gcc-lld-shim")"
+                    else
+                        export COMPILER_PATH="$HOME/.gcc-lld-shim"
+                    fi
+                    log_info "Windows 模式: 已启用 lld 链接器垫片 (COMPILER_PATH=$COMPILER_PATH)"
+                fi
+                ;;
+        esac
     fi
 }
 
@@ -517,13 +541,42 @@ start_app() {
       export CGO_LDFLAGS="-Wl,-no_warn_duplicate_libraries"
     fi
 
+    if [[ "$(uname -s)" == MINGW* || "$(uname -s)" == MSYS* ]]; then
+        local cc_bin cc_dir
+        cc_bin="$(go env CC 2>/dev/null || true)"
+        if [ -n "$cc_bin" ]; then
+            if command -v cygpath >/dev/null 2>&1; then
+                cc_dir="$(dirname "$(cygpath -u "$cc_bin")")"
+            else
+                cc_dir="$(dirname "$cc_bin")"
+            fi
+            if [ -d "$cc_dir" ] && [[ ":$PATH:" != *":$cc_dir:"* ]]; then
+                export PATH="$PATH:$cc_dir"
+            fi
+        fi
+    fi
+
     enable_anydoc_build_tag
 
     # 检查是否安装了 Air（热重载工具）
     if command -v air &> /dev/null; then
         log_success "检测到 Air，使用热重载模式启动..."
         log_info "修改 Go 代码后将自动重新编译和重启"
-        air
+        if [[ "$(uname -s)" == MINGW* || "$(uname -s)" == MSYS* ]]; then
+            # Windows: air 用 PowerShell 执行 build.cmd，且 bin 必须以 .exe 结尾。
+            # 生成临时配置将 bin/-o 改为 .exe、${GO_BUILD_TAGS} 改为 PowerShell 环境变量语法、
+            # 以及给 ./scripts/*.sh 加上 bash 前缀。
+            AIR_WIN_CONF="${TMPDIR:-/tmp}/air-weknora-windows-$$.toml"
+            sed -e 's|bin = "./tmp/main"|bin = "./tmp/main.exe"|' \
+                -e 's|-o ./tmp/main |-o ./tmp/main.exe |' \
+                -e 's|\${GO_BUILD_TAGS}|$($env:GO_BUILD_TAGS)|g' \
+                -e 's|\$(\./scripts/|$(bash ./scripts/|g' \
+                .air.toml > "$AIR_WIN_CONF"
+            log_info "Windows 模式: 使用临时 air 配置 $AIR_WIN_CONF（bin -> ./tmp/main.exe, tags=${GO_BUILD_TAGS:-<empty>}）"
+            air -c "$AIR_WIN_CONF"
+        else
+            air
+        fi
     else
         log_info "未检测到 Air，使用普通模式启动"
         log_warning "提示: 安装 Air 可以实现代码修改后自动重启"

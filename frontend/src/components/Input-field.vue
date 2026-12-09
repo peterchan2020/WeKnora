@@ -177,6 +177,11 @@ const selectedAgentId = computed({
   get: () => settingsStore.selectedAgentId || BUILTIN_QUICK_ANSWER_ID,
   set: (val: string) => settingsStore.selectAgent(val)
 });
+// The mastery tutor asks for a learning goal rather than a question, and its
+// placeholder says so — the first thing a learner reads on selecting it.
+const composerPlaceholder = computed(() => (
+  selectedAgentId.value === 'builtin-mastery-tutor' ? t('input.masteryPlaceholder') : t('input.placeholder')
+));
 const selectedAgent = computed(() => {
   // When a shared-agent source tenant is set, resolve from sharedAgents FIRST.
   // Builtin agents (e.g. builtin-smart-reasoning) use the same constant ID across
@@ -2971,6 +2976,17 @@ defineExpose({
    */
   prefill(text: string) {
     query.value = text;
+  },
+  /**
+   * Opens one of the composer's own ways to bind material — the @ menu, the
+   * attachment picker, the image picker — for a card that asks the learner
+   * to bind some. The card points at what is already here; it adds no picker
+   * of its own.
+   */
+  bindMaterial(how: 'mention' | 'attachment' | 'image') {
+    if (how === 'mention') triggerMention();
+    else if (how === 'attachment') attachmentUploadRef.value?.triggerFileSelect();
+    else triggerImageUpload();
   }
 });
 
@@ -3044,7 +3060,7 @@ defineExpose({
       </div>
 
       <!-- 实际输入框 -->
-      <t-textarea ref="textareaRef" v-model="query" :placeholder="t('input.placeholder')" name="description" :autosize="true"
+      <t-textarea ref="textareaRef" v-model="query" :placeholder="composerPlaceholder" name="description" :autosize="true"
         @keydown="onKeydown" @input="onInput" @compositionstart="onCompositionStart" @compositionend="onCompositionEnd"
         @paste="onPaste" />
 

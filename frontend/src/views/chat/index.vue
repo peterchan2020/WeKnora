@@ -9,21 +9,15 @@
     }">
         <div v-if="!embeddedMode" class="chat-topbar">
             <ChatHeader :session="currentSession" />
-            <div class="mastery-entry">
-                <t-tooltip placement="bottom">
-                    <template #content>{{ t('chat.mastery.newPath') }}</template>
-                    <button type="button" class="mastery-entry__btn" :aria-label="t('chat.mastery.newPath')"
-                        @click="masteryDialogVisible = true">
-                        <svg viewBox="0 0 20 20" width="16" height="16" fill="none" xmlns="http://www.w3.org/2000/svg"
-                            aria-hidden="true">
-                            <path d="M5 17V3.5" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" />
-                            <path d="M5 4h10l-2.2 3 2.2 3H5" stroke="currentColor" stroke-width="1.2"
-                                stroke-linejoin="round" />
-                            <circle cx="5" cy="16.5" r="1.5" stroke="currentColor" stroke-width="1.2" />
-                        </svg>
-                        <span>{{ t('chat.mastery.entry') }}</span>
-                    </button>
-                </t-tooltip>
+            <div v-if="masteryTag" class="mastery-tag" :data-state="masteryTagState">
+                <svg viewBox="0 0 20 20" width="14" height="14" fill="none" xmlns="http://www.w3.org/2000/svg"
+                    aria-hidden="true">
+                    <path d="M5 17V3.5" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" />
+                    <path d="M5 4h10l-2.2 3 2.2 3H5" stroke="currentColor" stroke-width="1.2"
+                        stroke-linejoin="round" />
+                    <circle cx="5" cy="16.5" r="1.5" stroke="currentColor" stroke-width="1.2" />
+                </svg>
+                <span>{{ masteryTag }}</span>
             </div>
             <div v-if="!sandboxPanel.visible.value" class="sandbox-header-toggle">
                 <t-tooltip placement="bottom">
@@ -70,6 +64,24 @@
                         <div v-if="!embeddedMode && currentSession && !isAutomationSession && messagesList.length === 0 && !loading"
                             class="suggested-questions-container"
                             :class="{ 'has-questions': suggestedQuestions.length > 0 || suggestedQuestionsLoading }">
+                            <!-- A new chat with the tutor opens on what it asks
+                                 for: a goal, and material bound the usual way. -->
+                            <div v-if="isMasteryChat" class="mastery-hero">
+                                <p class="mastery-hero__eyebrow">
+                                    <svg viewBox="0 0 20 20" width="14" height="14" fill="none"
+                                        xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+                                        <path d="M5 17V3.5" stroke="currentColor" stroke-width="1.2"
+                                            stroke-linecap="round" />
+                                        <path d="M5 4h10l-2.2 3 2.2 3H5" stroke="currentColor" stroke-width="1.2"
+                                            stroke-linejoin="round" />
+                                        <circle cx="5" cy="16.5" r="1.5" stroke="currentColor"
+                                            stroke-width="1.2" />
+                                    </svg>
+                                    <span>{{ t('agentStream.mastery.route.tag') }}</span>
+                                </p>
+                                <p class="mastery-hero__title">{{ t('agentStream.mastery.route.heroTitle') }}</p>
+                                <p class="mastery-hero__lead">{{ t('agentStream.mastery.route.heroLead') }}</p>
+                            </div>
                             <!-- 骨架屏占位 -->
                             <div v-if="suggestedQuestionsLoading && suggestedQuestions.length === 0"
                                 class="suggested-questions-inner">
@@ -192,6 +204,27 @@
                         </div>
                     </transition>
                     <PendingPromptDock :embedded-mode="embeddedMode" />
+                    <!-- A route awaiting a word keeps its actions within reach
+                         while its card has scrolled out of view. -->
+                    <div v-if="masteryDock.visible" class="mastery-dock" role="status">
+                        <span class="mastery-dock__lead">
+                            <svg viewBox="0 0 20 20" width="14" height="14" fill="none"
+                                xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+                                <path d="M5 17V3.5" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" />
+                                <path d="M5 4h10l-2.2 3 2.2 3H5" stroke="currentColor" stroke-width="1.2"
+                                    stroke-linejoin="round" />
+                                <circle cx="5" cy="16.5" r="1.5" stroke="currentColor" stroke-width="1.2" />
+                            </svg>
+                            <span>{{ t('agentStream.mastery.route.dock') }}</span>
+                        </span>
+                        <button type="button" class="mastery-dock__btn is-primary" :disabled="masteryBusy"
+                            @click="startMasteryRoute(masteryDock.pathId)">
+                            {{ t('agentStream.mastery.route.start') }}
+                        </button>
+                        <button type="button" class="mastery-dock__btn" @click="adjustMasteryRoute">
+                            {{ t('agentStream.mastery.route.adjust') }}
+                        </button>
+                    </div>
                     <div v-if="isAutomationSession" class="automation-session-notice" role="note">
                         <t-icon name="time" size="14px" />
                         <span>{{ t('automation.conversationNotice') }}</span>
@@ -245,7 +278,6 @@
         <BackgroundWorkResults v-if="workOutputVisible && viewingWorkId && session_id" :session-id="String(session_id)"
             :work-id="viewingWorkId" />
     </t-dialog>
-    <MasteryPathDialog v-if="!embeddedMode" v-model:visible="masteryDialogVisible" @started="startMasteryChat" />
 </template>
 <script setup>
 import ChildAgentTabBar from './components/ChildAgentTabBar.vue';
@@ -275,8 +307,11 @@ import { useStream } from '../../api/chat/streame'
 import { listSteerSession, promoteSteerSession, removeSteerSession, steerSession } from '@/api/chat/steer';
 import { persistedAssistantId, previewSteerMessage, discardSteerPreview, reconcileSteerMessageId } from '@/utils/steerStreamFork';
 import { resumeSuspendedRunKey } from '@/utils/suspendedRun';
-import { collectMasteryRulings, masteryCardHostKey } from '@/utils/masteryCards';
-import MasteryPathDialog from './components/MasteryPathDialog.vue';
+import { collectMasteryRulings, collectMasteryRoutes, masteryCardHostKey } from '@/utils/masteryCards';
+import { masteryDockState } from '@/utils/masteryDock';
+// The tutor a learning route belongs to: a route's card sends its actions to
+// it, whichever agent the composer has selected since.
+const MASTERY_TUTOR_ID = 'builtin-mastery-tutor';
 import { useMenuStore } from '@/stores/menu';
 import { useSettingsStore } from '@/stores/settings';
 import { useBrowserConnectionStore } from '@/stores/browserConnection';
@@ -910,6 +945,9 @@ const resolveAssistantMessageId = (message) => message?.assistant_message_id || 
 
 const handleAnswerRenderComplete = (message, ready) => {
     message.answerFullyRendered = Boolean(ready);
+    // The answer finished growing under a route's card: where its foot ended
+    // up decides whether the composer repeats its actions.
+    if (ready) nextTick(measureMasteryDock);
 };
 
 const loadFollowUpSuggestions = async (message, ensure = false, regenerate = false) => {
@@ -1086,6 +1124,7 @@ const handleScroll = () => {
     if (childTabs.activeId.value) return;
     scrollFollow.onScroll();
     debouncedScrollTop();
+    measureMasteryDock();
 };
 
 const fetchMessageList = (data) => getMessageList(data);
@@ -1611,7 +1650,8 @@ const sendMsg = async (value, modelId = '', mentionedItems = [], imageFiles = []
     activitySessionId.value = String(session_id.value);
     isReplying.value = true;
     loading.value = true;
-    const selectedAgentId = props.embeddedMode ? props.agentId : (useSettingsStoreInstance.selectedAgentId || '');
+    const selectedAgentId = options?.agentId
+        || (props.embeddedMode ? props.agentId : (useSettingsStoreInstance.selectedAgentId || ''));
     const selectedAgentSourceTenantId = props.embeddedMode
         ? undefined
         : (useSettingsStoreInstance.selectedAgentSourceTenantId || undefined);
@@ -1790,6 +1830,7 @@ const sendMsg = async (value, modelId = '', mentionedItems = [], imageFiles = []
         question_origin: options?.questionOrigin,
         mastery_answer: options?.masteryAnswer,
         mastery_skip: options?.masterySkip,
+        mastery_path_action: options?.masteryPathAction,
         page_context: agentEnabled ? (hostScope?.pageContext || undefined) : undefined,
         assistant_access: agentEnabled ? (hostScope?.assistantAccess || undefined) : undefined,
         method: 'POST',
@@ -1906,37 +1947,109 @@ const skipMasteryQuestion = (questionId) => {
     void sendMsg(t('agentStream.mastery.skipMessage'), '', [], [], [], { masterySkip: { question_id: questionId } });
     return true;
 };
+
+// A learning route is designed inside the conversation, on a card. What the
+// learner does on the card is the turn that follows, and the cards read every
+// route the conversation holds: the first design folds away once a second
+// replaces it, and the newest says whether the learner started it.
+const masteryRoutes = computed(() => collectMasteryRoutes(messagesList));
+// A card acts by starting a turn of the learner's own: the click is sent as
+// their line, so the chat keeps a record of what they asked, and the engine
+// does it before the tutor reads. It goes to the tutor the route belongs to,
+// whichever agent the composer has selected since.
+const sendMasteryTurn = (text, masteryPathAction) => {
+    void sendMsg(text, '', [], [], [], { agentId: MASTERY_TUTOR_ID, masteryPathAction });
+    return true;
+};
+const startMasteryRoute = (pathId) => (masteryBusy.value || !pathId)
+    ? false
+    : sendMasteryTurn(t('agentStream.mastery.route.startMessage'), { action: 'start', path_id: pathId });
+const redesignMasteryRoute = (pathId) => (masteryBusy.value || !pathId)
+    ? false
+    : sendMasteryTurn(t('agentStream.mastery.route.redesignMessage'), { action: 'redesign', path_id: pathId });
+// The files a route left out are asked for by the card's own names: the turn
+// the engine opens by designing the route again with them in mind. The line
+// names the first few; the request carries them all.
+const MASTERY_NAMED_FILES = 8;
+const masteryLocale = useI18n().locale;
+const coverMasteryRoute = (pathId, documents) => (masteryBusy.value || !pathId || !documents?.length)
+    ? false
+    : sendMasteryTurn(t('agentStream.mastery.route.coverMessage', {
+        documents: masteryFileList(documents),
+    }), { action: 'cover', path_id: pathId, documents });
+const masteryFileList = (documents) => {
+    const shown = documents.slice(0, MASTERY_NAMED_FILES);
+    const named = new Intl.ListFormat(masteryLocale.value ?? undefined, { style: 'long', type: 'conjunction' }).format(shown);
+    return documents.length > shown.length
+        ? `${named} ${t('agentStream.mastery.route.moreFiles', { count: documents.length - shown.length })}`
+        : named;
+};
+// Adjusting is the learner's own sentence, so it is put where they write it
+// rather than sent for them.
+const adjustMasteryRoute = () => {
+    inputFieldRef.value?.prefill?.(t('agentStream.mastery.route.adjustPrefix'));
+    inputFieldRef.value?.focusInput?.();
+};
 provide(masteryCardHostKey, {
     rulings: masteryRulings,
     busy: masteryBusy,
     pending: masteryPending,
     submit: submitMasteryAnswer,
     skip: skipMasteryQuestion,
+    routes: masteryRoutes,
+    start: startMasteryRoute,
+    redesign: redesignMasteryRoute,
+    cover: coverMasteryRoute,
+    say: (text) => (masteryBusy.value || !text?.trim()) ? false : sendMasteryTurn(text, undefined),
+    refill: (text) => {
+        inputFieldRef.value?.prefill?.(text);
+        inputFieldRef.value?.focusInput?.();
+    },
+    bind: (how) => inputFieldRef.value?.bindMaterial?.(how),
 });
 // Whatever became of it, the turn that carried a card's answer has ended.
 watch(isReplying, (replying) => {
     if (!replying) masteryPending.value = null;
 });
 
-// A path is studied in a chat of its own: the session the tutor's chat opens
-// on is a new one, listed beside the others and opened in this page's place.
-const masteryDialogVisible = ref(false);
-async function startMasteryChat(session) {
-    const now = new Date().toISOString();
-    usemenuStore.updataMenuChildren({
-        id: session.id,
-        path: `chat/${session.id}`,
-        title: session.title || t('menu.newSession'),
-        isMore: false,
-        isNoTitle: false,
-        created_at: now,
-        updated_at: now,
-    });
-    // The tutor waits for the learner's first message. The composer comes up
-    // filled in with one that opens the route, so the first turn is a keypress.
-    stashForkLanding(session.id, t('chat.mastery.starter'));
-    await router.push(`/platform/chat/${session.id}`);
-}
+// The top bar says where this chat's route stands — where the way into one
+// used to be. Nothing is asked of a learner before they send a goal.
+const isMasteryChat = computed(() => !props.embeddedMode
+    && useSettingsStoreInstance.selectedAgentId === MASTERY_TUTOR_ID);
+const masteryTagState = computed(() => {
+    if (props.embeddedMode) return '';
+    const routes = masteryRoutes.value;
+    if (routes.designing) return 'designing';
+    if (routes.pending) return 'draft';
+    // Once a route here has been started, the chat is on it from then on.
+    return routes.cards.some((card) => card.started) ? 'active' : '';
+});
+const masteryTag = computed(() => {
+    const key = { designing: 'tagDesigning', draft: 'tagDraft', active: 'tagActive' }[masteryTagState.value];
+    return key ? `${t('agentStream.mastery.route.tag')} · ${t(`agentStream.mastery.route.${key}`)}` : '';
+});
+
+// The route's card carries its own actions. The composer repeats them only
+// while that card's foot is out of view, so one button is never on screen
+// twice — measured on scroll and whenever the card moves.
+const masteryDockRects = ref(null);
+const measureMasteryDock = () => {
+    const scroller = scrollContainer.value;
+    const foot = scroller?.querySelector('.mastery-route:not(.is-superseded) .mastery-route__foot');
+    masteryDockRects.value = (foot && masteryRoutes.value.pending && !props.embeddedMode)
+        ? {
+            foot: foot.getBoundingClientRect(),
+            viewport: scroller.getBoundingClientRect(),
+        }
+        : null;
+};
+const masteryDock = computed(() => masteryDockState({
+    pending: masteryRoutes.value.pending,
+    busy: masteryBusy.value,
+    foot: masteryDockRects.value?.foot,
+    viewport: masteryDockRects.value?.viewport,
+}));
+watch(() => [masteryRoutes.value.pending?.callId, isReplying.value], () => nextTick(measureMasteryDock));
 
 // The assistant panel's conversation takes messages asked from the page (the
 // selection bubble, the editor toolbar) once its history is in.
@@ -2232,47 +2345,159 @@ onBeforeRouteUpdate((to, from, next) => {
     margin-left: auto;
 }
 
-// The way into a mastery path sits at the right of the top bar, before the
-// sandbox toggle; whichever of the two comes first owns the right edge.
-.mastery-entry {
+// Where this chat's learning route stands, at the right of the top bar before
+// the sandbox toggle; whichever of the two comes first owns the right edge.
+.mastery-tag {
     display: inline-flex;
     align-items: center;
     flex-shrink: 0;
+    gap: 4px;
+    height: 22px;
     margin-left: auto;
+    padding: 0 8px;
+    border-radius: var(--td-radius-round);
+    background: var(--td-bg-color-secondarycontainer);
+    color: var(--td-text-color-secondary);
+    font-size: var(--app-text-xs, 12px);
+    letter-spacing: 0.01em;
+    white-space: nowrap;
 
     & + .sandbox-header-toggle {
         margin-left: 0;
     }
+
+    &[data-state='active'] {
+        color: var(--td-success-color-7);
+    }
 }
 
-.mastery-entry__btn {
+// A route awaiting a word, while its card is out of view: one bar above the
+// composer, aligned with it, carrying the card's own two actions.
+.mastery-dock {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 8px 12px;
+    width: 100%;
+    max-width: 800px;
+    margin: 0 auto 8px;
+    padding: 8px 8px 8px 16px;
+    box-sizing: border-box;
+    border: 1px solid var(--td-component-stroke);
+    border-radius: var(--td-radius-large);
+    background: var(--td-bg-color-container);
+    color: var(--td-text-color-primary);
+    font-size: var(--app-text-sm, 13px);
+    animation: contentFadeIn 0.3s ease-out;
+}
+
+.mastery-dock__lead {
+    display: inline-flex;
+    flex: 1 1 200px;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+    color: var(--td-text-color-secondary);
+
+    > span {
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+    }
+}
+
+.mastery-dock__btn {
+    appearance: none;
     display: inline-flex;
     align-items: center;
-    gap: 6px;
     height: 28px;
-    padding: 0 10px;
-    border: 0;
-    border-radius: 6px;
+    padding: 0 12px;
+    border: 1px solid var(--td-component-border);
+    border-radius: var(--app-radius-md, 8px);
+    background: var(--td-bg-color-container);
     color: var(--td-text-color-secondary);
-    background: transparent;
     font: inherit;
     font-size: var(--app-text-sm, 13px);
     white-space: nowrap;
     cursor: pointer;
-    transition: background-color var(--app-motion-fast) ease, color var(--app-motion-fast) ease;
+    transition: background var(--app-motion-fast) ease, color var(--app-motion-fast) ease;
 
-    &:hover {
-        color: var(--td-text-color-primary);
-        background: var(--td-bg-color-container-hover);
-    }
-
-    &:active {
-        background: var(--td-bg-color-container-active);
-    }
-
+    &:hover:not(:disabled),
     &:focus-visible {
-        outline: 2px solid var(--td-brand-color-focus);
-        outline-offset: 2px;
+        background: var(--td-bg-color-container-hover);
+        color: var(--td-text-color-primary);
+        outline: none;
+    }
+
+    &.is-primary {
+        border-color: transparent;
+        background: var(--td-brand-color);
+        color: var(--td-text-color-anti);
+
+        &:hover:not(:disabled) {
+            background: var(--td-brand-color-hover);
+            color: var(--td-text-color-anti);
+        }
+    }
+
+    &:disabled {
+        opacity: 0.45;
+        cursor: not-allowed;
+    }
+}
+
+// A new chat with the tutor opens on what it asks for: a goal, and material
+// bound the way the input box already binds it.
+.mastery-hero {
+    margin-bottom: 24px;
+    padding: 14vh 24px 0;
+    text-align: center;
+}
+
+.mastery-hero p {
+    margin: 0;
+}
+
+.mastery-hero .mastery-hero__eyebrow {
+    margin-bottom: 8px;
+}
+
+.mastery-hero__eyebrow {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    color: var(--td-brand-color-7);
+    font-size: var(--app-text-xs, 12px);
+    font-weight: 600;
+    letter-spacing: 0.02em;
+}
+
+.mastery-hero__title {
+    font-size: var(--td-font-size-headline-small);
+    font-weight: 600;
+    line-height: 1.25;
+    letter-spacing: -0.01em;
+}
+
+.mastery-hero .mastery-hero__lead {
+    max-width: 34em;
+    margin: 12px auto 0;
+    color: var(--td-text-color-secondary);
+}
+
+@media (max-width: 640px) {
+    .mastery-dock {
+        .mastery-dock__lead {
+            flex-basis: 100%;
+        }
+
+        .mastery-dock__btn {
+            flex: 1 1 auto;
+        }
+    }
+
+    .mastery-hero {
+        padding-top: 9vh;
     }
 }
 

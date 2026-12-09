@@ -40,6 +40,10 @@ function render(kind: string | null, embeddedMode = false) {
     focusComposerOnMount: false, isReplying: false, composerLocked: false, session_id: 'session',
     currentAssistantMessageId: '', modelId: '', defaultModelId: '', steerQueue: [],
     isAgentStreamSession: () => true, $slots: {}, backgroundItems: [],
+    // No learning route awaits a word in these conversations: the composer's
+    // reminder of one stays away.
+    masteryDock: { visible: false, pathId: '' }, masteryBusy: false,
+    startMasteryRoute() {}, adjustMasteryRoute() {},
   }, []))
 }
 

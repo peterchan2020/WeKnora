@@ -2,7 +2,23 @@
     <div class="dialogue-wrap">
         <div class="dialogue-answers">
             <div class="dialogue-title" style="--wails-draggable: drag">
-                <span style="--wails-draggable: drag">{{ $t('createChat.title') }}</span>
+                <!-- The tutor opens on what it asks for: a goal, and material
+                     bound the way the composer already binds it. -->
+                <div v-if="isMasteryChat" class="mastery-hero">
+                    <p class="mastery-hero__eyebrow">
+                        <svg viewBox="0 0 20 20" width="14" height="14" fill="none" xmlns="http://www.w3.org/2000/svg"
+                            aria-hidden="true">
+                            <path d="M5 17V3.5" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" />
+                            <path d="M5 4h10l-2.2 3 2.2 3H5" stroke="currentColor" stroke-width="1.2"
+                                stroke-linejoin="round" />
+                            <circle cx="5" cy="16.5" r="1.5" stroke="currentColor" stroke-width="1.2" />
+                        </svg>
+                        <span>{{ t('agentStream.mastery.route.tag') }}</span>
+                    </p>
+                    <p class="mastery-hero__title">{{ t('agentStream.mastery.route.heroTitle') }}</p>
+                    <p class="mastery-hero__lead">{{ t('agentStream.mastery.route.heroLead') }}</p>
+                </div>
+                <span v-else style="--wails-draggable: drag">{{ $t('createChat.title') }}</span>
             </div>
             <!-- 推荐问题 -->
             <div ref="sqContainerRef" class="suggested-questions-container">
@@ -108,6 +124,9 @@ const { navigateToKnowledgeBaseList } = useKnowledgeBaseCreationNavigation();
 const hostSandboxEnabled = computed(() =>
     shouldRenderHostProjectSettings(deploymentCapabilities.isSupported('settings.sandbox.host')),
 );
+// The mastery tutor asks for a learning goal rather than a question, so a
+// new chat with it opens on the goal and on how material is bound.
+const isMasteryChat = computed(() => settingsStore.selectedAgentId === 'builtin-mastery-tutor');
 const selectedProjectDir = ref('');
 const pickingProjectDir = ref(false);
 
@@ -419,11 +438,46 @@ async function openProjectDir() {
         box-shadow: var(--td-shadow-1);
         margin-right: 12px;
 
-        .logo_img {
-            height: 24px;
-            width: 24px;
+            .logo_img {
+                height: 24px;
+                width: 24px;
         }
     }
+}
+
+// The tutor's opening, in the greeting's own place: a mark of what this chat
+// is, the goal it asks for, and how material is bound.
+.mastery-hero {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    width: 100%;
+    margin-bottom: 8px;
+    text-align: center;
+
+    p {
+        margin: 0;
+    }
+}
+
+.mastery-hero__eyebrow {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    margin-bottom: 8px;
+    color: var(--td-brand-color-7);
+    font-size: var(--app-text-xs);
+    font-weight: 600;
+    letter-spacing: 0.02em;
+}
+
+.mastery-hero__lead {
+    max-width: 34em;
+    margin-top: 12px;
+    color: var(--td-text-color-secondary);
+    font-size: var(--app-text-base);
+    font-weight: 400;
+    line-height: 1.6;
 }
 
 @import '../../components/css/suggested-questions.less';

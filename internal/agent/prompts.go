@@ -480,9 +480,18 @@ func formatToolGuidanceWithDesktop(
 			"observation, pause/resume and human help. Do not bypass a pause or browser challenge " +
 			"through another tool.\n")
 	}
-	// The turn protocol of a mastery path, stated wherever its quiz is
-	// registered: an agent may run the tutor's tools without the tutor's own
-	// prompt, and posing a question is the one call that ends the turn.
+	// The turn protocol of a mastery path, stated wherever its quiz or its
+	// route design is registered: an agent may run the tutor's tools without
+	// the tutor's own prompt, and putting a card in front of the learner — a
+	// question, a route — is the one kind of call that ends the turn.
+	if has("mastery_design_path") {
+		b.WriteString("Mastery: a successful mastery_design_path ends the turn as mastery_quiz does — " +
+			"the route goes on the learner's card to confirm, and nothing after that call runs. " +
+			"Nothing is studied until they confirm it: on a path whose status snapshot reads " +
+			"`status: draft`, do not pose, grade or assess. Its `next.action` is awaiting_confirmation: " +
+			"what the learner writes about the route is a change (mastery_design_path with " +
+			"instructions) or their agreement (mastery_confirm_path, then carry on from its status).\n")
+	}
 	if has("mastery_quiz") {
 		b.WriteString("Mastery: a successful mastery_quiz ends the turn — the question goes on the " +
 			"learner's answer card and nothing after that call runs, so write what you have to say to " +

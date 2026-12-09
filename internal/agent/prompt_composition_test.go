@@ -5,6 +5,7 @@ import (
 	"io"
 	"os"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 
@@ -230,6 +231,17 @@ func TestMasteryTurnProtocolRidesWithTheQuiz(t *testing.T) {
 	require.Contains(t, with, "a successful mastery_quiz ends the turn")
 	require.Contains(t, with, "give feedback instead of calling mastery_grade for it again")
 	require.Contains(t, with, "trust its `next` for what to work on")
+
+	// A route put on the learner's card ends the turn the same way, and the
+	// draft it leaves is stated to be studied from nowhere.
+	design := BuildSystemPromptWithOptions(nil, false, &BuildSystemPromptOptions{
+		SelectedTools: []string{tools.ToolMasteryDesignPath, tools.ToolSearchKnowledge},
+	}, "Custom")
+	require.Contains(t, design, "a successful mastery_design_path ends the turn as mastery_quiz does")
+	require.Contains(t, design, "`status: draft`")
+	require.Contains(t, design, "awaiting_confirmation")
+	require.NotContains(t, design, "a successful mastery_quiz ends the turn —",
+		"the quiz's own protocol rides with the quiz")
 }
 
 // The tutor ships as a built-in agent with its prompt beside it: the agent
@@ -253,6 +265,10 @@ func TestMasteryTutorShipsWithItsPrompt(t *testing.T) {
 	require.True(t, tutor.IsBuiltin)
 	require.Equal(t, types.AgentModeSmartReasoning, tutor.Config.AgentMode)
 	require.Equal(t, "mastery_tutor", tutor.Config.SystemPromptID)
+	// The tutor's history is sized by the context window and kept by
+	// compaction, with no turn count: history_turns is read by the
+	// quick-answer pipeline alone, so a value here would only mislead.
+	require.Zero(t, tutor.Config.HistoryTurns)
 	for _, locale := range []string{"default", "zh-CN", "zh-TW", "ja-JP", "ko-KR"} {
 		require.NotEmpty(t, tutor.I18n[locale].Name, locale)
 		require.NotEmpty(t, tutor.I18n[locale].Description, locale)
@@ -260,18 +276,28 @@ func TestMasteryTutorShipsWithItsPrompt(t *testing.T) {
 	// The tutor's own tools and the readers it teaches from. No ask_user: a
 	// mastery question is a card that ends the turn, so nothing suspends a run.
 	require.ElementsMatch(t, []string{
+		tools.ToolMasteryDesignPath, tools.ToolMasteryConfirmPath,
 		tools.ToolMasteryStatus, tools.ToolMasteryQuiz, tools.ToolMasteryGrade, tools.ToolMasteryAssess,
-		tools.ToolMasterySkipQuestion, tools.ToolMasteryDeferObjective,
+		tools.ToolMasterySkipQuestion, tools.ToolMasteryDeferObjective, tools.ToolMasteryRepairQuestion,
 		tools.ToolSearchKnowledge, tools.ToolReadDocument, tools.ToolListDocuments,
 		tools.ToolWikiSearch, tools.ToolWikiReadPage,
 	}, tutor.Config.AllowedTools)
 	require.False(t, tutor.Config.WebSearchEnabled)
-	// Opened from a path's session, not the agent picker; hidden from
-	// management, it runs on the workspace's model.
-	require.NotContains(t, types.GetBuiltinAgentIDs(), types.BuiltinMasteryTutorID)
+	// A built-in agent of the picker, after the data analyst: a learner opens a
+	// conversation on it and states a goal. Hidden from management, it runs on
+	// the workspace's model.
+	builtin := types.GetBuiltinAgentIDs()
+	require.Contains(t, builtin, types.BuiltinMasteryTutorID)
+	require.Equal(t, types.BuiltinDataAnalystID, builtin[slices.Index(builtin, types.BuiltinMasteryTutorID)-1])
 	require.True(t, types.UsesWorkspaceModelFallback(&types.CustomAgent{
 		ID: types.BuiltinMasteryTutorID, IsBuiltin: true,
 	}))
+	// Any knowledge base can be bound from the input box, and only what is
+	// bound is retrieved: a route is designed from the material the learner
+	// put in front of it, never from the workspace's whole library.
+	require.Equal(t, "all", tutor.Config.KBSelectionMode)
+	require.True(t, tutor.Config.RetrieveKBOnlyWhenMentioned)
+	require.True(t, tutor.Config.ImageUploadEnabled, "an image is material like any other")
 
 	data, err = os.ReadFile("../../config/prompt_templates/agent_system_prompt.yaml")
 	require.NoError(t, err)
@@ -292,20 +318,46 @@ func TestMasteryTutorShipsWithItsPrompt(t *testing.T) {
 		"en": {
 			"the turn ends there", "ends on a colon", "<engine_ruling>",
 			"do not call `mastery_grade` for it again", "not every turn poses a question",
+			// A language course keeps its target language, read off the path's
+			// name or goal, as DeepTutor's tutor rule has it.
+			"A language course keeps its target language", "never swap in the reply language's equivalent",
+			// A compacted summary is memory of the learner, never progress or
+			// evidence, as DeepTutor's MEMORY_NOTICE has it.
+			"that summary is memory of the learner", "not source evidence",
+			// Maths go between dollar delimiters (DeepTutor's shared math_latex
+			// rule), and a lesson the learner names is the lesson worked in.
+			"Always write maths as LaTeX between dollar delimiters", "$$...$$ displayed",
+			"When the learner names a lesson to revisit", "review one lesson silently turn into teaching a different one",
+			// What a design left out or could not read is the tutor's to tell,
+			// and material unread when the route was designed is never taught from.
+			"`design_notes`", "`must_cover`", "Cover these files too", "never pretend to have read it",
+			// A verdict that does not hold is repaired — a bad question voided, a
+			// wrong key corrected — never left counting against the learner.
+			"Repair a verdict that does not hold with `mastery_repair_question`",
+			"instead of keeping the false negative as evidence", "A challenge alone is not proof of mastery",
 		},
 		"zh-CN": {
 			"本轮到此为止", "以冒号结尾", "<engine_ruling>",
 			"不要再为它调用 `mastery_grade`", "并不是每一轮都要出题",
+			"语言课程要守住它的目标语言", "绝不能换成回复语言里的同类内容",
+			"那段摘要是对学习者的记忆", "不是来源证据",
+			"数学一律用 LaTeX 写在美元定界符里", "不要把公式放进反引号",
+			"学习者点名要复习某一课时", "把「复习这一课」悄悄变成教另一课",
+			"`design_notes`", "`must_cover`", "把这些文件也覆盖", "不要假装读过它",
+			"就用 `mastery_repair_question` 修复", "不要把这次假阴性留作证据", "申诉本身不是掌握证明",
 		},
 	}
 	mounted := []string{
 		"mastery_status", "mastery_quiz", "mastery_grade", "mastery_assess",
-		"mastery_skip_question", "mastery_defer_objective",
+		"mastery_skip_question", "mastery_defer_objective", "mastery_repair_question",
 		"answer_pending", "probe", "practice", "assess", "review", "complete",
+		// The language rule is read off the path's name or goal, both of which
+		// the status snapshot carries.
+		"path_name",
 	}
 	notMounted := []string{
 		"mastery_build", "mastery_revise", "mastery_mode", "mastery_profile",
-		"mastery_repair_question", "mastery_record", "mastery_paths", "mastery_switch",
+		"mastery_record", "mastery_paths", "mastery_switch",
 		"read_source", "Topic Materials", "ask_user", "learner_profile", "intake",
 	}
 	leftover := regexp.MustCompile(`\{[a-z_]+\}`)

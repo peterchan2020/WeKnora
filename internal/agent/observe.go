@@ -83,6 +83,8 @@ func (e *AgentEngine) runCompaction(
 		return messages, false
 	}
 
+	// A tutoring run's summary is memory of the learner, not the log of a task.
+	e.compactor.SetLearnerMemory(e.tutorsMastery())
 	result, err := e.compactor.Compact(ctx, messages, reason)
 	if err != nil {
 		if errors.Is(err, compaction.ErrNothingToCompact) {
@@ -684,25 +686,61 @@ func buildRuntimeContextBlock(
 
 // writeMasteryTurn tells the model what a turn on a mastery path opens with:
 // the path's status as this turn reads it, and whatever the engine already
-// ruled on the learner's card before the model was asked anything. The status
-// is the working brief — how to read it is stated once in the system prompt —
-// and a ruling is stated as fact, since the engine has nothing left to grade.
+// ruled on the learner's card before the model was asked anything.
 func writeMasteryTurn(sb *strings.Builder, turn *types.MasteryTurnOpening) {
-	if turn == nil || (turn.Snapshot == "" && turn.Seed == "") {
+	if turn == nil {
 		return
 	}
-	sb.WriteString("  <mastery scope=\"this_turn\">\n")
-	if turn.Snapshot != "" {
-		sb.WriteString("    <status_snapshot>\n")
-		sb.WriteString(indentLines(escapeXMLText(turn.Snapshot), "      "))
-		sb.WriteString("\n    </status_snapshot>\n")
+	block := MasteryTurnBlock(turn.Snapshot, turn.Seed)
+	if turn.Unavailable != "" {
+		block = MasteryUnavailableBlock(turn.Unavailable)
 	}
-	if turn.Seed != "" {
-		sb.WriteString("    <engine_ruling>\n")
-		sb.WriteString(indentLines(escapeXMLText(turn.Seed), "      "))
-		sb.WriteString("\n    </engine_ruling>\n")
+	if block == "" {
+		return
 	}
-	sb.WriteString("  </mastery>\n")
+	sb.WriteString(indentLines(block, "  "))
+	sb.WriteByte('\n')
+}
+
+// MasteryUnavailableBlock is a mastery turn's opening when the path's status
+// could not be read. The block is there, so the tutor does not mistake its
+// absence for a conversation on no path, and says where a snapshot would be
+// that there is none to read this turn.
+func MasteryUnavailableBlock(notice string) string {
+	notice = strings.TrimSpace(notice)
+	if notice == "" {
+		return ""
+	}
+	return "<mastery scope=\"this_turn\">\n  <status_unavailable>\n" +
+		indentLines(escapeXMLText(notice), "    ") + "\n  </status_unavailable>\n</mastery>"
+}
+
+// MasteryTurnBlock is a mastery turn's opening as the model reads it: the
+// path's status, and the engine's rulings. The status is the working brief —
+// how to read it is stated once in the system prompt — and a ruling is stated
+// as fact, since the engine has nothing left to grade. A turn is given its own
+// opening in its runtime context, and a later turn replays the openings it
+// kept (see TurnOpening); both read the same text. "" when there is neither,
+// blank text being nothing.
+func MasteryTurnBlock(snapshot, ruling string) string {
+	snapshot, ruling = strings.TrimSpace(snapshot), strings.TrimSpace(ruling)
+	if snapshot == "" && ruling == "" {
+		return ""
+	}
+	var block strings.Builder
+	block.WriteString("<mastery scope=\"this_turn\">")
+	if snapshot != "" {
+		block.WriteString("\n  <status_snapshot>\n")
+		block.WriteString(indentLines(escapeXMLText(snapshot), "    "))
+		block.WriteString("\n  </status_snapshot>")
+	}
+	if ruling != "" {
+		block.WriteString("\n  <engine_ruling>\n")
+		block.WriteString(indentLines(escapeXMLText(ruling), "    "))
+		block.WriteString("\n  </engine_ruling>")
+	}
+	block.WriteString("\n</mastery>")
+	return block.String()
 }
 
 // writeQuestionOrigin tells the model which source a picked suggested

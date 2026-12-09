@@ -102,6 +102,30 @@ const emptyResponseRetryNotice = "<runtime_event>\n" +
 	"existing task from the current state. Tools and waiting remain available; " +
 	"provide a final response when the task is ready to conclude.\"}\n</runtime_event>"
 
+// A mastery question is delivered by its card or not at all. When the model
+// called mastery_quiz, no card reached the learner, and it then stopped to
+// answer in prose, the round is sent back with this said (DeepTutor's
+// MasteryLoopCapability.finish_instruction, HKUDS/DeepTutor a3bbcc70b).
+const quizUndeliveredNotice = "<runtime_event>\n" +
+	"{\"source\":\"runtime\",\"type\":\"quiz_undelivered\",\"message\":\"This turn " +
+	"selected mastery_quiz, but no question card was successfully posted. Inspect " +
+	"the tool error and retry mastery_quiz with corrected arguments. A prose reply " +
+	"or a grading call cannot complete the selected question delivery. If delivery " +
+	"remains unsuccessful, this turn must fail rather than report successful " +
+	"completion.\"}\n</runtime_event>"
+
+// quizUndeliveredSynthesis rides the final synthesis of a turn that ran out of
+// rounds without ever posting the question it selected. The synthesis is the
+// one place a model is asked to sum up, and a sum-up may not stand in for a
+// card the learner never got.
+const quizUndeliveredSynthesis = "<runtime_event>\n" +
+	"{\"source\":\"runtime\",\"type\":\"quiz_undelivered\",\"message\":\"This turn " +
+	"selected mastery_quiz, but no question card was ever posted: every attempt " +
+	"failed. Do not claim that a question was delivered, and do not pose one in " +
+	"prose. Tell the learner plainly that the question could not be put on their " +
+	"card, say what went wrong if the tool errors show it, and that they can ask " +
+	"again.\"}\n</runtime_event>"
+
 func toolExecutionTimeout(toolName string, arguments ...string) time.Duration {
 	if toolName == "local_browser" && len(arguments) > 0 {
 		var input struct {

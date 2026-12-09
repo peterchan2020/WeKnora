@@ -9,7 +9,8 @@ turn and the learner's message) and returns what the engine reported.
 Ported from DeepTutor (https://github.com/HKUDS/DeepTutor), commit a3bbcc70b
 (v1.7.5): deeptutor/capabilities/mastery/tools.py — MasteryStatusTool,
 MasteryQuizTool, MasteryGradeTool, MasteryAssessTool,
-MasterySkipQuestionTool, MasteryDeferObjectiveTool: their names, descriptions
+MasterySkipQuestionTool, MasteryDeferObjectiveTool, MasteryRepairQuestionTool:
+their names, descriptions
 and parameters, _no_path_result, and the arguments MasteryLoopCapability's
 augment_kwargs adds to a call. This build poses one question per card with no
 visual task, has one session mode and no learner profile, so the parameters
@@ -92,6 +93,14 @@ const masteryDeferDescription = "Temporarily defer the current (or named) object
 	"mastered and does not write a learner override. Use it only when " +
 	"the learner explicitly asks to move on for now. Skipping a " +
 	"question is still mastery_skip_question."
+
+// masteryRepairDescription is upstream's, without the question bank's
+// wrong-answer set: this build has no question bank to remove an attempt from.
+const masteryRepairDescription = "Repair an invalid mastery question or an incorrect answer key. " +
+	"action='void' removes the attempt from mastery, errors, and review. " +
+	"action='correct' writes the true expected answer and re-grades the stored reply. " +
+	"Use this when the learner reports a bad question; do not keep " +
+	"quizzing the same objective on a known-wrong key."
 
 // Every parameter of mastery_quiz is optional, as upstream's are: a resume
 // carries none of the question's fields. What a new question needs is the
@@ -212,24 +221,54 @@ var masteryDeferSchema = json.RawMessage(`{
 
 var masteryEmptySchema = json.RawMessage(`{"type": "object", "properties": {}}`)
 
+var masteryRepairSchema = json.RawMessage(`{
+  "type": "object",
+  "properties": {
+    "action": {
+      "type": "string",
+      "enum": ["void", "correct"],
+      "description": "void | correct"
+    },
+    "reason": {
+      "type": "string",
+      "description": "Why this question or answer key is being repaired."
+    },
+    "question_id": {
+      "type": "string",
+      "description": "Question to repair. Defaults to the active or latest question."
+    },
+    "expected_answer": {
+      "type": "string",
+      "description": "The corrected answer key. Required when action is correct. For choice questions, pass the exact full body text of the correct option, never its letter."
+    }
+  },
+  "required": ["action", "reason"]
+}`)
+
 // masteryToolDefinitions are the tutor's tools, by name. The MasteryTool
 // built from one carries the same name.
 var masteryToolDefinitions = map[string]BaseTool{
+	ToolMasteryDesignPath: NewBaseTool(ToolMasteryDesignPath, masteryDesignDescription, masteryDesignSchema),
+	ToolMasteryConfirmPath: NewBaseTool(
+		ToolMasteryConfirmPath, masteryConfirmDescription, masteryEmptySchema),
 	ToolMasteryStatus:         NewBaseTool(ToolMasteryStatus, masteryStatusDescription, masteryEmptySchema),
 	ToolMasteryQuiz:           NewBaseTool(ToolMasteryQuiz, masteryQuizDescription, masteryQuizSchema),
 	ToolMasteryGrade:          NewBaseTool(ToolMasteryGrade, masteryGradeDescription, masteryGradeSchema),
 	ToolMasteryAssess:         NewBaseTool(ToolMasteryAssess, masteryAssessDescription, masteryAssessSchema),
 	ToolMasterySkipQuestion:   NewBaseTool(ToolMasterySkipQuestion, masterySkipDescription, masteryEmptySchema),
 	ToolMasteryDeferObjective: NewBaseTool(ToolMasteryDeferObjective, masteryDeferDescription, masteryDeferSchema),
+	ToolMasteryRepairQuestion: NewBaseTool(
+		ToolMasteryRepairQuestion, masteryRepairDescription, masteryRepairSchema),
 }
 
 // MasteryTool is one of the tutor's tools on a mastery path.
 type MasteryTool struct {
 	BaseTool
 	service interfaces.MasteryService
-	// modelID is the tutor's own chat model, which judges what a stored key
-	// cannot settle; empty is the workspace's utility model.
-	modelID string
+	// models is how the path's side calls reach a model, as the tutoring
+	// agent holds them: the tutor's own chat model judges what a stored key
+	// cannot settle and designs a route, unless the agent chose another.
+	models types.MasteryModels
 	// checked is the schema ValidateArguments reads; nil means the advertised
 	// one. See ValidateArguments.
 	checked json.RawMessage
@@ -237,25 +276,39 @@ type MasteryTool struct {
 
 // NewMasteryTool builds the named tutor tool on a mastery path, nil for a name
 // that is not one.
-func NewMasteryTool(name string, service interfaces.MasteryService, modelID string) types.Tool {
+func NewMasteryTool(name string, service interfaces.MasteryService, models types.MasteryModels) types.Tool {
 	definition, ok := masteryToolDefinitions[name]
 	if !ok {
 		return nil
 	}
-	tool := &MasteryTool{BaseTool: definition, service: service, modelID: modelID}
+	tool := &MasteryTool{BaseTool: definition, service: service, models: models}
 	if name == ToolMasteryQuiz {
 		tool.checked = masteryQuizCheckedSchema()
 	}
 	return tool
 }
 
-// Execute runs the tool on the path the chat session is bound to.
+// Execute runs the tool on the path the chat session is bound to. Designing a
+// route needs no path yet — it is what puts the session on one — and
+// confirming one finds the path the same way the others do.
 func (t *MasteryTool) Execute(ctx context.Context, raw json.RawMessage) (*types.ToolResult, error) {
 	exec, _ := ToolExecFromContext(ctx)
 	if t.service == nil || exec == nil || strings.TrimSpace(exec.SessionID) == "" {
 		return masteryFailure(mastery.NoPathMessage), nil
 	}
 	tenantID, _ := types.TenantIDFromContext(ctx)
+	args, err := masteryArgs(raw)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", t.Name(), err)
+	}
+	if t.Name() == ToolMasteryDesignPath {
+		userID, _ := types.UserIDFromContext(ctx)
+		return t.design(ctx, tenantID, userID, exec, args)
+	}
+	if t.Name() == ToolMasteryConfirmPath {
+		return t.confirm(ctx, tenantID, exec)
+	}
+
 	binding, err := t.service.SessionPath(ctx, tenantID, exec.SessionID)
 	if err != nil {
 		return nil, fmt.Errorf("%s: read the session's path: %w", t.Name(), err)
@@ -264,10 +317,6 @@ func (t *MasteryTool) Execute(ctx context.Context, raw json.RawMessage) (*types.
 		return masteryFailure(mastery.NoPathMessage), nil
 	}
 
-	args, err := masteryArgs(raw)
-	if err != nil {
-		return nil, fmt.Errorf("%s: %w", t.Name(), err)
-	}
 	// The turn's own facts override anything the model wrote. The learner's
 	// message especially: a replacement must quote what they actually asked,
 	// and an answer graded is the one they wrote — never a text the model
@@ -288,19 +337,28 @@ func (t *MasteryTool) Execute(ctx context.Context, raw json.RawMessage) (*types.
 	case ToolMasteryQuiz:
 		outcome, err = t.service.Pose(ctx, tenantID, pathID, args)
 	case ToolMasteryGrade:
-		outcome, err = t.service.Grade(ctx, tenantID, pathID, args, t.modelID)
+		outcome, err = t.service.Grade(ctx, tenantID, pathID, args, t.models)
 	case ToolMasteryAssess:
-		outcome, err = t.service.Assess(ctx, tenantID, pathID, args, t.modelID)
+		outcome, err = t.service.Assess(ctx, tenantID, pathID, args, t.models)
 	case ToolMasterySkipQuestion:
 		outcome, err = t.service.Skip(ctx, tenantID, pathID)
 	case ToolMasteryDeferObjective:
 		outcome, err = t.service.Defer(ctx, tenantID, pathID, args)
+	case ToolMasteryRepairQuestion:
+		outcome, err = t.service.Repair(ctx, tenantID, pathID, args, t.models)
 	}
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", t.Name(), err)
 	}
 	if outcome == nil {
 		return nil, fmt.Errorf("%s: the engine reported nothing", t.Name())
+	}
+	// What an assessment came to is the turn's to keep: its answer ends with
+	// the notice the outcome calls for. An assessment refused before any
+	// explanation was submitted reports nothing, as upstream's does.
+	if t.Name() == ToolMasteryAssess && exec.AssessmentOutcome != nil &&
+		mastery.ReportsAssessmentOutcome(outcome.AssessmentOutcome) {
+		exec.AssessmentOutcome(outcome.AssessmentOutcome)
 	}
 	return masteryToolResult(t.Name(), outcome), nil
 }
@@ -317,13 +375,56 @@ func (t *MasteryTool) readsLearnerMessage() bool {
 	return false
 }
 
+// ReadArguments reads a quiz call's arguments the way its contract does. The
+// registry's cast is kept for everything but options: it follows the
+// advertised array, and would turn choices a model sent as a JSON-encoded
+// object into one string inside an array. Text that holds an array or an
+// object is unwrapped here, as the engine unwraps it; any other text is left
+// as it came, for the engine's reader to name.
+func (t *MasteryTool) ReadArguments(raw json.RawMessage) json.RawMessage {
+	if t.checked == nil {
+		return CastParams(raw, t.Parameters())
+	}
+	args := CastParams(raw, t.checked)
+	var fields struct {
+		Options json.RawMessage `json:"options"`
+	}
+	if json.Unmarshal(raw, &fields) != nil {
+		return args
+	}
+	var text string
+	if json.Unmarshal(fields.Options, &text) != nil {
+		return args
+	}
+	options, err := mastery.DecodeJSONOptions(text)
+	if err != nil {
+		return args
+	}
+	encoded, err := json.Marshal(options)
+	if err != nil {
+		return args
+	}
+	var cast map[string]json.RawMessage
+	if json.Unmarshal(args, &cast) != nil {
+		return args
+	}
+	cast["options"] = encoded
+	read, err := json.Marshal(cast)
+	if err != nil {
+		return args
+	}
+	return read
+}
+
 // ValidateArguments checks a mastery call the way its contract reads it.
 // Strings have to be strings and pending_action one of its values; everything
 // else is the engine's own contract to decide, and it names the actual
 // mistake in its result. So a difficulty the engine does not recognise is
-// dropped there rather than costing the call a retry, and options are read as
-// the array of {label, body} objects the contract takes — including one a
-// model sent as JSON text, which the registry unwraps before this.
+// dropped there rather than costing the call a retry, and options are read by
+// the engine's own reader — in every shape it takes, a list of {label, body}
+// objects, a label-to-body object, a list of plain strings, or any of those
+// sent as JSON text — and refused only where that reader refuses them, in its
+// words.
 func (t *MasteryTool) ValidateArguments(raw json.RawMessage) error {
 	if t.checked == nil {
 		return validationError(ValidateParams(raw, t.schema))
@@ -331,33 +432,21 @@ func (t *MasteryTool) ValidateArguments(raw json.RawMessage) error {
 	if err := validationError(ValidateParams(raw, t.checked)); err != nil {
 		return err
 	}
-	if len(bytes.TrimSpace(raw)) == 0 {
-		return nil
-	}
 	var args struct {
 		Options json.RawMessage `json:"options"`
 	}
 	if json.Unmarshal(raw, &args) != nil || len(args.Options) == 0 || string(args.Options) == "null" {
 		return nil
 	}
-	var options []map[string]any
+	var options any
 	if json.Unmarshal(args.Options, &options) != nil {
-		return errors.New(masteryOptionsMessage)
+		return nil
 	}
-	for _, option := range options {
-		_, label := option["label"].(string)
-		_, body := option["body"].(string)
-		if !label || !body {
-			return errors.New(masteryOptionsMessage)
-		}
+	if _, err := mastery.ReadChoiceOptions(options); err != nil {
+		return err
 	}
 	return nil
 }
-
-// masteryOptionsMessage is what a quiz call is told whose options are not what
-// the contract takes. The registry frames it with the other validation errors.
-const masteryOptionsMessage = "parameter 'options' must be an array of " +
-	"{'label': 'A', 'body': 'the full answer text'} objects"
 
 // validationError is the registry's frame around a tool's own argument
 // errors: the messages alone, which FormatValidationErrors then joins.

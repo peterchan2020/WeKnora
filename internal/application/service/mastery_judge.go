@@ -33,6 +33,12 @@ const (
 	masteryJudgeTemperature = 0.1
 )
 
+// masteryJudgeCall is how a ruling is asked of its model as shipped: what an
+// agent's own settings are read over (types.MasteryModels.JudgeCall).
+var masteryJudgeCall = types.MasteryCall{
+	Temperature: masteryJudgeTemperature, MaxTokens: masteryJudgeTokens,
+}
+
 // store is one path's storage as the tool pipelines see it.
 func (s *masteryService) store(ctx context.Context, tenantID uint64, pathID string) pathStore {
 	return pathStore{ctx: ctx, paths: s.paths, tenantID: tenantID, pathID: pathID}
@@ -53,16 +59,18 @@ func (p pathStore) Mutate(fn func(tx mastery.InteractionTx) error) error {
 }
 
 // judge is the judge over one chat model, found when it is first needed: an
-// answer the exact grader settles never reaches a model.
-func (s *masteryService) judge(modelID string) mastery.Judge {
+// answer the exact grader settles never reaches a model. models names the
+// model and how it is asked, as the tutoring agent holds them.
+func (s *masteryService) judge(models types.MasteryModels) mastery.Judge {
 	var request mastery.JudgeRequest
 	var err error
 	return func(ctx context.Context, items []mastery.JudgeItem) (map[string]*mastery.Verdict, error) {
 		if request == nil && err == nil {
 			var model chat.Chat
-			if model, err = s.judgeModel(ctx, modelID); err == nil {
+			if model, err = s.judgeModel(ctx, models.Judge()); err == nil {
+				call := models.JudgeCall(masteryJudgeCall)
 				request = func(ctx context.Context, instruction string, payload any) (any, error) {
-					return askJSON(ctx, model, instruction, payload)
+					return askJSON(ctx, model, instruction, payload, call)
 				}
 			}
 		}
@@ -73,8 +81,8 @@ func (s *masteryService) judge(modelID string) mastery.Judge {
 	}
 }
 
-// judgeModel is the chat model that judges: the one named, else the
-// workspace's utility model.
+// judgeModel is the chat model that judges or designs: the one named, else —
+// for a call made from no conversation — the workspace's utility model.
 func (s *masteryService) judgeModel(ctx context.Context, modelID string) (chat.Chat, error) {
 	if strings.TrimSpace(modelID) == "" {
 		models, err := s.models.ListModels(ctx)
@@ -93,12 +101,13 @@ func (s *masteryService) judgeModel(ctx context.Context, modelID string) (chat.C
 
 // askJSON requests one JSON object from the model: the instruction as its
 // system message, the payload as JSON for its user message.
-func askJSON(ctx context.Context, model chat.Chat, instruction string, payload any) (any, error) {
+func askJSON(ctx context.Context, model chat.Chat, instruction string, payload any, call types.MasteryCall,
+) (any, error) {
 	encoded, err := encodePayload(payload)
 	if err != nil {
 		return nil, err
 	}
-	reply, err := completeJSON(ctx, model, masteryJudgePurpose, masteryJudgeTemperature, masteryJudgeTokens,
+	reply, err := completeJSON(ctx, model, masteryJudgePurpose, call,
 		[]chat.Message{
 			{Role: "system", Content: instruction},
 			{Role: "user", Content: encoded},
@@ -118,12 +127,12 @@ func askJSON(ctx context.Context, model chat.Chat, instruction string, payload a
 // text. A reply that carries no JSON object is asked for again with reasoning
 // turned off, as a reasoning model may spend its budget before its answer;
 // the second reply is returned as written, for the caller to read or reject.
-func completeJSON(ctx context.Context, model chat.Chat, purpose string, temperature float64,
-	maxTokens int, messages []chat.Message,
+func completeJSON(ctx context.Context, model chat.Chat, purpose string, call types.MasteryCall,
+	messages []chat.Message,
 ) (string, error) {
 	last := ""
 	for attempt := 0; attempt < 2; attempt++ {
-		options := &chat.ChatOptions{Temperature: temperature, MaxTokens: maxTokens}
+		options := &chat.ChatOptions{Temperature: call.Temperature, MaxTokens: call.MaxTokens}
 		if attempt > 0 {
 			off := false
 			options.Thinking = &off

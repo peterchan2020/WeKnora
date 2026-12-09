@@ -91,7 +91,11 @@ type qaRequestContext struct {
 	pageContext           *types.PageContext
 	masteryAnswer         *types.MasteryCardAnswer
 	masterySkip           *types.MasteryCardSkip
-	assistantAccess       types.AssistantAccessLevel
+	masteryPathAction     *types.MasteryPathAction
+	// masteryMaterials is what the turn bound, as a learning route is designed
+	// off it: filled once the turn's uploads have been read.
+	masteryMaterials *types.MasteryMaterials
+	assistantAccess  types.AssistantAccessLevel
 	// resourceRewriter turns internal storage references in the outbound stream
 	// into directly loadable URLs when the caller asks for `resource_urls=public`.
 	// Disabled (a pass-through) in the default handle mode.
@@ -165,6 +169,8 @@ func (rc *qaRequestContext) buildQARequest() *types.QARequest {
 		PageContext:         rc.pageContext,
 		MasteryAnswer:       rc.masteryAnswer,
 		MasterySkip:         rc.masterySkip,
+		MasteryPathAction:   rc.masteryPathAction,
+		MasteryMaterials:    rc.masteryMaterials,
 		AssistantAccess:     rc.assistantAccess,
 		TurnLeaseHeld:       rc.turnLeaseHeld,
 		// Only a caller that can answer the prompt later may leave the run
@@ -248,6 +254,11 @@ func (h *Handler) parseQARequest(c *gin.Context, logPrefix string) (*qaRequestCo
 	modelQuery := request.Query
 	if validatedQuery == "" {
 		modelQuery = uploadOnlyQuery(ctx, &request)
+		if action := request.MasteryPathAction.Normalize(); action != nil && modelQuery == "" {
+			// The learner acted on a route's card and wrote nothing: the engine
+			// does what they asked before the tutor reads this.
+			modelQuery = types.MasteryRouteActionQuestion(action.Action, types.LanguageFromContextOrDefault(ctx))
+		}
 		if modelQuery == "" {
 			logger.Error(ctx, "Query content is empty")
 			return nil, nil, errors.NewBadRequestError("Query content cannot be empty")
@@ -546,6 +557,7 @@ func (h *Handler) parseQARequest(c *gin.Context, logPrefix string) (*qaRequestCo
 		pageContext:           request.PageContext,
 		masteryAnswer:         request.MasteryAnswer,
 		masterySkip:           request.MasterySkip,
+		masteryPathAction:     request.MasteryPathAction,
 		assistantAccess:       request.AssistantAccess,
 		reqAgentEnabled:       request.AgentEnabled,
 		reqAgentID:            request.AgentID,
@@ -1645,6 +1657,9 @@ func (h *Handler) executeQA(reqCtx *qaRequestContext, mode qaMode, generateTitle
 
 		// Run VLM image analysis if applicable
 		h.runVLMAnalysisIfNeeded(streamCtx, reqCtx, mode)
+
+		// A run that can design a learning route reads the turn's uploads in full
+		h.collectMasteryUploads(streamCtx, reqCtx)
 
 		// Build QA request and invoke the appropriate service
 		qaReq := reqCtx.buildQARequest()

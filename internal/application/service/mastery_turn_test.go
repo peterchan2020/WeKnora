@@ -1,9 +1,9 @@
 package service
 
 // How a turn on a mastery path opens, from the request to the engine: the
-// card the learner answered or declined reaches the agent config, and a run
-// that can pose mastery questions opens with the path's status and the
-// rulings the engine made on that card.
+// card the learner answered or declined, and what they asked of a route's
+// card, reach the agent config, and a run that can pose mastery questions or
+// design a route opens with the path's status and the rulings the engine made.
 
 import (
 	"context"
@@ -11,6 +11,8 @@ import (
 	"testing"
 
 	"github.com/Tencent/WeKnora/internal/agent/tools"
+	"github.com/Tencent/WeKnora/internal/event"
+	"github.com/Tencent/WeKnora/internal/mastery"
 	"github.com/Tencent/WeKnora/internal/models/chat"
 	"github.com/Tencent/WeKnora/internal/types"
 	"github.com/Tencent/WeKnora/internal/types/interfaces"
@@ -18,28 +20,45 @@ import (
 )
 
 // The card the learner answered or declined reaches the agent config as the
-// engine takes it: trimmed, and absent when blank.
+// engine takes it: trimmed, and absent when blank. So does what they asked of
+// a route's card.
 func TestAgentConfigCarriesTheMasteryCard(t *testing.T) {
 	svc := newTagTargetSessionService()
 	req := &types.QARequest{
 		Session: &types.Session{ID: "session", TenantID: 100},
 		// A provider of its own keeps the config off the web search provider
 		// store, which this service does not carry.
-		CustomAgent:   &types.CustomAgent{Config: types.CustomAgentConfig{WebSearchProviderID: "provider"}},
-		MasteryAnswer: &types.MasteryCardAnswer{QuestionID: " q-sum ", Text: " 4 "},
-		MasterySkip:   &types.MasteryCardSkip{QuestionID: " q-carry "},
+		CustomAgent:       &types.CustomAgent{Config: types.CustomAgentConfig{WebSearchProviderID: "provider"}},
+		MasteryAnswer:     &types.MasteryCardAnswer{QuestionID: " q-sum ", Text: " 4 "},
+		MasterySkip:       &types.MasteryCardSkip{QuestionID: " q-carry "},
+		MasteryPathAction: &types.MasteryPathAction{Action: " start ", PathID: " path-1 "},
 	}
 	cfg, err := svc.buildAgentConfig(tagTargetContext(), req, &types.Tenant{ID: 100}, 100)
 	require.NoError(t, err)
 	require.Equal(t, &types.MasteryCardAnswer{QuestionID: "q-sum", Text: "4"}, cfg.MasteryAnswer)
 	require.Equal(t, &types.MasteryCardSkip{QuestionID: "q-carry"}, cfg.MasterySkip)
+	require.Equal(t, &types.MasteryPathAction{Action: "start", PathID: "path-1"}, cfg.MasteryPathAction)
+	// A turn that bound nothing offers a route nothing.
+	require.Nil(t, cfg.MasteryMaterials)
 
 	req.MasteryAnswer = &types.MasteryCardAnswer{QuestionID: "q-sum", Text: "  "}
 	req.MasterySkip = &types.MasteryCardSkip{QuestionID: " "}
+	req.MasteryPathAction = &types.MasteryPathAction{Action: "no-such-action"}
+	req.MasteryMaterials = &types.MasteryMaterials{
+		KnowledgeBaseIDs: []string{"kb-other"},
+		Attachments:      []types.MasteryText{{Name: "notes.pdf", Content: "Eigenvalues"}},
+	}
 	cfg, err = svc.buildAgentConfig(tagTargetContext(), req, &types.Tenant{ID: 100}, 100)
 	require.NoError(t, err)
 	require.Nil(t, cfg.MasteryAnswer, "a blank answer is no card answer")
 	require.Nil(t, cfg.MasterySkip, "a skip naming no question is no skip")
+	require.Nil(t, cfg.MasteryPathAction, "an action the engine does not know is no action")
+	// The route is designed off what the turn resolved to, not off a list of
+	// its own: the knowledge bases follow the scope, the uploads ride along.
+	require.Equal(t, &types.MasteryMaterials{
+		KnowledgeBaseIDs: cfg.KnowledgeBases, KnowledgeIDs: cfg.KnowledgeIDs,
+		Attachments: []types.MasteryText{{Name: "notes.pdf", Content: "Eigenvalues"}},
+	}, cfg.MasteryMaterials)
 }
 
 // fakeMasteryOpener is the mastery service as far as a turn's opening goes:
@@ -52,13 +71,18 @@ type fakeMasteryOpener struct {
 	session, turn, model string
 	answer               *types.MasteryCardAnswer
 	skip                 *types.MasteryCardSkip
+	action               *types.MasteryPathAction
+	// settings is what the turn carried for its side calls beside the model.
+	settings *types.MasteryConfig
 }
 
 func (f *fakeMasteryOpener) OpenTurn(_ context.Context, _ uint64, sessionID, turnID string,
-	answer *types.MasteryCardAnswer, skip *types.MasteryCardSkip, modelID string,
+	answer *types.MasteryCardAnswer, skip *types.MasteryCardSkip, models types.MasteryModels,
+	action *types.MasteryPathAction,
 ) (*types.MasteryTurnOpening, error) {
 	f.calls++
-	f.session, f.turn, f.model, f.answer, f.skip = sessionID, turnID, modelID, answer, skip
+	f.session, f.turn, f.model = sessionID, turnID, models.Chat
+	f.answer, f.skip, f.action, f.settings = answer, skip, action, models.Settings
 	return f.opening, f.err
 }
 
@@ -83,7 +107,8 @@ func TestOpenMasteryTurnHandsTheEngineTheOpening(t *testing.T) {
 	config := tutorConfig(tools.ToolMasteryQuiz, tools.ToolSearchKnowledge)
 	config.MasteryAnswer = card
 
-	svc.openMasteryTurn(tagTargetContext(), engine, config, "session-1", "msg-1", &fakeMasteryChat{})
+	svc.openMasteryTurn(tagTargetContext(), engine, config, "session-1", "msg-1", &fakeMasteryChat{},
+		event.NewEventBus())
 
 	require.Equal(t, 1, opener.calls)
 	require.Equal(t, "session-1", opener.session)
@@ -98,38 +123,97 @@ func TestOpenMasteryTurnHandsTheEngineTheOpening(t *testing.T) {
 func TestOpenMasteryTurnHandsTheEngineNothingItShouldNot(t *testing.T) {
 	opening := &types.MasteryTurnOpening{Snapshot: "status"}
 	engine := &recordingEngine{}
+	bus := event.NewEventBus()
 
-	// An agent that cannot pose mastery questions is no tutor, however its
-	// session is bound.
+	// An agent that can neither pose mastery questions nor design a route is no
+	// tutor, however its session is bound.
 	opener := &fakeMasteryOpener{opening: opening}
 	svc := &agentService{masteryService: opener}
-	svc.openMasteryTurn(tagTargetContext(), engine, tutorConfig(tools.ToolSearchKnowledge), "s", "m", nil)
+	svc.openMasteryTurn(tagTargetContext(), engine, tutorConfig(tools.ToolSearchKnowledge), "s", "m", nil, bus)
 	require.Zero(t, opener.calls)
 	require.Nil(t, engine.turn)
 
 	// Nor is a turn outside a tenant: the path is the tenant's to find.
-	svc.openMasteryTurn(context.Background(), engine, tutorConfig(tools.ToolMasteryQuiz), "s", "m", nil)
+	svc.openMasteryTurn(context.Background(), engine, tutorConfig(tools.ToolMasteryQuiz), "s", "m", nil, bus)
 	require.Zero(t, opener.calls)
 
 	// A session on no path opens with nothing: nil is not handed over.
 	opener = &fakeMasteryOpener{opening: nil}
 	svc.masteryService = opener
-	svc.openMasteryTurn(tagTargetContext(), engine, tutorConfig(tools.ToolMasteryQuiz), "s", "m", nil)
+	svc.openMasteryTurn(tagTargetContext(), engine, tutorConfig(tools.ToolMasteryQuiz), "s", "m", nil, bus)
 	require.Equal(t, 1, opener.calls)
 	require.Nil(t, engine.turn)
 
-	// A path that cannot be read never sinks the turn: the tutor's own tools
-	// report what the path refuses.
+	// A path that cannot be read never sinks the turn, as it does not
+	// upstream — and is not mistaken for no path either: no block at all is
+	// what has the tutor design a route over the path being studied.
 	opener = &fakeMasteryOpener{err: errors.New("the store is down")}
 	svc.masteryService = opener
-	svc.openMasteryTurn(tagTargetContext(), engine, tutorConfig(tools.ToolMasteryQuiz), "s", "m", nil)
+	svc.openMasteryTurn(tagTargetContext(), engine, tutorConfig(tools.ToolMasteryQuiz), "s", "m", nil, bus)
 	require.Equal(t, 1, opener.calls)
-	require.Nil(t, engine.turn)
+	require.NotNil(t, engine.turn, "the tutor is told the status is unknown")
+	require.Equal(t, mastery.StatusUnavailableNotice, engine.turn.Unavailable)
+	require.Empty(t, engine.turn.Snapshot, "nothing is kept of a status that was never read")
+	require.Empty(t, engine.turn.Seed)
+	require.Empty(t, engine.turn.Steps)
 
 	// No mastery service at all, as in a build without the tutor.
 	svc.masteryService = nil
-	svc.openMasteryTurn(tagTargetContext(), engine, tutorConfig(tools.ToolMasteryQuiz), "s", "m", nil)
+	engine = &recordingEngine{}
+	svc.openMasteryTurn(tagTargetContext(), engine, tutorConfig(tools.ToolMasteryQuiz), "s", "m", nil, bus)
 	require.Nil(t, engine.turn)
+}
+
+// What the learner asked of a route's card reaches the engine before anything
+// else in the turn, and a route designed again is seen being designed: it is
+// done before the engine runs, under the call its result arrives on.
+func TestOpenMasteryTurnDoesWhatTheRouteCardAsked(t *testing.T) {
+	var calls []event.AgentToolCallData
+	bus := event.NewEventBus()
+	bus.On(event.EventAgentToolCall, func(_ context.Context, evt event.Event) error {
+		calls = append(calls, evt.Data.(event.AgentToolCallData))
+		return nil
+	})
+	start := &types.MasteryPathAction{Action: types.MasteryPathActionStart, PathID: "path-1"}
+	opener := &fakeMasteryOpener{}
+	svc := &agentService{masteryService: opener}
+
+	// A run that can only design routes still opens with what the card asked.
+	svc.openMasteryTurn(tagTargetContext(), &recordingEngine{},
+		tutorConfig(tools.ToolMasteryDesignPath), "session-1", "msg-1", nil, bus)
+	require.Equal(t, 1, opener.calls)
+	require.Nil(t, opener.action, "a turn that asked nothing of a card asks nothing")
+
+	config := tutorConfig(tools.ToolMasteryDesignPath)
+	config.MasteryPathAction = start
+	svc.openMasteryTurn(tagTargetContext(), &recordingEngine{}, config, "session-1", "msg-2", nil, bus)
+	require.Equal(t, 2, opener.calls)
+	require.Equal(t, start, opener.action)
+	// Starting a route is quick: nothing is shown being done.
+	require.Empty(t, calls)
+
+	config.MasteryPathAction = &types.MasteryPathAction{
+		Action: types.MasteryPathActionRedesign, PathID: "path-1",
+	}
+	svc.openMasteryTurn(tagTargetContext(), &recordingEngine{}, config, "session-1", "msg-3", nil, bus)
+	require.Equal(t, 1, len(calls))
+	require.Equal(t, masteryRouteCallID("msg-3"), calls[0].ToolCallID)
+	require.Equal(t, tools.ToolMasteryDesignPath, calls[0].ToolName)
+	require.Equal(t, map[string]any{"action": "redesign", "restart": true, "path_id": "path-1"},
+		calls[0].Arguments)
+
+	// Covering the files a route left out is a design too, shown the same way.
+	cover := &types.MasteryPathAction{
+		Action: types.MasteryPathActionCover, PathID: "path-1", Documents: []string{"Lecture 2", "Lecture 3"},
+	}
+	config.MasteryPathAction = cover
+	svc.openMasteryTurn(tagTargetContext(), &recordingEngine{}, config, "session-1", "msg-4", nil, bus)
+	require.Equal(t, 4, opener.calls)
+	require.Equal(t, cover, opener.action)
+	require.Len(t, calls, 2)
+	require.Equal(t, map[string]any{
+		"action": "cover", "must_cover": []string{"Lecture 2", "Lecture 3"}, "path_id": "path-1",
+	}, calls[1].Arguments)
 }
 
 // The default tool set does not pose mastery questions: only a tutor's does.
@@ -138,12 +222,82 @@ func TestMasteryToolsAllowedFollowsTheWhitelist(t *testing.T) {
 	require.False(t, masteryToolsAllowed(tutorConfig(tools.ToolMasteryGrade)))
 	require.True(t, masteryToolsAllowed(tutorConfig(tools.ToolMasteryStatus, tools.ToolMasteryQuiz)))
 	require.False(t, masteryToolsAllowed(nil))
+	require.True(t, masteryDesignAllowed(tutorConfig(tools.ToolMasteryDesignPath)))
+	require.False(t, masteryDesignAllowed(tutorConfig(tools.ToolMasteryQuiz)))
+}
+
+// Every tool of the tutor but the one that reads changes the path, so a run
+// that mounts any of them holds the path for its turn.
+func TestMasteryReachesAPathNamesEveryToolButTheReader(t *testing.T) {
+	require.False(t, masteryReachesAPath(tutorConfig()))
+	require.False(t, masteryReachesAPath(tutorConfig(tools.ToolMasteryStatus, tools.ToolSearchKnowledge)))
+	require.True(t, masteryReachesAPath(tutorConfig(tools.ToolMasteryStatus, tools.ToolMasteryGrade)))
+	for _, name := range []string{
+		tools.ToolMasteryDesignPath, tools.ToolMasteryConfirmPath, tools.ToolMasteryQuiz,
+		tools.ToolMasteryGrade, tools.ToolMasteryAssess, tools.ToolMasterySkipQuestion,
+		tools.ToolMasteryDeferObjective,
+	} {
+		require.True(t, masteryReachesAPath(tutorConfig(name)), name)
+	}
+	require.False(t, masteryReachesAPath(nil))
+}
+
+// fakeMasteryHolder is the mastery service as far as a turn's lease goes: it
+// records what the turn asked and answers with what the test says.
+type fakeMasteryHolder struct {
+	interfaces.MasteryService
+	calls         int
+	release       func()
+	err           error
+	session, turn string
+}
+
+func (f *fakeMasteryHolder) HoldTurnPath(_ context.Context, _ uint64, sessionID, turnID string) (func(), error) {
+	f.calls++
+	f.session, f.turn = sessionID, turnID
+	return f.release, f.err
+}
+
+// A turn holds the path before anything of it touches the path — a refusal
+// there is the turn's answer — and a run that can only read, or is outside a
+// tenant, or has no mastery service, asks for nothing.
+func TestHoldMasteryPathFollowsTheToolsAndTheTenant(t *testing.T) {
+	refused := &MasteryPathBusyError{PathID: "path-1", Holder: "session-a"}
+	holder := &fakeMasteryHolder{err: refused}
+	svc := &sessionService{masteryService: holder}
+
+	_, err := svc.holdMasteryPath(tagTargetContext(),
+		tutorConfig(tools.ToolMasteryQuiz, tools.ToolSearchKnowledge), "session-1", "msg-1")
+	require.ErrorIs(t, err, refused, "a path held elsewhere refuses the turn")
+	require.Equal(t, 1, holder.calls)
+	require.Equal(t, "session-1", holder.session)
+	require.Equal(t, "msg-1", holder.turn, "a turn is the assistant message it writes")
+
+	for _, config := range []*types.AgentConfig{
+		tutorConfig(tools.ToolMasteryStatus),
+		tutorConfig(tools.ToolMasteryStatus, tools.ToolSearchKnowledge),
+		tutorConfig(tools.ToolSearchKnowledge),
+		nil,
+	} {
+		release, err := svc.holdMasteryPath(tagTargetContext(), config, "session-1", "msg-1")
+		require.NoError(t, err)
+		require.Nil(t, release, "a run that changes nothing on a path holds nothing")
+	}
+	_, err = svc.holdMasteryPath(context.Background(), tutorConfig(tools.ToolMasteryQuiz), "s", "m")
+	require.NoError(t, err)
+	require.Equal(t, 1, holder.calls, "a turn outside a tenant: the path is the tenant's to find")
+
+	svc.masteryService = nil
+	release, err := svc.holdMasteryPath(tagTargetContext(), tutorConfig(tools.ToolMasteryQuiz), "s", "m")
+	require.NoError(t, err)
+	require.Nil(t, release)
 }
 
 // The tutor's tools are registered where the agent's allowlist names them,
 // and only where there is a mastery service to run them.
 func TestMasteryToolsFollowTheAllowlist(t *testing.T) {
 	all := []string{
+		tools.ToolMasteryDesignPath, tools.ToolMasteryConfirmPath,
 		tools.ToolMasteryStatus, tools.ToolMasteryQuiz, tools.ToolMasteryGrade,
 		tools.ToolMasteryAssess, tools.ToolMasterySkipQuestion, tools.ToolMasteryDeferObjective,
 	}

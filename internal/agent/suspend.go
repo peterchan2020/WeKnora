@@ -131,6 +131,11 @@ type turnProgress struct {
 	state                   *types.AgentState
 	userMessages            map[string]string
 	collaborationDeliveries []CollaborationDelivery
+	// assessmentSelection numbers the turn's mastery_assess calls and
+	// assessmentNotice is the outcome of the latest: only it decides whether
+	// the answer ends with a notice. See assessment_notice.go.
+	assessmentSelection int
+	assessmentNotice    string
 	// round is the round executing tools, nil between rounds.
 	round *roundProgress
 }

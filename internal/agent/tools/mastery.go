@@ -20,23 +20,28 @@ import (
 	"github.com/Tencent/WeKnora/internal/mastery"
 )
 
-// The tutor's tools on a mastery path. mastery_quiz poses a question and
-// ends the turn; the others act on what the path holds.
+// The tutor's tools on a mastery path. mastery_design_path puts a route on
+// the learner's card and mastery_quiz poses a question; both end the turn. The
+// others act on what the path holds.
 const (
+	ToolMasteryDesignPath     = "mastery_design_path"
+	ToolMasteryConfirmPath    = "mastery_confirm_path"
 	ToolMasteryStatus         = "mastery_status"
 	ToolMasteryQuiz           = "mastery_quiz"
 	ToolMasteryGrade          = "mastery_grade"
 	ToolMasteryAssess         = "mastery_assess"
 	ToolMasterySkipQuestion   = "mastery_skip_question"
 	ToolMasteryDeferObjective = "mastery_defer_objective"
+	ToolMasteryRepairQuestion = "mastery_repair_question"
 	// ToolGroupMastery is the agent editor's section for the tutor's tools.
 	ToolGroupMastery = "mastery"
 )
 
 // masteryTools lists the tutor's tools in the order they are offered.
 var masteryTools = []string{
+	ToolMasteryDesignPath, ToolMasteryConfirmPath,
 	ToolMasteryStatus, ToolMasteryQuiz, ToolMasteryGrade, ToolMasteryAssess,
-	ToolMasterySkipQuestion, ToolMasteryDeferObjective,
+	ToolMasterySkipQuestion, ToolMasteryDeferObjective, ToolMasteryRepairQuestion,
 }
 
 // IsMasteryTool reports whether name is one of the tutor's tools.
@@ -49,6 +54,8 @@ func IsMasteryTool(name string) bool {
 // way every other tool names its card.
 func MasteryDisplayType(toolName string) string {
 	switch toolName {
+	case ToolMasteryDesignPath:
+		return mastery.DisplayTypeMasteryRoute
 	case ToolMasteryQuiz:
 		return mastery.DisplayTypeMasteryQuestion
 	case ToolMasteryGrade:
@@ -88,6 +95,12 @@ func IsMasteryQuizTool(name string) bool {
 	return strings.EqualFold(name, ToolMasteryQuiz)
 }
 
+// IsMasteryAssessTool reports whether the call assesses an explanation, the
+// one whose outcome the turn keeps: its notices ride on the turn's answer.
+func IsMasteryAssessTool(name string) bool {
+	return strings.EqualFold(name, ToolMasteryAssess)
+}
+
 // masteryVisibleCallArgs lists what a learner sees of a mastery_quiz call: the
 // fields the answer card renders. It is an allowlist on purpose. Upstream
 // marks expected_answer, explanation, visual and the group leaves as
@@ -105,13 +118,21 @@ var masteryVisibleCallArgs = map[string]bool{
 }
 
 // IsTerminalCardTool reports whether a tool only puts a card in front of the
-// user — a page button or a posed mastery question. Its result tells the
-// model nothing that continues the turn, so text written before it in the
-// same reply is the answer rather than a preamble to further work: posing a
-// question ends the turn instead of suspending it, and a failed registration
-// lets the next round revise the call.
+// user — a page button, a designed mastery route or a posed mastery question.
+// Its result tells the model nothing that continues the turn, so text written
+// before it in the same reply is the answer rather than a preamble to further
+// work: posing a question ends the turn instead of suspending it, and a failed
+// registration lets the next round revise the call.
 func IsTerminalCardTool(name string) bool {
-	return IsPageButtonTool(name) || IsMasteryQuizTool(name)
+	return IsPageButtonTool(name) || IsMasteryCardTool(name)
+}
+
+// IsMasteryCardTool reports whether a call puts a mastery card in front of the
+// learner: a designed route or a posed question. The turn ends on that card
+// however the reply was shaped — the learner's answer to a question is the
+// next message, so nothing the tutor goes on to say belongs to this turn.
+func IsMasteryCardTool(name string) bool {
+	return IsMasteryQuizTool(name) || strings.EqualFold(name, ToolMasteryDesignPath)
 }
 
 // SanitizeToolCallArgsForClient returns tool-call arguments as a client may

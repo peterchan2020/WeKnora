@@ -8,6 +8,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"math/rand"
 	"strings"
 	"time"
@@ -25,6 +26,10 @@ import (
 const (
 	masteryGradeTool = "mastery_grade"
 	masterySkipTool  = "mastery_skip_question"
+	// masteryDesignTool and masteryConfirmTool are the two the engine itself
+	// runs when the learner acts on a route's card.
+	masteryDesignTool  = tools.ToolMasteryDesignPath
+	masteryConfirmTool = tools.ToolMasteryConfirmPath
 	// masteryAnswerRejected is where a card reads why its reply was not
 	// graded.
 	masteryAnswerRejected = "mastery_answer_rejected"
@@ -34,7 +39,9 @@ const (
 )
 
 // Status is mastery_status: the path's map, the objective to work on now and
-// the question the learner has open — the working brief when asked for.
+// the question the learner has open — the working brief when asked for. On a
+// draft it is the route on the learner's card and the one thing to do next:
+// nothing on the path has been studied.
 func (s *masteryService) Status(ctx context.Context, tenantID uint64, pathID string,
 	options mastery.StatusOptions,
 ) (*mastery.ToolOutcome, error) {
@@ -46,7 +53,22 @@ func (s *masteryService) Status(ctx context.Context, tenantID uint64, pathID str
 	if err != nil {
 		return nil, err
 	}
+	if path.Status == types.MasteryPathDraft {
+		return mastery.DraftStatusTool(s.store(ctx, tenantID, pathID), s.identity(ctx, path))
+	}
 	return mastery.StatusTool(s.store(ctx, tenantID, pathID), s.identity(ctx, path), options)
+}
+
+// refuseDraft is the result of a tool that poses, grades, assesses or moves a
+// path whose route is still a draft on the learner's card. nil, nil when the
+// path is not a draft, and the tool goes on.
+func (s *masteryService) refuseDraft(ctx context.Context, tenantID uint64, pathID, tool string,
+) (*mastery.ToolOutcome, error) {
+	path, err := s.paths.GetPath(ctx, tenantID, pathID)
+	if err != nil || path.Status != types.MasteryPathDraft {
+		return nil, err
+	}
+	return &mastery.ToolOutcome{Content: mastery.DraftRefusalMessage(tool)}, nil
 }
 
 // Pose is mastery_quiz: one question and its answer key are registered with
@@ -55,6 +77,9 @@ func (s *masteryService) Status(ctx context.Context, tenantID uint64, pathID str
 func (s *masteryService) Pose(ctx context.Context, tenantID uint64, pathID string,
 	args mastery.ToolArgs,
 ) (*mastery.ToolOutcome, error) {
+	if refused, err := s.refuseDraft(ctx, tenantID, pathID, tools.ToolMasteryQuiz); refused != nil || err != nil {
+		return refused, err
+	}
 	return mastery.QuizTool(s.store(ctx, tenantID, pathID), args, mastery.ToolSource{
 		NewQuestionID: func() string { return strings.ReplaceAll(uuid.NewString(), "-", "") },
 		Randbelow:     rand.Intn,
@@ -63,25 +88,51 @@ func (s *masteryService) Pose(ctx context.Context, tenantID uint64, pathID strin
 
 // Grade is mastery_grade: the learner's answer to the open question — or the
 // one the call names — is ruled on, exactly where the stored key settles it
-// and by the judge otherwise.
+// and by the judge otherwise. models is how the judge reaches a model and is
+// asked of it, as the tutoring agent holds them.
 func (s *masteryService) Grade(ctx context.Context, tenantID uint64, pathID string,
-	args mastery.ToolArgs, modelID string,
+	args mastery.ToolArgs, models types.MasteryModels,
 ) (*mastery.ToolOutcome, error) {
-	return mastery.GradeTool(ctx, s.store(ctx, tenantID, pathID), args, s.judge(modelID))
+	if refused, err := s.refuseDraft(ctx, tenantID, pathID, tools.ToolMasteryGrade); refused != nil || err != nil {
+		return refused, err
+	}
+	return mastery.GradeTool(ctx, s.store(ctx, tenantID, pathID), args, s.judge(models))
 }
 
 // Assess is mastery_assess: the learner's explanation of a concept-type
 // objective goes to the judge, and a final verdict is recorded on its gate.
+// models is as for Grade.
 func (s *masteryService) Assess(ctx context.Context, tenantID uint64, pathID string,
-	args mastery.ToolArgs, modelID string,
+	args mastery.ToolArgs, models types.MasteryModels,
 ) (*mastery.ToolOutcome, error) {
-	return mastery.AssessTool(ctx, s.store(ctx, tenantID, pathID), args, s.judge(modelID))
+	if refused, err := s.refuseDraft(ctx, tenantID, pathID, tools.ToolMasteryAssess); refused != nil || err != nil {
+		return refused, err
+	}
+	return mastery.AssessTool(ctx, s.store(ctx, tenantID, pathID), args, s.judge(models))
+}
+
+// Repair is mastery_repair_question: an invalid question is voided, or its
+// answer key corrected and the stored reply judged again, so a bad question
+// stops counting against the learner. models is as for Grade.
+func (s *masteryService) Repair(ctx context.Context, tenantID uint64, pathID string,
+	args mastery.ToolArgs, models types.MasteryModels,
+) (*mastery.ToolOutcome, error) {
+	if refused, err := s.refuseDraft(ctx, tenantID, pathID, tools.ToolMasteryRepairQuestion); refused != nil || err != nil {
+		return refused, err
+	}
+	return mastery.RepairTool(ctx, s.store(ctx, tenantID, pathID), args, s.judge(models), mastery.ToolSource{
+		NewQuestionID: func() string { return strings.ReplaceAll(uuid.NewString(), "-", "") },
+	})
 }
 
 // Skip is mastery_skip_question: the open question is abandoned without an
 // attempt or mastery credit.
 func (s *masteryService) Skip(ctx context.Context, tenantID uint64, pathID string,
 ) (*mastery.ToolOutcome, error) {
+	refused, err := s.refuseDraft(ctx, tenantID, pathID, tools.ToolMasterySkipQuestion)
+	if refused != nil || err != nil {
+		return refused, err
+	}
 	return mastery.SkipTool(s.store(ctx, tenantID, pathID))
 }
 
@@ -90,33 +141,48 @@ func (s *masteryService) Skip(ctx context.Context, tenantID uint64, pathID strin
 func (s *masteryService) Defer(ctx context.Context, tenantID uint64, pathID string,
 	args mastery.ToolArgs,
 ) (*mastery.ToolOutcome, error) {
+	refused, err := s.refuseDraft(ctx, tenantID, pathID, tools.ToolMasteryDeferObjective)
+	if refused != nil || err != nil {
+		return refused, err
+	}
 	return mastery.DeferTool(s.store(ctx, tenantID, pathID), args)
 }
 
-// OpenTurn is what a turn on a mastery path opens with. The card the learner
-// answered is graded and the one they declined is dropped before the tutor
-// starts, so the card shows its verdict at once and the tutor's first status
-// read already sees the path without them. Both are best-effort: a card that
-// cannot be ruled on is told so and left as it was for the tutor to sort out,
-// and never sinks the turn. The session is on no path of the tenant when nil
-// is returned.
+// OpenTurn is what a turn on a mastery path opens with. What the learner asked
+// of a route's card — to start the route, or to have it designed again — is
+// done first. The card the learner answered is graded and the one they
+// declined is dropped before the tutor starts, so the card shows its verdict
+// at once and the tutor's first status read already sees the path without
+// them. Both are best-effort: a card that cannot be ruled on is told so and
+// left as it was for the tutor to sort out, and never sinks the turn. The
+// session is on no path of the tenant when nil is returned, unless it asked
+// something of a route: then what it is told is all the turn opens with.
+// models is how the turn's own calls reach their models, as the tutoring
+// agent holds them.
 func (s *masteryService) OpenTurn(ctx context.Context, tenantID uint64, sessionID, turnID string,
-	answer *types.MasteryCardAnswer, skip *types.MasteryCardSkip, modelID string,
+	answer *types.MasteryCardAnswer, skip *types.MasteryCardSkip, models types.MasteryModels,
+	action *types.MasteryPathAction,
 ) (*types.MasteryTurnOpening, error) {
 	binding, err := s.paths.GetSessionBinding(ctx, tenantID, sessionID)
 	if err != nil {
 		return nil, err
 	}
+	opening := &types.MasteryTurnOpening{}
+	if submitted := action.Normalize(); submitted != nil {
+		opening.Steps, opening.Seed = s.actOnRoute(ctx, tenantID, sessionID, turnID, binding, submitted, models)
+	}
 	if binding == nil {
-		return nil, nil
+		if len(opening.Steps) == 0 {
+			return nil, nil
+		}
+		return opening, nil
 	}
 	pathID := binding.PathID
-	opening := &types.MasteryTurnOpening{}
 	var grade map[string]any
 	stale, skipped := false, false
 	if submitted := answer.Normalize(); submitted != nil {
 		var ruled types.AgentSteps
-		grade, ruled = s.gradeCardAnswer(ctx, tenantID, pathID, sessionID, turnID, submitted, modelID)
+		grade, ruled = s.gradeCardAnswer(ctx, tenantID, pathID, sessionID, turnID, submitted, models)
 		stale = grade == nil && rejectedAs(ruled, staleCard)
 		opening.Steps = append(opening.Steps, ruled...)
 	}
@@ -129,16 +195,122 @@ func (s *masteryService) OpenTurn(ctx context.Context, tenantID uint64, sessionI
 	if err != nil {
 		return nil, err
 	}
-	opening.Seed = mastery.OpeningSeed(stale, skipped, grade)
+	if opening.Seed == "" {
+		opening.Seed = mastery.OpeningSeed(stale, skipped, grade)
+	}
 	return opening, nil
 }
 
+// masteryRouteCallID is the call a turn's route action is published under: one
+// per turn, whichever of the two tools it ran, as the tutor is never asked.
+func masteryRouteCallID(turnID string) string {
+	return types.MasteryToolCallIDPrefix + "route-" + turnID
+}
+
+// actOnRoute does what the learner asked of a route's card — started it,
+// asked to have it designed again, or to have the files it left out covered —
+// and says how the tutor is to go on. The outcome is published as the tool
+// result it is: the card the learner acted on shows it at once, and again
+// after a reload. A card of a route the session has left is told so rather
+// than acted on: what it shows is no longer what the conversation is on.
+// models is how a redesign reaches its model.
+func (s *masteryService) actOnRoute(ctx context.Context, tenantID uint64, sessionID, turnID string,
+	binding *types.MasteryPathSession, action *types.MasteryPathAction, models types.MasteryModels,
+) (types.AgentSteps, string) {
+	tool, args := masteryConfirmTool, mastery.ToolArgs{"action": action.Action}
+	switch action.Action {
+	case types.MasteryPathActionRedesign:
+		tool, args["restart"] = masteryDesignTool, true
+	case types.MasteryPathActionCover:
+		tool, args["must_cover"] = masteryDesignTool, action.Documents
+	}
+	if action.PathID != "" {
+		args["path_id"] = action.PathID
+	}
+	callID := masteryRouteCallID(turnID)
+	if binding == nil || binding.PathID != action.PathID {
+		return types.AgentSteps{rulingStep(callID, tool, args, tools.MasteryRouteFailure(mastery.DesignStaleRoute))},
+			mastery.ActionFailedSeed
+	}
+	if action.Action == types.MasteryPathActionStart {
+		path, err := s.ConfirmPath(ctx, tenantID, "", sessionID)
+		if err != nil {
+			logger.Warnf(ctx, "[Mastery] route could not be started, session %s path %s: %v",
+				sessionID, action.PathID, err)
+			return types.AgentSteps{rulingStep(callID, tool, args,
+				tools.MasteryRouteFailure(masteryConfirmFailureReason(err)))}, mastery.ActionFailedSeed
+		}
+		return types.AgentSteps{rulingStep(callID, tool, args,
+				tools.MasteryConfirmResult(mastery.ConfirmPayload(path.ID, path.Revision), nil))},
+			mastery.ConfirmSeed
+	}
+	if action.Action == types.MasteryPathActionCover {
+		return s.coverRoute(ctx, tenantID, sessionID, binding.PathID, callID, args, action.Documents, models)
+	}
+	design, err := s.DesignPath(ctx, tenantID, binding.UserID, sessionID,
+		types.MasteryDesignRequest{Restart: true, Models: models})
+	if err != nil {
+		logger.Warnf(ctx, "[Mastery] route could not be designed again, session %s path %s: %v",
+			sessionID, action.PathID, err)
+		return types.AgentSteps{rulingStep(callID, tool, args, tools.MasteryDesignFailure(err))},
+			mastery.ActionFailedSeed
+	}
+	return types.AgentSteps{rulingStep(callID, tool, args, tools.MasteryDesignResult(design))},
+		mastery.RedesignSeed
+}
+
+// coverRoute designs the route on the card again with the files it left out
+// in mind, as upstream's coverage notice asks a draft for them: no tutor is
+// asked, so the names are the card's own. Only a route awaiting confirmation
+// is covered; one being studied keeps its progress, and is designed beside
+// itself only when the learner asks for that.
+func (s *masteryService) coverRoute(ctx context.Context, tenantID uint64, sessionID, pathID, callID string,
+	args mastery.ToolArgs, documents []string, models types.MasteryModels,
+) (types.AgentSteps, string) {
+	failed := func(result *types.ToolResult) (types.AgentSteps, string) {
+		return types.AgentSteps{rulingStep(callID, masteryDesignTool, args, result)}, mastery.ActionFailedSeed
+	}
+	path, err := s.paths.GetPath(ctx, tenantID, pathID)
+	if err != nil {
+		logger.Warnf(ctx, "[Mastery] the files left out could not be covered, session %s path %s: %v",
+			sessionID, pathID, err)
+		return failed(tools.MasteryDesignFailure(err))
+	}
+	if path.Status != types.MasteryPathDraft {
+		logger.Warnf(ctx, "[Mastery] the files of a route being studied are not covered, session %s path %s",
+			sessionID, pathID)
+		return failed(tools.MasteryRouteFailure(mastery.RouteActionFailed))
+	}
+	design, err := s.DesignPath(ctx, tenantID, path.UserID, sessionID,
+		types.MasteryDesignRequest{MustCover: documents, Models: models})
+	if err != nil {
+		logger.Warnf(ctx, "[Mastery] the files left out could not be covered, session %s path %s: %v",
+			sessionID, pathID, err)
+		return failed(tools.MasteryDesignFailure(err))
+	}
+	return types.AgentSteps{rulingStep(callID, masteryDesignTool, args, tools.MasteryDesignResult(design))},
+		mastery.CoverSeed
+}
+
+// masteryConfirmFailureReason is which of the reasons a card knows a route
+// that could not be started is.
+func masteryConfirmFailureReason(err error) string {
+	switch {
+	case errors.Is(err, ErrMasteryPathNotFound):
+		return mastery.RouteGone
+	case errors.Is(err, ErrMasteryPathNoOutline):
+		return mastery.RouteNoOutline
+	}
+	return mastery.RouteActionFailed
+}
+
 // gradeCardAnswer rules on the answer the learner submitted on their card, by
-// the tool the tutor would call. The ruling is the mastery_grade payload, and
-// the step it is published as. A card that was already completed rejects the
-// reply rather than showing it an earlier attempt's verdict.
+// the tool the tutor would call. The reply is recorded on its question first.
+// The ruling is the mastery_grade payload, and the step it is published as. A
+// card that was already completed rejects the reply rather than showing it an
+// earlier attempt's verdict.
 func (s *masteryService) gradeCardAnswer(ctx context.Context, tenantID uint64, pathID,
-	sessionID, turnID string, answer *types.MasteryCardAnswer, modelID string,
+	sessionID, turnID string, answer *types.MasteryCardAnswer, models types.MasteryModels,
 ) (map[string]any, types.AgentSteps) {
 	args := mastery.ToolArgs{
 		"question_id": answer.QuestionID, "answer": answer.Text,
@@ -155,7 +327,8 @@ func (s *masteryService) gradeCardAnswer(ctx context.Context, tenantID uint64, p
 			Data:  map[string]any{masteryAnswerRejected: detail},
 		})}
 	}
-	outcome, err := s.Grade(ctx, tenantID, pathID, args, modelID)
+	s.commitCardAnswer(ctx, tenantID, pathID, sessionID, turnID, answer)
+	outcome, err := s.Grade(ctx, tenantID, pathID, args, models)
 	if err != nil {
 		logger.Warnf(ctx, "[Mastery] card answer could not be graded, path %s question %s: %v",
 			pathID, answer.QuestionID, err)
@@ -171,6 +344,26 @@ func (s *masteryService) gradeCardAnswer(ctx context.Context, tenantID uint64, p
 	return grade, types.AgentSteps{rulingStep(callID, masteryGradeTool, args, &types.ToolResult{
 		Success: true, Output: outcome.Content, Data: tools.MasteryToolData(masteryGradeTool, outcome.Metadata),
 	})}
+}
+
+// commitCardAnswer records the reply on its question before anything rules on
+// it. A question whose last ruling was not final still awaits an answer, and
+// the reply to it is the learner's revised attempt: stored first, the ruling
+// judges what they wrote now instead of the attempt it replaces, and the
+// tutor's first status read already reports it as answered. Best-effort: the
+// answer is also the message the learner sent, so a card that is stale or a
+// record that cannot be written is logged and the ruling goes on.
+func (s *masteryService) commitCardAnswer(ctx context.Context, tenantID uint64, pathID,
+	sessionID, turnID string, answer *types.MasteryCardAnswer,
+) {
+	err := s.paths.Mutate(ctx, tenantID, pathID, func(tx interfaces.MasteryPathTx) error {
+		_, err := mastery.RecordQuestionAnswer(tx, answer.Text, answer.QuestionID, sessionID, turnID)
+		return err
+	})
+	if err != nil {
+		logger.Warnf(ctx, "[Mastery] card answer could not be recorded, path %s question %s: %v",
+			pathID, answer.QuestionID, err)
+	}
 }
 
 // dropCardQuestion abandons the question the learner declined, and reports
@@ -278,6 +471,35 @@ func (s *masteryService) question(ctx context.Context, tenantID uint64, pathID,
 	return question
 }
 
+// StoredQuestions is the path record's copy of the questions, answer key
+// included: what a later turn replays a posed question from
+// (restoreMasteryKeys).
+func (s *masteryService) StoredQuestions(ctx context.Context, tenantID uint64, userID string,
+	ids []string,
+) (map[string]*mastery.PendingQuestion, error) {
+	interactions, err := s.paths.FindInteractions(ctx, tenantID, userID, ids)
+	if err != nil {
+		return nil, err
+	}
+	questions := make(map[string]*mastery.PendingQuestion, len(interactions))
+	twoPaths := map[string]bool{}
+	for _, interaction := range interactions {
+		if interaction == nil || interaction.Question == nil {
+			continue
+		}
+		if _, seen := questions[interaction.InteractionID]; seen {
+			twoPaths[interaction.InteractionID] = true
+			continue
+		}
+		questions[interaction.InteractionID] = interaction.Question
+	}
+	// Which of the learner's paths meant it is not this read's to know.
+	for id := range twoPaths {
+		delete(questions, id)
+	}
+	return questions, nil
+}
+
 // activeQuestionID is the id of the question the path holds open, "" when none.
 func (s *masteryService) activeQuestionID(ctx context.Context, tenantID uint64, pathID string,
 ) (string, error) {
@@ -292,19 +514,46 @@ func (s *masteryService) activeQuestionID(ctx context.Context, tenantID uint64, 
 }
 
 // identity names the path the way the learner knows it: its id, display name,
-// the goal in their own words, and the knowledge base it draws on.
+// the goal in their own words, and the materials its route was designed from.
 func (s *masteryService) identity(ctx context.Context, path *types.MasteryPath,
 ) mastery.StatusIdentity {
 	identity := mastery.StatusIdentity{
 		PathID: path.ID, PathName: path.Name, Goal: path.Goal,
-		Sources: []map[string]any{{
-			"id": path.KnowledgeBaseID, "kind": "knowledge_base", "available": false,
-		}},
+		Sources: []map[string]any{},
 	}
-	if kb, err := s.knowledgeBases.GetKnowledgeBaseByID(ctx, path.KnowledgeBaseID); err == nil && kb != nil {
-		identity.Sources = []map[string]any{{
-			"id": kb.ID, "kind": "knowledge_base", "label": kb.Name, "available": true,
-		}}
+	for _, source := range path.SourceList() {
+		identity.Sources = append(identity.Sources, s.sourceStatus(ctx, source))
 	}
 	return identity
+}
+
+// sourceStatus is one of a path's sources as a status read names it: by id and
+// kind, with the name the learner knows and whether it is still there to be
+// read. An upload is not: what it said is in the route. One that could not be
+// read when the route was designed stays unavailable, with why, until the
+// route is designed again: the route is not built from what it holds, whatever
+// it holds now — as upstream keeps a source unavailable from generation.
+func (s *masteryService) sourceStatus(ctx context.Context, source types.MasterySource,
+) map[string]any {
+	shown := map[string]any{
+		"id": source.ID, "kind": source.Kind, "label": source.Label, "available": false,
+	}
+	if source.Unavailable {
+		shown["unavailable_reason"] = source.UnavailableReason
+		return shown
+	}
+	switch source.Kind {
+	case types.MasterySourceKnowledgeBase:
+		if kb, err := s.knowledgeBases.GetKnowledgeBaseByID(ctx, source.ID); err == nil && kb != nil {
+			shown["id"], shown["label"], shown["available"] = kb.ID, kb.Name, true
+		}
+	case types.MasterySourceKnowledge:
+		if s.knowledge == nil {
+			break
+		}
+		if document, err := s.knowledge.GetKnowledgeByID(ctx, source.ID); err == nil && document != nil {
+			shown["label"], shown["available"] = documentTitle(document), true
+		}
+	}
+	return shown
 }

@@ -420,7 +420,7 @@ func (s *agentService) CreateAgentEngine(
 	engine.SetPageContext(s.resolvePageContextInfo(
 		ctx, config.PageContext, config.SearchTargets, kbInfos, config.OperationsAgentID != ""))
 	engine.SetAssistantName(config.AssistantName)
-	s.openMasteryTurn(ctx, engine, config, sessionID, assistantMessageID, chatModel)
+	s.openMasteryTurn(ctx, engine, config, sessionID, assistantMessageID, chatModel, eventBus)
 
 	// Non-vision chat models use the configured VLM to describe tool images.
 	// Vision chat models receive the original images after the tool replies.
@@ -1690,16 +1690,18 @@ func (s *agentService) registerTools(
 		case tools.ToolWikiDeletePage:
 			toolToRegister = tools.NewWikiDeletePageTool(s.wikiPageService, writableWikiKBIDs, wikiRoutes)
 
-		case tools.ToolMasteryStatus, tools.ToolMasteryQuiz, tools.ToolMasteryGrade, tools.ToolMasteryAssess,
-			tools.ToolMasterySkipQuestion, tools.ToolMasteryDeferObjective:
+		case tools.ToolMasteryDesignPath, tools.ToolMasteryConfirmPath,
+			tools.ToolMasteryStatus, tools.ToolMasteryQuiz, tools.ToolMasteryGrade, tools.ToolMasteryAssess,
+			tools.ToolMasterySkipQuestion, tools.ToolMasteryDeferObjective,
+			tools.ToolMasteryRepairQuestion:
 			// Each one finds the path from the session's own binding, and the
 			// tutor's model is the one that judges what a stored key cannot
-			// settle.
+			// settle and designs a route — unless the agent chose another.
 			if s.masteryService == nil {
 				logger.Warnf(ctx, "Mastery tool %s not registered: this build has no mastery service", toolName)
 				continue
 			}
-			toolToRegister = tools.NewMasteryTool(toolName, s.masteryService, chatModelID(chatModel))
+			toolToRegister = tools.NewMasteryTool(toolName, s.masteryService, masteryModelsOf(config, chatModel))
 
 		case tools.ToolShellExec, tools.ToolReadFile, tools.LegacyToolReadSkill, tools.LegacyToolExecuteSkillScript,
 			tools.ToolListSandboxFiles, tools.LegacyToolReadSandboxFile, tools.ToolWriteSandboxFile,

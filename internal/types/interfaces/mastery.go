@@ -12,6 +12,28 @@ import (
 // of work that did not hold its row lock. Nothing of that work was kept.
 var ErrMasteryPathRevision = errors.New("mastery path changed while it was being updated")
 
+// What designing a route refuses, and the tutor's tool and the REST handler
+// each report their own way: the first three are the learner's to put right,
+// the last two the workspace's.
+var (
+	// ErrMasterySourcesRequired is a design asked with nothing bound to design
+	// a route from.
+	ErrMasterySourcesRequired = errors.New("no material is bound to design a mastery path from")
+	// ErrMasterySourcesUnreadable is a design from uploads alone of which no
+	// text could be read.
+	ErrMasterySourcesUnreadable = errors.New("the uploaded material holds no text a route could be read from")
+	// ErrMasterySourceNotFound is a knowledge base or document a path cannot be
+	// built on. Another tenant's is reported the same way: whether it exists is
+	// not the caller's to learn.
+	ErrMasterySourceNotFound = errors.New("mastery path material is not found")
+	// ErrMasteryNoOutlineModel is a workspace with no chat model to design a
+	// route with.
+	ErrMasteryNoOutlineModel = errors.New("no chat model is available to design a learning route")
+	// ErrMasteryOutlineUnavailable is material no route could be designed for:
+	// the model was asked, and never answered a valid one.
+	ErrMasteryOutlineUnavailable = errors.New("no learning route could be designed from the material")
+)
+
 // MasteryPathTx is one unit of work over a mastery path, and the engine's
 // view of it: the path's aggregate and its question rows commit together or
 // not at all.
@@ -19,7 +41,8 @@ type MasteryPathTx interface {
 	// The question lifecycle runs on the engine's transaction.
 	mastery.InteractionTx
 	// Path is the path row as this unit of work sees it. A change to its
-	// name, goal or status is committed with everything else it changed.
+	// name, goal, status or materials is committed with everything else it
+	// changed.
 	Path() *types.MasteryPath
 }
 
@@ -48,6 +71,11 @@ type MasteryPathRepository interface {
 	) (*types.MasteryPathSession, error)
 	// UnbindSession detaches a session from its path, and reports whether it was bound.
 	UnbindSession(ctx context.Context, tenantID uint64, sessionID string) (bool, error)
+	// FindInteractions reads questions by id across one learner's paths, with
+	// their documents. Ids are the tutor's own per path, so one id can come
+	// back on more than one path; nothing is read for an empty id list.
+	FindInteractions(ctx context.Context, tenantID uint64, userID string, ids []string,
+	) ([]*mastery.Interaction, error)
 }
 
 // MasteryService is what the rest of WeKnora does with mastery paths: a
@@ -55,14 +83,31 @@ type MasteryPathRepository interface {
 // the tutor's tools and a chat turn run on a path. A path is its owner's:
 // whoever else asks for it is told it does not exist.
 type MasteryService interface {
-	// CreatePath starts a path as a draft: a goal, no outline, no progress.
+	// CreatePath starts a path as a draft on one knowledge base: a goal, no
+	// outline, no progress.
 	CreatePath(ctx context.Context, tenantID uint64, userID, knowledgeBaseID, name, goal string,
 	) (*types.MasteryPath, error)
 	// DraftPath builds a path on a knowledge base around a goal and returns
 	// the draft with its outline. The route is designed from what the base
-	// holds, read in the language of the request.
+	// holds, read in the language of the request. mustCover names documents a
+	// previous route left out, for this one to give a region to.
 	DraftPath(ctx context.Context, tenantID uint64, userID, knowledgeBaseID, name, goal string,
+		mustCover []string,
 	) (*types.MasteryPathDesign, error)
+	// DesignPath designs a route from the materials a turn bound to the
+	// conversation, for the session the turn is on, and returns the draft
+	// with its outline. A session on no path gets a new draft and is bound to
+	// it; one on a draft has its outline replaced by the revision; one on a
+	// path already being studied gets a new draft beside it, which the session
+	// moves to — the path studied keeps its progress. The route is designed
+	// in the language of the request, and by the models the request names: the
+	// tutoring agent's settings, else the workspace's utility model.
+	DesignPath(ctx context.Context, tenantID uint64, userID, sessionID string,
+		request types.MasteryDesignRequest,
+	) (*types.MasteryPathDesign, error)
+	// ConfirmPath makes the draft the session is bound to studiable. It is
+	// ErrMasteryPathNotFound when the session is on no path of the user's.
+	ConfirmPath(ctx context.Context, tenantID uint64, userID, sessionID string) (*types.MasteryPath, error)
 	// DescribePath reads one of the user's paths with its outline.
 	DescribePath(ctx context.Context, tenantID uint64, userID, pathID string) (*types.MasteryPathView, error)
 	// DescribePaths reads the user's paths with their outlines, newest first.
@@ -76,14 +121,18 @@ type MasteryService interface {
 	// ArchivePath stops a path posing questions; its progress stays.
 	ArchivePath(ctx context.Context, tenantID uint64, userID, pathID string) (*types.MasteryPath, error)
 	// StartSession opens a chat session on an active path, the tutor and the
-	// path's knowledge base selected, and binds it to the path.
+	// path's material selected, and binds it to the path.
 	StartSession(ctx context.Context, tenantID uint64, userID, pathID string) (*types.Session, error)
 	// SessionPath is the path a chat session of the tenant is bound to: nil
 	// when it is on no path.
 	SessionPath(ctx context.Context, tenantID uint64, sessionID string) (*types.MasteryPathSession, error)
-	// SessionKnowledgeBase is the knowledge base of the path a chat session is
-	// bound to, "" when the session is on no path or the path is gone.
-	SessionKnowledgeBase(ctx context.Context, tenantID uint64, sessionID string) (string, error)
+	// SessionSources is what a turn on the path's session is scoped to when
+	// the request names no source of its own: the path's knowledge bases and
+	// documents. bound is false when the session is on no path, or the path
+	// is gone; true for a route designed from uploads alone, whose scope is
+	// empty.
+	SessionSources(ctx context.Context, tenantID uint64, sessionID string,
+	) (scope types.MasteryScope, bound bool, err error)
 	// UnbindSession detaches a chat session from its path, and reports whether
 	// it was bound.
 	UnbindSession(ctx context.Context, tenantID uint64, sessionID string) (bool, error)
@@ -104,14 +153,24 @@ type MasteryService interface {
 	) (*mastery.ToolOutcome, error)
 	// Grade is mastery_grade: the learner's answer to the open question — or
 	// the one the call names — is ruled on, exactly where the stored key
-	// settles it and by the judge otherwise. modelID is the chat model that
-	// judges; empty is the workspace's utility model.
-	Grade(ctx context.Context, tenantID uint64, pathID string, args mastery.ToolArgs, modelID string,
+	// settles it and by the judge otherwise. models is how the judge reaches a
+	// model and is asked of it: the tutoring agent's settings, else the
+	// workspace's utility model.
+	Grade(ctx context.Context, tenantID uint64, pathID string, args mastery.ToolArgs,
+		models types.MasteryModels,
 	) (*mastery.ToolOutcome, error)
 	// Assess is mastery_assess: the learner's explanation of a concept-type
 	// objective goes to the judge, and a final verdict is recorded on its
-	// gate.
-	Assess(ctx context.Context, tenantID uint64, pathID string, args mastery.ToolArgs, modelID string,
+	// gate. models is as for Grade.
+	Assess(ctx context.Context, tenantID uint64, pathID string, args mastery.ToolArgs,
+		models types.MasteryModels,
+	) (*mastery.ToolOutcome, error)
+	// Repair is mastery_repair_question: an invalid question is voided — out
+	// of mastery, the error records and review — or its answer key is corrected
+	// and the stored reply judged again, so only a final verdict is saved.
+	// models is as for Grade.
+	Repair(ctx context.Context, tenantID uint64, pathID string, args mastery.ToolArgs,
+		models types.MasteryModels,
 	) (*mastery.ToolOutcome, error)
 	// Skip is mastery_skip_question: the open question is abandoned without an
 	// attempt or mastery credit.
@@ -121,12 +180,29 @@ type MasteryService interface {
 	Defer(ctx context.Context, tenantID uint64, pathID string, args mastery.ToolArgs,
 	) (*mastery.ToolOutcome, error)
 	// OpenTurn is what a turn on a mastery path opens with: the status as the
-	// turn reads it, and the engine's rulings on the card the learner answered
-	// or declined, made before the tutor is asked anything. nil when the
-	// session is on no path of the tenant.
+	// turn reads it, the engine's rulings on the card the learner answered or
+	// declined, and what the learner asked of a route's card — started, or
+	// designed again — all made before the tutor is asked anything. nil when
+	// the session is on no path of the tenant and asked nothing of a route.
+	// models is how the turn's side calls reach their models, as for Grade.
 	OpenTurn(ctx context.Context, tenantID uint64, sessionID, turnID string,
-		answer *types.MasteryCardAnswer, skip *types.MasteryCardSkip, modelID string,
+		answer *types.MasteryCardAnswer, skip *types.MasteryCardSkip, models types.MasteryModels,
+		action *types.MasteryPathAction,
 	) (*types.MasteryTurnOpening, error)
+	// HoldTurnPath takes the turn's lease on the path its session is bound to,
+	// for as long as the turn runs: a second conversation's turn on the same
+	// path is refused with an error wrapping the service's ErrMasteryPathBusy
+	// rather than let two tutors change one learner's progress at once. The
+	// returned function releases the lease; it is nil, with no error, for a
+	// session on no path. A turn that can change nothing on a path need not
+	// ask.
+	HoldTurnPath(ctx context.Context, tenantID uint64, sessionID, turnID string) (func(), error)
+	// StoredQuestions is the questions of those ids as the learner's paths hold
+	// them, by id, answer key included: what a later turn replays a posed
+	// question from. An id that names questions on more than one path is left
+	// out rather than guessed at.
+	StoredQuestions(ctx context.Context, tenantID uint64, userID string, ids []string,
+	) (map[string]*mastery.PendingQuestion, error)
 	// Now is the clock the engine's timestamps come from.
 	Now() float64
 }

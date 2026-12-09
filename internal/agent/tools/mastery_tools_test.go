@@ -32,7 +32,15 @@ type fakeMasteryService struct {
 	path   string
 	args   mastery.ToolArgs
 	status mastery.StatusOptions
-	model  string
+	// models is how the tools handed a side call its models.
+	models types.MasteryModels
+
+	design    *types.MasteryPathDesign
+	confirmed *types.MasteryPath
+	session   string
+	request   types.MasteryDesignRequest
+	// statusErr fails the status read alone.
+	statusErr error
 }
 
 func newFakeMasteryService() *fakeMasteryService {
@@ -61,6 +69,9 @@ func (f *fakeMasteryService) Status(_ context.Context, tenantID uint64, pathID s
 ) (*mastery.ToolOutcome, error) {
 	f.saw(ToolMasteryStatus, tenantID, pathID)
 	f.status = options
+	if f.statusErr != nil {
+		return nil, f.statusErr
+	}
 	return f.outcome, f.err
 }
 
@@ -73,18 +84,18 @@ func (f *fakeMasteryService) Pose(_ context.Context, tenantID uint64, pathID str
 }
 
 func (f *fakeMasteryService) Grade(_ context.Context, tenantID uint64, pathID string,
-	args mastery.ToolArgs, modelID string,
+	args mastery.ToolArgs, models types.MasteryModels,
 ) (*mastery.ToolOutcome, error) {
 	f.saw(ToolMasteryGrade, tenantID, pathID)
-	f.args, f.model = args, modelID
+	f.args, f.models = args, models
 	return f.outcome, f.err
 }
 
 func (f *fakeMasteryService) Assess(_ context.Context, tenantID uint64, pathID string,
-	args mastery.ToolArgs, modelID string,
+	args mastery.ToolArgs, models types.MasteryModels,
 ) (*mastery.ToolOutcome, error) {
 	f.saw(ToolMasteryAssess, tenantID, pathID)
-	f.args, f.model = args, modelID
+	f.args, f.models = args, models
 	return f.outcome, f.err
 }
 
@@ -100,6 +111,29 @@ func (f *fakeMasteryService) Defer(_ context.Context, tenantID uint64, pathID st
 	f.saw(ToolMasteryDeferObjective, tenantID, pathID)
 	f.args = args
 	return f.outcome, f.err
+}
+
+func (f *fakeMasteryService) Repair(_ context.Context, tenantID uint64, pathID string,
+	args mastery.ToolArgs, models types.MasteryModels,
+) (*mastery.ToolOutcome, error) {
+	f.saw(ToolMasteryRepairQuestion, tenantID, pathID)
+	f.args, f.models = args, models
+	return f.outcome, f.err
+}
+
+func (f *fakeMasteryService) DesignPath(_ context.Context, tenantID uint64, _, sessionID string,
+	request types.MasteryDesignRequest,
+) (*types.MasteryPathDesign, error) {
+	f.saw(ToolMasteryDesignPath, tenantID, "")
+	f.session, f.request = sessionID, request
+	return f.design, f.err
+}
+
+func (f *fakeMasteryService) ConfirmPath(_ context.Context, tenantID uint64, _, sessionID string,
+) (*types.MasteryPath, error) {
+	f.saw(ToolMasteryConfirmPath, tenantID, "")
+	f.session = sessionID
+	return f.confirmed, f.err
 }
 
 // masteryTurn is the context a mastery tool runs in: the tenant's request, and
@@ -120,7 +154,7 @@ func masteryTurn(sessionID, turnID, query string, tenantID uint64) context.Conte
 // of a question's fields.
 func TestMasteryToolsOfferWhatThisBuildMounts(t *testing.T) {
 	for _, name := range masteryTools {
-		tool := NewMasteryTool(name, nil, "")
+		tool := NewMasteryTool(name, nil, types.MasteryModels{})
 		require.NotNil(t, tool, name)
 		require.Equal(t, name, tool.Name())
 		require.NotEmpty(t, tool.Description())
@@ -149,30 +183,87 @@ func TestMasteryToolsOfferWhatThisBuildMounts(t *testing.T) {
 				"replacement_request", "resume_question_id",
 			}, keys)
 		}
+		if name == ToolMasteryRepairQuestion {
+			// What a repair cannot go without; which question, and the key
+			// for a correction, the engine's own contract asks for.
+			require.ElementsMatch(t, []string{"action", "reason"}, schema.Required)
+			action, _ := schema.Properties["action"].(map[string]any)
+			require.Equal(t, []any{"void", "correct"}, action["enum"])
+		}
 	}
 
-	quiz := NewMasteryTool(ToolMasteryQuiz, nil, "").Description()
+	quiz := NewMasteryTool(ToolMasteryQuiz, nil, types.MasteryModels{}).Description()
 	require.Contains(t, quiz, "THE TURN ENDS HERE")
 	require.Contains(t, quiz, "sent from the card, the engine grades it as that turn begins")
 	require.Contains(t, quiz, "written as an ordinary message, you grade it with mastery_grade")
 	require.Contains(t, quiz, "their qualitative gate still requires the learner's own explanation")
-	status := NewMasteryTool(ToolMasteryStatus, nil, "").Description()
+	status := NewMasteryTool(ToolMasteryStatus, nil, types.MasteryModels{}).Description()
 	require.Contains(t, status, "Use the current-turn status snapshot when supplied; otherwise call this FIRST")
-	require.Contains(t, NewMasteryTool(ToolMasterySkipQuestion, nil, "").Description(),
+	require.Contains(t, NewMasteryTool(ToolMasterySkipQuestion, nil, types.MasteryModels{}).Description(),
 		"if mastery_status reports an answered interaction, retry mastery_grade first")
+	require.Contains(t, NewMasteryTool(ToolMasteryRepairQuestion, nil, types.MasteryModels{}).Description(),
+		"do not keep quizzing the same objective on a known-wrong key")
 
 	require.False(t, IsMasteryTool(ToolAskUser))
-	require.Nil(t, NewMasteryTool("mastery_build", nil, ""), "no tool this build does not mount")
+	require.Nil(t, NewMasteryTool("mastery_build", nil, types.MasteryModels{}), "no tool this build does not mount")
 }
 
-// Three of the tools draw a card, and say so the way every other tool names
+// A repair is checked the way its contract reads it: an action and a reason it
+// cannot go without, and which actions there are, while which question, and
+// the key of a correction, are the engine's own contract to ask for, in its
+// own words. The learner's message is not handed to it: the tutor says what is
+// being repaired and why.
+func TestMasteryRepairValidatesWhatItsContractRequires(t *testing.T) {
+	cases := []struct {
+		name, args, refused string
+	}{
+		{"no arguments", `{}`, "required parameter 'action' is missing"},
+		{"a reason alone", `{"reason":"the key is wrong"}`, "required parameter 'action' is missing"},
+		{"an action alone", `{"action":"void"}`, "required parameter 'reason' is missing"},
+		{"an action there is no taking", `{"action":"forget","reason":"x"}`,
+			"parameter 'action' must be one of [void, correct]"},
+	}
+	for _, tc := range cases {
+		fake := newFakeMasteryService()
+		registry := NewToolRegistry()
+		registry.RegisterTool(NewMasteryTool(ToolMasteryRepairQuestion, fake, types.MasteryModels{}))
+		result, err := registry.ExecuteTool(masteryTurn("session-1", "turn-1", "", 7),
+			ToolMasteryRepairQuestion, json.RawMessage(tc.args))
+		require.NoError(t, err, tc.name)
+		require.False(t, result.Success, tc.name)
+		require.Contains(t, result.Error, tc.refused, tc.name)
+		require.Empty(t, fake.calls, "%s: nothing is read for a refused call", tc.name)
+	}
+
+	fake := newFakeMasteryService()
+	registry := NewToolRegistry()
+	registry.RegisterTool(NewMasteryTool(ToolMasteryRepairQuestion, fake,
+		types.MasteryModels{Chat: "model-tutor"}))
+	result, err := registry.ExecuteTool(masteryTurn("session-1", "turn-1", "the key is wrong", 7),
+		ToolMasteryRepairQuestion, json.RawMessage(
+			`{"action":"correct","reason":"  the key is wrong  ","question_id":" q-1 ","expected_answer":"five"}`))
+	require.NoError(t, err)
+	require.True(t, result.Success, result.Error)
+	require.Equal(t, []string{"session:session-1", ToolMasteryRepairQuestion}, fake.calls)
+	require.Equal(t, mastery.ToolArgs{
+		"action": "correct", "reason": "  the key is wrong  ", "question_id": " q-1 ",
+		"expected_answer": "five", "_session_id": "session-1", "_turn_id": "turn-1",
+	}, fake.args)
+	require.Equal(t, "model-tutor", fake.models.Chat, "the tutor's model judges the corrected key")
+}
+
+// Four of the tools draw a card, and say so the way every other tool names
 // its card: in the result's data. The engine's own rulings go through the
 // same function, so a card reads one shape whoever produced it.
 func TestMasteryToolDataNamesTheCard(t *testing.T) {
 	require.Equal(t, "mastery_question", MasteryDisplayType(ToolMasteryQuiz))
 	require.Equal(t, "mastery_grade", MasteryDisplayType(ToolMasteryGrade))
 	require.Equal(t, "mastery_status", MasteryDisplayType(ToolMasteryStatus))
-	for _, name := range []string{ToolMasteryAssess, ToolMasterySkipQuestion, ToolMasteryDeferObjective, ToolAskUser} {
+	require.Equal(t, "mastery_route", MasteryDisplayType(ToolMasteryDesignPath))
+	for _, name := range []string{
+		ToolMasteryConfirmPath, ToolMasteryAssess, ToolMasterySkipQuestion, ToolMasteryDeferObjective,
+		ToolMasteryRepairQuestion, ToolAskUser,
+	} {
 		require.Empty(t, MasteryDisplayType(name), name)
 	}
 
@@ -187,13 +278,17 @@ func TestMasteryToolDataNamesTheCard(t *testing.T) {
 	require.Equal(t, map[string]any{"mastery_quiz": "payload"}, source)
 }
 
-// Every tool acts on the path the session is bound to, within the tenant of
-// the request, and returns what the engine reported: its text for the model,
-// and — for the tools a card is drawn from — the payload.
+// The tools that act on the path the session is bound to do so within the
+// tenant of the request, and return what the engine reported: its text for the
+// model, and — for the tools a card is drawn from — the payload. The two that
+// make a route are in TestMasteryRouteTools.
 func TestMasteryToolActsOnTheSessionPath(t *testing.T) {
 	for _, name := range masteryTools {
+		if name == ToolMasteryDesignPath || name == ToolMasteryConfirmPath {
+			continue
+		}
 		fake := newFakeMasteryService()
-		tool := NewMasteryTool(name, fake, "model-tutor")
+		tool := NewMasteryTool(name, fake, types.MasteryModels{Chat: "model-tutor"})
 		result, err := tool.Execute(masteryTurn("session-1", "turn-1", "B", 7), json.RawMessage(`{}`))
 		require.NoError(t, err, name)
 		require.True(t, result.Success, name)
@@ -209,8 +304,8 @@ func TestMasteryToolActsOnTheSessionPath(t *testing.T) {
 		require.Equal(t, uint64(7), fake.tenant, name)
 		require.Equal(t, "path-1", fake.path, name)
 		switch name {
-		case ToolMasteryGrade, ToolMasteryAssess:
-			require.Equal(t, "model-tutor", fake.model, "the tutor's model judges: %s", name)
+		case ToolMasteryGrade, ToolMasteryAssess, ToolMasteryRepairQuestion:
+			require.Equal(t, "model-tutor", fake.models.Chat, "the tutor's model judges: %s", name)
 		case ToolMasteryStatus:
 			// A tool call reads the whole map; only the turn's snapshot is a
 			// working brief.
@@ -221,7 +316,7 @@ func TestMasteryToolActsOnTheSessionPath(t *testing.T) {
 	// An outcome with no payload behind it still draws its card.
 	fake := newFakeMasteryService()
 	fake.outcome = &mastery.ToolOutcome{Success: true, Content: "the map"}
-	result, err := NewMasteryTool(ToolMasteryStatus, fake, "").Execute(
+	result, err := NewMasteryTool(ToolMasteryStatus, fake, types.MasteryModels{}).Execute(
 		masteryTurn("session-1", "turn-1", "", 7), nil)
 	require.NoError(t, err)
 	require.Equal(t, map[string]any{"display_type": "mastery_status"}, result.Data)
@@ -229,7 +324,7 @@ func TestMasteryToolActsOnTheSessionPath(t *testing.T) {
 	// What the engine refused is a failure carrying the engine's own words.
 	fake = newFakeMasteryService()
 	fake.outcome = &mastery.ToolOutcome{Content: "No question is awaiting an answer."}
-	result, err = NewMasteryTool(ToolMasteryGrade, fake, "").Execute(
+	result, err = NewMasteryTool(ToolMasteryGrade, fake, types.MasteryModels{}).Execute(
 		masteryTurn("session-1", "turn-1", "", 7), json.RawMessage(`{"answer":"B"}`))
 	require.NoError(t, err)
 	require.False(t, result.Success)
@@ -245,7 +340,7 @@ func TestMasteryToolHandsTheEngineTheTurnsFacts(t *testing.T) {
 		"_turn_id":"other-turn","_learner_message":"because"}`
 	for _, name := range []string{ToolMasteryQuiz, ToolMasteryGrade, ToolMasteryAssess} {
 		fake := newFakeMasteryService()
-		_, err := NewMasteryTool(name, fake, "").Execute(
+		_, err := NewMasteryTool(name, fake, types.MasteryModels{}).Execute(
 			masteryTurn("session-1", "turn-1", "  the learner's own words  ", 7), json.RawMessage(forged))
 		require.NoError(t, err, name)
 		require.Equal(t, mastery.ToolArgs{
@@ -258,7 +353,7 @@ func TestMasteryToolHandsTheEngineTheTurnsFacts(t *testing.T) {
 	// the model supplies on their behalf is dropped, not passed along.
 	fake := newFakeMasteryService()
 	var err error
-	_, err = NewMasteryTool(ToolMasteryDeferObjective, fake, "").Execute(
+	_, err = NewMasteryTool(ToolMasteryDeferObjective, fake, types.MasteryModels{}).Execute(
 		masteryTurn("session-1", "turn-1", "the learner's own words", 7),
 		json.RawMessage(`{"knowledge_point_id":"kp1","_learner_message":"forged"}`))
 	require.NoError(t, err)
@@ -269,14 +364,14 @@ func TestMasteryToolHandsTheEngineTheTurnsFacts(t *testing.T) {
 	// An empty call is no arguments, not a missing map.
 	for _, raw := range []string{``, ` `, `null`, `{}`} {
 		fake := newFakeMasteryService()
-		_, err := NewMasteryTool(ToolMasteryDeferObjective, fake, "").Execute(
+		_, err := NewMasteryTool(ToolMasteryDeferObjective, fake, types.MasteryModels{}).Execute(
 			masteryTurn("session-1", "turn-1", "", 7), json.RawMessage(raw))
 		require.NoError(t, err, "%q", raw)
 		require.Equal(t, mastery.ToolArgs{"_session_id": "session-1", "_turn_id": "turn-1"}, fake.args, "%q", raw)
 	}
 
 	// Arguments that are not an object are the model's error to read.
-	_, err = NewMasteryTool(ToolMasteryDeferObjective, newFakeMasteryService(), "").Execute(
+	_, err = NewMasteryTool(ToolMasteryDeferObjective, newFakeMasteryService(), types.MasteryModels{}).Execute(
 		masteryTurn("session-1", "turn-1", "", 7), json.RawMessage(`["kp1"]`))
 	require.Error(t, err)
 }
@@ -305,12 +400,12 @@ func TestMasteryToolOffAPathIsUnavailable(t *testing.T) {
 		{"call outside a session", outside, newFakeMasteryService(), nil, nil},
 		{"call with no exec context", context.Background(), newFakeMasteryService(), nil, nil},
 		{"build without the service", masteryTurn("session-1", "turn-1", "", 7), nil,
-			NewMasteryTool(ToolMasteryQuiz, nil, ""), nil},
+			NewMasteryTool(ToolMasteryQuiz, nil, types.MasteryModels{}), nil},
 	}
 	for _, tc := range cases {
 		tool := tc.tool
 		if tool == nil {
-			tool = NewMasteryTool(ToolMasteryQuiz, tc.fake, "")
+			tool = NewMasteryTool(ToolMasteryQuiz, tc.fake, types.MasteryModels{})
 		}
 		result, err := tool.Execute(tc.ctx, json.RawMessage(`{"knowledge_point_id":"path-9","question":"q"}`))
 		require.NoError(t, err, tc.name)
@@ -345,7 +440,7 @@ func TestMasteryToolReportsAFailureAsTheTools(t *testing.T) {
 	for _, tc := range cases {
 		fake := newFakeMasteryService()
 		tc.fail(fake)
-		result, err := NewMasteryTool(ToolMasteryStatus, fake, "").Execute(
+		result, err := NewMasteryTool(ToolMasteryStatus, fake, types.MasteryModels{}).Execute(
 			masteryTurn("session-1", "turn-1", "", 7), nil)
 		require.Error(t, err, tc.name)
 		require.ErrorContains(t, err, ToolMasteryStatus+": ", tc.name)
@@ -357,34 +452,52 @@ func TestMasteryToolReportsAFailureAsTheTools(t *testing.T) {
 // The quiz's call is checked the way its contract reads it. Strings have to be
 // strings; what is required, which labels are allowed and what a difficulty
 // is worth, the engine's own contract decides — a mislabelled difficulty is
-// dropped there rather than costing the call a retry — and options must be
-// the array of {label, body} objects the contract takes, including one a model
-// sent as JSON text, which the registry unwraps first.
+// dropped there rather than costing the call a retry — and options are read by
+// the engine's own reader, in every shape it takes (DeepTutor's
+// _read_choice_options). The registry's cast alone would lose two of them: a
+// list the model sent as text, and an object it sent as text, which the cast
+// turns into one string inside an array.
 func TestMasteryQuizValidatesWhatTheContractDoesNotRead(t *testing.T) {
-	options := `[{"body":"x","label":"A"},{"body":"y","label":"B"}]`
+	const objects = `[{"body":"x","label":"A"},{"body":"y","label":"B"}]`
 	cases := []struct {
 		name    string
 		args    string
 		reached bool
 		refused string
+		// options is what the engine is handed, for the shapes read into one.
+		options string
+		// question is what the engine is handed for the question.
+		question string
 	}{
-		{"options as objects", `{"options":` + options + `}`, true, ""},
-		{"options as JSON text", `{"options":"[{\"label\":\"A\",\"body\":\"x\"},{\"label\":\"B\",\"body\":\"y\"}]"}`, true, ""},
-		{"options as a plain string", `{"options":"A: x"}`, false, "parameter 'options' must be an array"},
-		{"options as bare strings", `{"options":["A: x","B: y"]}`, false, "parameter 'options' must be an array"},
-		{"an option without its body", `{"options":[{"label":"A"}]}`, false, "parameter 'options' must be an array"},
-		{"a mislabelled difficulty", `{"difficulty":"brutal"}`, true, ""},
-		{"a question_type the contract refuses", `{"question_type":"essay"}`, true, ""},
-		{"no question fields", `{}`, true, ""},
+		{"options as objects", `{"options":` + objects + `}`, true, "", objects, ""},
+		{"options as JSON text",
+			`{"options":"[{\"label\":\"A\",\"body\":\"x\"},{\"label\":\"B\",\"body\":\"y\"}]"}`, true, "", objects, ""},
+		{"options as an object sent as JSON text", `{"options":"{\"A\":\"x\",\"B\":\"y\"}"}`, true, "",
+			`{"A":"x","B":"y"}`, ""},
+		{"options as a label-to-body object", `{"options":{"A":"x","B":"y"}}`, true, "",
+			`{"A":"x","B":"y"}`, ""},
+		{"options as description-keyed objects",
+			`{"options":[{"label":"A","description":"x"},{"key":"B","text":"y"}]}`, true, "",
+			`[{"label":"A","description":"x"},{"key":"B","text":"y"}]`, ""},
+		{"options as bare strings", `{"options":["A: x","B: y"]}`, true, "", `["A: x","B: y"]`, ""},
+		{"an option without its body", `{"options":[{"label":"A"}]}`, true, "", `[{"label":"A"}]`, ""},
+		{"options as a plain string", `{"options":"A: x"}`, false,
+			"mastery_quiz.options must be an array, not a string", "", ""},
+		{"options as a number", `{"options":3}`, false,
+			"mastery_quiz.options must be an array of non-empty strings.", "", ""},
+		{"a mislabelled difficulty", `{"difficulty":"brutal"}`, true, "", "", ""},
+		{"a question_type the contract refuses", `{"question_type":"essay"}`, true, "", "", ""},
+		{"no question fields", `{}`, true, "", "", ""},
 		{"an action there is no taking", `{"pending_action":"delete"}`, false,
-			"parameter 'pending_action' must be one of [retain, replace, resume]"},
-		{"a number for a question", `{"question":42}`, true, ""},
-		{"an object for a question", `{"question":{"stem":"q"}}`, false, "parameter 'question' should be type 'string'"},
+			"parameter 'pending_action' must be one of [retain, replace, resume]", "", ""},
+		{"a number for a question", `{"question":42}`, true, "", "", "42"},
+		{"an object for a question", `{"question":{"stem":"q"}}`, false,
+			"parameter 'question' should be type 'string'", "", ""},
 	}
 	for _, tc := range cases {
 		fake := newFakeMasteryService()
 		registry := NewToolRegistry()
-		registry.RegisterTool(NewMasteryTool(ToolMasteryQuiz, fake, ""))
+		registry.RegisterTool(NewMasteryTool(ToolMasteryQuiz, fake, types.MasteryModels{}))
 		result, err := registry.ExecuteTool(masteryTurn("session-1", "turn-1", "", 7), ToolMasteryQuiz,
 			json.RawMessage(tc.args))
 		require.NoError(t, err, tc.name)
@@ -396,20 +509,20 @@ func TestMasteryQuizValidatesWhatTheContractDoesNotRead(t *testing.T) {
 		}
 		require.True(t, result.Success, "%s: %s", tc.name, result.Error)
 		require.Equal(t, []string{"session:session-1", ToolMasteryQuiz}, fake.calls, tc.name)
-		switch tc.name {
-		case "options as objects", "options as JSON text":
+		if tc.options != "" {
 			got, err := json.Marshal(fake.args["options"])
 			require.NoError(t, err)
-			require.JSONEq(t, options, string(got), tc.name)
-		case "a number for a question":
-			require.Equal(t, "42", fake.args["question"], "a number reaches the contract as its literal")
+			require.JSONEq(t, tc.options, string(got), tc.name)
+		}
+		if tc.question != "" {
+			require.Equal(t, tc.question, fake.args["question"], "a number reaches the contract as its literal")
 		}
 	}
 
 	// The other tools take their types from the registry's own check.
 	registry := NewToolRegistry()
 	fake := newFakeMasteryService()
-	registry.RegisterTool(NewMasteryTool(ToolMasteryAssess, fake, ""))
+	registry.RegisterTool(NewMasteryTool(ToolMasteryAssess, fake, types.MasteryModels{}))
 	result, err := registry.ExecuteTool(masteryTurn("session-1", "turn-1", "why", 7), ToolMasteryAssess,
 		json.RawMessage(`{}`))
 	require.NoError(t, err)
@@ -425,10 +538,9 @@ func TestMasteryQuizValidatesWhatTheContractDoesNotRead(t *testing.T) {
 	require.Equal(t, "why", fake.args["_learner_message"], "the explanation graded is the learner's own")
 }
 
-// What history keeps of a mastery card is what the next turn's tutor needs to
-// know happened. The payloads and the guidance that came with them are not:
-// the question is in the call's own arguments, and the path's state is stated
-// afresh by the next turn's snapshot.
+// The learner's timeline keeps one line of a mastery card: what happened, not
+// the payload or the guidance that came with it. The payload stays beside that
+// line, and is what the tutor's history reads.
 func TestMasteryHistoryKeepsWhatHappened(t *testing.T) {
 	summary := "Mastery question q1 is on the learner's card (objective: Interest rates), " +
 		"attempt 2 at the objective."
@@ -472,7 +584,7 @@ func TestMasteryHistoryKeepsWhatHappened(t *testing.T) {
 		compactToolSummary(false, mastery.NoPathMessage, nil))
 
 	// A stored step loses the answer key with the rest of the call, keeps the
-	// card a reload renders, and reads in history as what happened.
+	// card a reload renders, and shows the one line on the learner's timeline.
 	stored := SanitizeAgentStepsForStorage([]types.AgentStep{{
 		ToolCalls: []types.ToolCall{{
 			ID: "call-1", Name: ToolMasteryQuiz,
@@ -487,5 +599,72 @@ func TestMasteryHistoryKeepsWhatHappened(t *testing.T) {
 	require.Nil(t, stored.Args["expected_answer"])
 	require.Equal(t, summary, stored.Result.Output)
 	require.Equal(t, "mastery_question", stored.Result.Data["display_type"])
-	require.Equal(t, summary, CompactToolOutputForHistory(ToolMasteryQuiz, stored.Result))
+	// The tutor's history reads the card itself.
+	require.JSONEq(t, `{"question_id":"q1","prompt":"Which rate applies?","attempt":2,`+
+		`"objective":{"id":"kp1","name":"Interest rates"}}`,
+		CompactToolOutputForHistory(ToolMasteryQuiz, stored.Result))
+}
+
+// A later turn reads what a mastery call said, not only that it happened: the
+// feedback a ruling gave and the answer it ruled on, the path as the last
+// status read showed it. It is the payload the model was handed when the call
+// ran, rebuilt from what storage kept — so a step stored before this read the
+// same way as one stored now.
+func TestMasteryHistoryReadsThePayloads(t *testing.T) {
+	status := map[string]any{"status": "active", "map": map[string]any{
+		"modules": []any{map[string]any{"id": "m1", "name": "Foundations"}},
+	}}
+	ruling := map[string]any{
+		"is_correct": false, "mastery": 0.4, "threshold": 0.8, "gate": "memory",
+		"instruction": "Say what this attempt tells you, then keep going.",
+		"result": map[string]any{
+			"question_id": "q1", "result": "incorrect", "learner_answer": "12%",
+			"feedback":     "The rate applies to the whole sum, not to one column.",
+			"correct_body": "12.5%", "explanation": "0.125 of the total.",
+		},
+	}
+	designed := map[string]any{"status": "draft", "path_id": "path-1", "module_count": 3}
+	card := map[string]any{"question_id": "q1", "prompt": "Which rate applies?"}
+	steps := SanitizeAgentStepsForStorage([]types.AgentStep{{ToolCalls: []types.ToolCall{
+		{ID: "call-1", Name: ToolMasteryStatus, Result: &types.ToolResult{
+			Success: true, Output: masteryJSON(status),
+			Data: MasteryToolData(ToolMasteryStatus, map[string]any{ToolMasteryStatus: status}),
+		}},
+		{ID: "call-2", Name: ToolMasteryQuiz, Result: &types.ToolResult{
+			Success: true, Output: "The question is on the learner's answer card and this turn ends here.",
+			Data: MasteryToolData(ToolMasteryQuiz, map[string]any{mastery.QuestionCardKey: card}),
+		}},
+		{ID: "call-3", Name: ToolMasteryGrade, Result: &types.ToolResult{
+			Success: true, Output: masteryJSON(ruling),
+			Data: MasteryToolData(ToolMasteryGrade, map[string]any{ToolMasteryGrade: ruling}),
+		}},
+		{ID: "call-4", Name: ToolMasteryDesignPath, Result: &types.ToolResult{
+			Success: true, Data: MasteryToolData(ToolMasteryDesignPath, map[string]any{masteryDesignKey: designed}),
+		}},
+		{ID: "call-5", Name: ToolMasteryStatus, Result: &types.ToolResult{
+			Success: false, Output: mastery.NoPathMessage, Error: mastery.NoPathMessage,
+		}},
+	}}})[0].ToolCalls
+
+	// What the learner's timeline shows is still one line each.
+	require.Equal(t, "Mastery path status read (payload omitted from history)", steps[0].Result.Output)
+
+	history := func(i int) string {
+		return CompactToolOutputForHistory(steps[i].Name, steps[i].Result)
+	}
+	require.JSONEq(t, masteryJSON(status), history(0))
+	require.JSONEq(t, masteryJSON(card), history(1))
+	require.JSONEq(t, masteryJSON(ruling), history(2), "the feedback and the ruled answer are the tutor's to reread")
+	require.JSONEq(t, masteryJSON(map[string]any{masteryDesignKey: designed, "note": masteryDesignNote}), history(3))
+
+	// A result with no payload beside it reads the line the timeline does, and
+	// a failed call keeps its own message.
+	require.Equal(t, "Mastery path status read (payload omitted from history)",
+		CompactToolOutputForHistory(ToolMasteryStatus,
+			&types.ToolResult{Success: true, Data: MasteryToolData(ToolMasteryStatus, nil)}))
+	require.Equal(t, "Tool completed (mastery_question; payload omitted from history)",
+		CompactToolOutputForHistory(ToolMasteryQuiz, &types.ToolResult{
+			Success: true, Data: MasteryToolData(ToolMasteryQuiz, nil),
+		}))
+	require.Equal(t, mastery.NoPathMessage, history(4))
 }

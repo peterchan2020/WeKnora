@@ -207,20 +207,24 @@ var toolDisplayNames = map[string]string{
 	agenttools.ToolEditSandboxFile:           "编辑沙箱文件",
 	agenttools.ToolShellExec:                 "执行沙箱命令",
 	agenttools.ToolMasteryStatus:             "查看精通进度",
+	agenttools.ToolMasteryDesignPath:         "设计学习路线",
+	agenttools.ToolMasteryConfirmPath:        "开始学习路线",
 	agenttools.ToolMasteryQuiz:               "出题",
 	agenttools.ToolMasteryGrade:              "判分",
 	agenttools.ToolMasteryAssess:             "评估理解",
 	agenttools.ToolMasterySkipQuestion:       "跳过本题",
 	agenttools.ToolMasteryDeferObjective:     "暂缓目标",
+	agenttools.ToolMasteryRepairQuestion:     "修正题目",
 }
 
 // toolHintSensitiveArgs lists tools whose arguments should NOT be shown in hints
 // (e.g., database_query exposes raw SQL which leaks implementation details;
 // mastery_quiz's first string argument is the question stem, and any other
-// value could be the answer key).
+// value could be the answer key — a repair's corrected key as much).
 var toolHintSensitiveArgs = map[string]bool{
-	agenttools.ToolDatabaseQuery: true,
-	agenttools.ToolMasteryQuiz:   true,
+	agenttools.ToolDatabaseQuery:         true,
+	agenttools.ToolMasteryQuiz:           true,
+	agenttools.ToolMasteryRepairQuestion: true,
 }
 
 // formatToolHint returns a concise human-readable hint for a tool call, e.g. `搜索网页("query text")`.
@@ -636,6 +640,12 @@ func (e *AgentEngine) runToolCallAnswered(
 		ToolCallID:         tc.ID,
 		UserID:             principal.StorageID(),
 		UserQuery:          e.turnQuery(),
+		// What the turn bound is the turn's own fact too: a route is designed
+		// off it, never off anything a model wrote.
+		MasteryMaterials: e.config.MasteryMaterials,
+		// What an assessment came to is kept by the turn, for the notice its
+		// answer ends with.
+		AssessmentOutcome: e.assessmentReport(tc.Function.Name),
 		// ApprovalCtx keeps the round-level ctx without the per-tool execution timeout,
 		// so MCP tool human-approval (issue #1173) can legitimately block longer.
 		ApprovalCtx: toolCtx,

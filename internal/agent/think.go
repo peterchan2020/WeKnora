@@ -58,6 +58,13 @@ func (e *AgentEngine) streamLLMToEventBus(
 	var lastChunkAt atomic.Int64
 	lastChunkAt.Store(time.Now().UnixNano())
 
+	// Repeated mastery state goes out once and is referenced afterwards. A
+	// projection of this request alone, made before encoding: the history it
+	// reads stays as it is, and it is remade on every call.
+	if e.tutorsMastery() {
+		messages = shareMasteryState(messages)
+	}
+
 	// Model-context encoding owns codec ordering and temporary-handle lifecycle.
 	messages = e.modelContext.EncodeMessages(messages)
 	reportModelContextLeaks(ctx, "Agent", e.modelContext, messages)

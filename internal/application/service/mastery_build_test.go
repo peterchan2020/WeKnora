@@ -16,6 +16,7 @@ import (
 	"github.com/Tencent/WeKnora/internal/types"
 	"github.com/Tencent/WeKnora/internal/types/interfaces"
 	"github.com/stretchr/testify/require"
+	"gorm.io/gorm"
 )
 
 // fakeMasteryBase is the knowledge base a path is built on, and the retrieval
@@ -28,19 +29,30 @@ type fakeMasteryBase struct {
 	failVector bool
 	results    []*types.SearchResult
 	searches   []types.SearchParams
+	// others are bases beside the first, by id.
+	others map[string]*types.KnowledgeBase
+	// down are the bases retrieval cannot answer for at all, keywords
+	// included.
+	down map[string]bool
 }
 
-func (f *fakeMasteryBase) GetKnowledgeBaseByID(_ context.Context, _ string,
+func (f *fakeMasteryBase) GetKnowledgeBaseByID(_ context.Context, id string,
 ) (*types.KnowledgeBase, error) {
 	if f.missing {
 		return nil, repository.ErrKnowledgeBaseNotFound
 	}
+	if other, ok := f.others[id]; ok {
+		return other, nil
+	}
 	return f.base, nil
 }
 
-func (f *fakeMasteryBase) HybridSearch(_ context.Context, _ string, params types.SearchParams,
+func (f *fakeMasteryBase) HybridSearch(_ context.Context, id string, params types.SearchParams,
 ) ([]*types.SearchResult, error) {
 	f.searches = append(f.searches, params)
+	if f.down[id] {
+		return nil, errors.New("the index is away")
+	}
 	if f.failVector && !params.DisableVectorMatch {
 		return nil, errors.New("the embedding model is down")
 	}
@@ -61,16 +73,33 @@ func (f *fakeMasteryWiki) GetGraph(_ context.Context, req *types.WikiGraphReques
 	return f.graph, f.fail
 }
 
-// fakeMasteryLibrary lists the documents of a knowledge base.
+// fakeMasteryLibrary lists the documents of a knowledge base, and reads the
+// ones a learner named one by one.
 type fakeMasteryLibrary struct {
 	interfaces.KnowledgeService
 	documents []*types.Knowledge
 	fail      error
+	named     []*types.Knowledge
+	// byBase are the documents of a base beside the first, by id.
+	byBase map[string][]*types.Knowledge
 }
 
-func (f *fakeMasteryLibrary) ListKnowledgeByKnowledgeBaseID(context.Context, string,
+func (f *fakeMasteryLibrary) ListKnowledgeByKnowledgeBaseID(_ context.Context, id string,
 ) ([]*types.Knowledge, error) {
+	if held, ok := f.byBase[id]; ok {
+		return held, f.fail
+	}
 	return f.documents, f.fail
+}
+
+func (f *fakeMasteryLibrary) GetKnowledgeByID(_ context.Context, id string,
+) (*types.Knowledge, error) {
+	for _, document := range f.named {
+		if document.ID == id {
+			return document, nil
+		}
+	}
+	return nil, gorm.ErrRecordNotFound
 }
 
 // conceptGraph is a wiki of two subjects that do not link to each other: five
@@ -161,7 +190,7 @@ func newBuildFixture(t *testing.T) *buildFixture {
 func (f *buildFixture) draft(name, goal string) (*types.MasteryPathDesign, error) {
 	f.t.Helper()
 	ctx := context.WithValue(context.Background(), types.LanguageContextKey, f.language)
-	return f.service.DraftPath(ctx, 7, "learner", "kb-1", name, goal)
+	return f.service.DraftPath(ctx, 7, "learner", "kb-1", name, goal, nil)
 }
 
 // What a draft is asked of the model is what the knowledge base holds — its
@@ -273,8 +302,11 @@ func TestMasteryServiceDraftPathRepairsAReplyInConversation(t *testing.T) {
 	require.Equal(t, "assistant", second[2].Role)
 	require.Equal(t, broken, second[2].Content)
 	require.Equal(t, "user", second[3].Role)
+	// A draft drops its bad regions; with nothing usable left the retry is
+	// told which were dropped, and why.
 	require.Contains(t, second[3].Content,
-		"Your previous reply was rejected: Route region 1 needs at least one waypoint")
+		"Your previous reply was rejected: The generated route contains no usable objectives "+
+			"(region 1: knowledge_points is not a list)")
 	require.True(t, strings.HasPrefix(first[0].Content, "You are an expert curriculum architect"))
 	require.Contains(t, first[1].Content, "Topic name: Linear algebra\n")
 	require.Equal(t, "Linear algebra", design.Name, "a name the learner wrote is kept")
@@ -288,27 +320,27 @@ func TestMasteryServiceDraftPathRefusesWhatItCannotBuildOn(t *testing.T) {
 	f.model.replies = []string{designedRoute}
 	ctx := context.Background()
 
-	_, err := f.service.DraftPath(ctx, 7, "learner", "kb-1", "", "  ")
+	_, err := f.service.DraftPath(ctx, 7, "learner", "kb-1", "", "  ", nil)
 	require.ErrorIs(t, err, ErrMasteryGoalRequired)
-	_, err = f.service.DraftPath(ctx, 7, "learner", "  ", "", "Diagonalise")
+	_, err = f.service.DraftPath(ctx, 7, "learner", "  ", "", "Diagonalise", nil)
 	require.ErrorIs(t, err, ErrMasteryKnowledgeBaseRequired)
 	f.base.missing = true
-	_, err = f.service.DraftPath(ctx, 7, "learner", "kb-1", "", "Diagonalise")
-	require.ErrorIs(t, err, ErrMasteryKnowledgeBaseNotFound)
+	_, err = f.service.DraftPath(ctx, 7, "learner", "kb-1", "", "Diagonalise", nil)
+	require.ErrorIs(t, err, interfaces.ErrMasterySourceNotFound)
 	f.base.missing = false
-	_, err = f.service.DraftPath(ctx, 8, "learner", "kb-1", "", "Diagonalise")
-	require.ErrorIs(t, err, ErrMasteryKnowledgeBaseNotFound, "the base is another tenant's")
+	_, err = f.service.DraftPath(ctx, 8, "learner", "kb-1", "", "Diagonalise", nil)
+	require.ErrorIs(t, err, interfaces.ErrMasterySourceNotFound, "the base is another tenant's")
 	f.base.base.TenantID = 9
-	_, err = f.service.DraftPath(ctx, 7, "learner", "kb-1", "", "Diagonalise")
-	require.ErrorIs(t, err, ErrMasteryKnowledgeBaseNotFound, "whoever asks, the base is not the tenant's")
+	_, err = f.service.DraftPath(ctx, 7, "learner", "kb-1", "", "Diagonalise", nil)
+	require.ErrorIs(t, err, interfaces.ErrMasterySourceNotFound, "whoever asks, the base is not the tenant's")
 	f.base.base.TenantID = 7
 	require.Empty(t, f.model.requests, "nothing is asked of a model until there is something to design")
 	require.Empty(t, f.base.searches)
 	require.Empty(t, f.wiki.requests)
 
 	f.models.none = true
-	_, err = f.service.DraftPath(ctx, 7, "learner", "kb-1", "", "Diagonalise")
-	require.ErrorIs(t, err, ErrMasteryNoOutlineModel)
+	_, err = f.service.DraftPath(ctx, 7, "learner", "kb-1", "", "Diagonalise", nil)
+	require.ErrorIs(t, err, interfaces.ErrMasteryNoOutlineModel)
 	f.models.none = false
 
 	// A reply with no JSON in it is asked for again with reasoning turned off
@@ -318,8 +350,8 @@ func TestMasteryServiceDraftPathRefusesWhatItCannotBuildOn(t *testing.T) {
 		"I cannot help with that.", "Still cannot.", "No.", "No.",
 		"Not this one either.", "Nor this.", "Nope.", "Nope.",
 	}
-	_, err = f.service.DraftPath(ctx, 7, "learner", "kb-1", "", "Diagonalise")
-	require.ErrorIs(t, err, ErrMasteryOutlineUnavailable)
+	_, err = f.service.DraftPath(ctx, 7, "learner", "kb-1", "", "Diagonalise", nil)
+	require.ErrorIs(t, err, interfaces.ErrMasteryOutlineUnavailable)
 	require.Len(t, f.model.requests, 8, "asked once, asked again, then asked without the themes")
 	for i, request := range f.model.requests {
 		if i%2 == 0 {
@@ -336,8 +368,8 @@ func TestMasteryServiceDraftPathRefusesWhatItCannotBuildOn(t *testing.T) {
 	// A model that cannot be reached is not retried into a fallback either:
 	// the failure is the route's, and it says what became of it.
 	f.model.requests, f.model.fail = nil, errors.New("connection reset")
-	_, err = f.service.DraftPath(ctx, 7, "learner", "kb-1", "", "Diagonalise")
-	require.ErrorIs(t, err, ErrMasteryOutlineUnavailable)
+	_, err = f.service.DraftPath(ctx, 7, "learner", "kb-1", "", "Diagonalise", nil)
+	require.ErrorIs(t, err, interfaces.ErrMasteryOutlineUnavailable)
 	require.ErrorContains(t, err, "connection reset")
 	require.Empty(t, f.model.requests)
 }

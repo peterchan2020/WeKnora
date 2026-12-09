@@ -13,7 +13,7 @@ import (
 )
 
 // MasteryPathHandler exposes the mastery paths API: a learner's routes
-// through a knowledge base, and the chat sessions that study them.
+// through material they bound, and the chat sessions that study them.
 //
 // Authorization model: a path belongs to the user who built it, in the
 // workspace they built it in, and both come from the auth middleware.
@@ -32,6 +32,9 @@ type DraftMasteryPathRequest struct {
 	KnowledgeBaseID string `json:"knowledge_base_id"`
 	Goal            string `json:"goal"`
 	Name            string `json:"name"`
+	// MustCover names documents a previous route left out, for this one to
+	// give a region to: that route's coverage. Forty are named at most.
+	MustCover []string `json:"must_cover"`
 }
 
 // masteryPathContext is the (userID, tenantID) every path is scoped to.
@@ -57,21 +60,24 @@ func masteryPathRefused(c *gin.Context, err error) {
 	switch {
 	case stderrors.Is(err, service.ErrMasteryGoalRequired),
 		stderrors.Is(err, service.ErrMasteryKnowledgeBaseRequired),
-		stderrors.Is(err, service.ErrMasteryPathNoOutline):
+		stderrors.Is(err, service.ErrMasteryPathNoOutline),
+		stderrors.Is(err, interfaces.ErrMasterySourcesRequired),
+		stderrors.Is(err, interfaces.ErrMasterySourcesUnreadable):
 		c.Error(apperrors.NewBadRequestError(err.Error()))
 	case stderrors.Is(err, service.ErrMasteryPathNotFound),
-		stderrors.Is(err, service.ErrMasteryKnowledgeBaseNotFound):
+		stderrors.Is(err, interfaces.ErrMasterySourceNotFound):
 		c.Error(apperrors.NewNotFoundError(err.Error()))
 	case stderrors.Is(err, service.ErrMasteryPathNotActive),
+		stderrors.Is(err, service.ErrMasteryPathNotDraft),
 		stderrors.Is(err, interfaces.ErrMasteryPathRevision):
 		c.Error(apperrors.NewConflictError(err.Error()))
-	case stderrors.Is(err, service.ErrMasteryNoOutlineModel):
+	case stderrors.Is(err, interfaces.ErrMasteryNoOutlineModel):
 		c.Error(apperrors.NewServiceUnavailableError(err.Error()))
-	case stderrors.Is(err, service.ErrMasteryOutlineUnavailable):
+	case stderrors.Is(err, interfaces.ErrMasteryOutlineUnavailable):
 		// The model's own words are for the log; the caller is told that no
 		// route could be designed.
 		logger.ErrorWithFields(c.Request.Context(), err, nil)
-		c.Error(apperrors.NewServiceUnavailableError(service.ErrMasteryOutlineUnavailable.Error()))
+		_ = c.Error(apperrors.NewServiceUnavailableError(interfaces.ErrMasteryOutlineUnavailable.Error()))
 	default:
 		logger.ErrorWithFields(c.Request.Context(), err, nil)
 		c.Error(apperrors.NewInternalServerError(err.Error()))
@@ -80,7 +86,7 @@ func masteryPathRefused(c *gin.Context, err error) {
 
 // DraftMasteryPath godoc
 // @Summary      Build a mastery path
-// @Description  Designs a learning route around the goal from what the knowledge base holds — its concept pages, its documents and its passages on the goal — and returns the draft with that route as its outline. The route is written in the request's language.
+// @Description  Designs a learning route around the goal from what the knowledge base holds — its concept pages, its documents and its passages on the goal — and returns the draft with that route as its outline, with which documents the route left out (coverage), the regions that could not be used, and the material that could not be read. The route is written in the request's language. must_cover names documents a previous route left out, for this one to give a region to.
 // @Tags         Mastery
 // @Accept       json
 // @Produce      json
@@ -101,7 +107,8 @@ func (h *MasteryPathHandler) DraftMasteryPath(c *gin.Context) {
 		c.Error(apperrors.NewBadRequestError("invalid request body").WithDetails(err.Error()))
 		return
 	}
-	design, err := h.service.DraftPath(ctx, tenantID, userID, req.KnowledgeBaseID, req.Name, req.Goal)
+	design, err := h.service.DraftPath(ctx, tenantID, userID, req.KnowledgeBaseID, req.Name, req.Goal,
+		types.MasteryCoverDocuments(req.MustCover))
 	if err != nil {
 		masteryPathRefused(c, err)
 		return

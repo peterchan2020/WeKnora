@@ -280,8 +280,9 @@ func (h *AgentStreamHandler) handleToolCall(ctx context.Context, evt event.Event
 	// Answer text streamed before a tool call was a non-terminal round's
 	// preamble, not the final answer. Drop those segments from the persisted
 	// answer so the preamble never leaks into Message.Content. A terminal card
-	// (a page button, a posed mastery question) follows the answer instead;
-	// the engine retracts that text with a progress event if the turn goes on.
+	// (a page button, a designed mastery route, a posed mastery question)
+	// follows the answer instead; the engine retracts that text with a
+	// progress event if the turn goes on.
 	if !agenttools.IsTerminalCardTool(data.ToolName) {
 		h.supersedeAnswerSegments(func(*answerSegment) bool { return true })
 	}

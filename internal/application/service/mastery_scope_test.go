@@ -1,7 +1,7 @@
 package service
 
-// What a turn on a mastery path carries as its own: the knowledge base of the
-// path, and the tutor's prompt read in the learner's language.
+// What a turn on a mastery path carries as its own: the knowledge bases and
+// documents of the path, and the tutor's prompt read in the learner's language.
 
 import (
 	"context"
@@ -17,18 +17,20 @@ import (
 )
 
 // fakeMasteryScope is the mastery service as far as a turn's knowledge scope
-// goes: the knowledge base of the path the session is bound to.
+// goes: the sources of the path the session is bound to.
 type fakeMasteryScope struct {
 	interfaces.MasteryService
-	knowledgeBase string
-	err           error
-	asked         string
+	scope   types.MasteryScope
+	bound   bool
+	err     error
+	asked   string
+	answers int
 }
 
-func (f *fakeMasteryScope) SessionKnowledgeBase(_ context.Context, _ uint64, sessionID string,
-) (string, error) {
-	f.asked = sessionID
-	return f.knowledgeBase, f.err
+func (f *fakeMasteryScope) SessionSources(_ context.Context, _ uint64, sessionID string,
+) (types.MasteryScope, bool, error) {
+	f.asked, f.answers = sessionID, f.answers+1
+	return f.scope, f.bound, f.err
 }
 
 func tutorAgent(allowed ...string) *types.CustomAgent {
@@ -46,11 +48,11 @@ func tutorAgent(allowed ...string) *types.CustomAgent {
 	return agent
 }
 
-// A session opened on a mastery path is bound to the path's knowledge base.
-// When the request names no source of its own the run is scoped to that one
-// base, whatever the agent's selection mode would have chosen: the tutor
-// teaches from the path's materials and from nowhere else.
-func TestAMasterySessionIsScopedToThePathsKnowledgeBase(t *testing.T) {
+// A session opened on a mastery path is bound to the path's material. When the
+// request names no source of its own the run is scoped to the path's knowledge
+// bases and documents, whatever the agent's selection mode would have chosen:
+// the tutor teaches from the path's materials and from nowhere else.
+func TestAMasterySessionIsScopedToThePathsMaterial(t *testing.T) {
 	build := func(mastery interfaces.MasteryService, req *types.QARequest) *types.AgentConfig {
 		svc := newTagTargetSessionService()
 		svc.masteryService = mastery
@@ -58,17 +60,25 @@ func TestAMasterySessionIsScopedToThePathsKnowledgeBase(t *testing.T) {
 		require.NoError(t, err)
 		return cfg
 	}
-	onPath := &fakeMasteryScope{knowledgeBase: "doc-kb"}
+	onPath := &fakeMasteryScope{bound: true, scope: types.MasteryScope{
+		KnowledgeBaseIDs: []string{"doc-kb"}, KnowledgeIDs: []string{"doc-1"},
+	}}
 	req := &types.QARequest{Session: &types.Session{ID: "session-1", TenantID: 100}, CustomAgent: tutorAgent()}
 
 	cfg := build(onPath, req)
 	require.Equal(t, []string{"doc-kb"}, cfg.KnowledgeBases)
+	require.Equal(t, []string{"doc-1"}, cfg.KnowledgeIDs)
 	require.Len(t, cfg.SearchTargets, 1)
 	require.Equal(t, "doc-kb", cfg.SearchTargets[0].KnowledgeBaseID)
 	require.Equal(t, "session-1", onPath.asked)
+	// The turn offers a route what it resolved to: the path's own material.
+	require.Equal(t, &types.MasteryMaterials{
+		KnowledgeBaseIDs: []string{"doc-kb"}, KnowledgeIDs: []string{"doc-1"},
+	}, cfg.MasteryMaterials)
 
 	// A request that picks its sources keeps them: an explicit choice is the
 	// learner's, not the path's to overrule.
+	asked := onPath.answers
 	cfg = build(onPath, &types.QARequest{
 		Session: &types.Session{ID: "session-1", TenantID: 100}, CustomAgent: tutorAgent(),
 		KnowledgeBaseIDs: []string{"faq-kb"},
@@ -79,18 +89,31 @@ func TestAMasterySessionIsScopedToThePathsKnowledgeBase(t *testing.T) {
 		TagScopes: []types.TagScope{{KnowledgeBaseID: "doc-kb", TagIDs: []string{"tag-a"}}},
 	})
 	require.Empty(t, cfg.KnowledgeBases, "a tag-scoped request is a request that picked its sources")
+	require.Equal(t, asked, onPath.answers, "a request that picked its sources does not ask the path")
 
-	// Off a path the agent's own selection decides, as it always did.
+	// A route designed from uploads alone has nothing to retrieve from: the
+	// run is scoped to nothing, whatever the agent would have selected.
 	own := tutorAgent()
 	own.Config.KnowledgeBases = []string{"faq-kb"}
+	cfg = build(&fakeMasteryScope{bound: true}, &types.QARequest{
+		Session: &types.Session{ID: "session-1", TenantID: 100}, CustomAgent: own,
+	})
+	require.Empty(t, cfg.KnowledgeBases)
+	require.Nil(t, cfg.MasteryMaterials)
+
+	// Off a path the agent's own selection decides, as it always did.
 	cfg = build(&fakeMasteryScope{}, &types.QARequest{
 		Session: &types.Session{ID: "session-1", TenantID: 100}, CustomAgent: own,
 	})
 	require.Equal(t, []string{"faq-kb"}, cfg.KnowledgeBases)
+	// A binding that outlived its path is off a path.
+	cfg = build(&fakeMasteryScope{bound: false, scope: types.MasteryScope{KnowledgeBaseIDs: []string{"gone"}}},
+		&types.QARequest{Session: &types.Session{ID: "session-1", TenantID: 100}, CustomAgent: own})
+	require.Equal(t, []string{"faq-kb"}, cfg.KnowledgeBases)
 
 	// A path that cannot be read never sinks the turn: the scope stays what
 	// the agent resolved, and the tutor's tools say what the path refuses.
-	cfg = build(&fakeMasteryScope{knowledgeBase: "doc-kb", err: errors.New("the store is down")}, req)
+	cfg = build(&fakeMasteryScope{bound: true, err: errors.New("the store is down")}, req)
 	require.Empty(t, cfg.KnowledgeBases)
 
 	// No mastery service, as in a build without the tutor.

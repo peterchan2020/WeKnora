@@ -49,9 +49,9 @@ func (s *masteryPathStub) asked(call string, args ...any) error {
 }
 
 func (s *masteryPathStub) DraftPath(_ context.Context, tenantID uint64, userID,
-	knowledgeBaseID, name, goal string,
+	knowledgeBaseID, name, goal string, mustCover []string,
 ) (*types.MasteryPathDesign, error) {
-	if err := s.asked("draft", tenantID, userID, knowledgeBaseID, name, goal); err != nil {
+	if err := s.asked("draft", tenantID, userID, knowledgeBaseID, name, goal, mustCover); err != nil {
 		return nil, err
 	}
 	return s.design, nil
@@ -202,7 +202,7 @@ func TestMasteryPathsAreBuiltConfirmedAndStudied(t *testing.T) {
 	drafted := dataOf(t, w)
 	require.Equal(t, "path-1", drafted["id"])
 	require.Equal(t, []any{"Limits"}, drafted["unplaced_themes"])
-	require.Equal(t, []any{uint64(7), "learner", "kb-1", "Vectors", "Diagonalise a matrix"}, stub.args[0])
+	require.Equal(t, []any{uint64(7), "learner", "kb-1", "Vectors", "Diagonalise a matrix", []string{}}, stub.args[0])
 
 	w = serve(r, http.MethodPost, "/mastery/paths/path-1/activate", "")
 	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
@@ -236,16 +236,18 @@ func TestMasteryPathsAreBuiltConfirmedAndStudied(t *testing.T) {
 			require.Equal(t, "learner", args[1], "%s: user %v", call, args)
 		}
 	}
-	require.Equal(t, []any{uint64(7), "learner", "kb-1", "Vectors", "Diagonalise a matrix"}, stub.args[0])
 	require.Equal(t, []any{uint64(7), "learner", "path-1"}, stub.args[1], "activation is asked for the path")
 	require.Equal(t, []any{uint64(7), "learner", "path-1"}, stub.args[3])
 	require.Equal(t, []any{uint64(7), "session-1"}, stub.args[7])
 	require.Equal(t, []any{uint64(7), "session-1"}, stub.args[8])
 
-	// An empty draft is "[]", never null.
+	// An empty draft is "[]", never null. The files a previous route left out
+	// are asked for by name, without the blank ones.
 	stub.design.UnplacedThemes = []string{}
-	w = serve(r, http.MethodPost, "/mastery/paths/draft", `{"knowledge_base_id":"kb-1","goal":"g"}`)
+	w = serve(r, http.MethodPost, "/mastery/paths/draft",
+		`{"knowledge_base_id":"kb-1","goal":"g","must_cover":[" Notes.pdf "," "]}`)
 	require.Contains(t, w.Body.String(), `"unplaced_themes":[]`)
+	require.Equal(t, []string{"Notes.pdf"}, stub.args[9][5], "must_cover reaches the service")
 }
 
 // What the service refuses is answered with the status the refusal is — and
@@ -260,13 +262,16 @@ func TestMasteryPathRefusalsAreAnsweredAsStatuses(t *testing.T) {
 		{"no goal", service.ErrMasteryGoalRequired, http.StatusBadRequest},
 		{"no knowledge base", service.ErrMasteryKnowledgeBaseRequired, http.StatusBadRequest},
 		{"nothing to study yet", service.ErrMasteryPathNoOutline, http.StatusBadRequest},
+		{"nothing bound to design from", interfaces.ErrMasterySourcesRequired, http.StatusBadRequest},
+		{"nothing readable in the uploads", interfaces.ErrMasterySourcesUnreadable, http.StatusBadRequest},
+		{"a route confirmed that is no draft", service.ErrMasteryPathNotDraft, http.StatusConflict},
 		{"someone else's path", service.ErrMasteryPathNotFound, http.StatusNotFound},
-		{"another tenant's knowledge base", service.ErrMasteryKnowledgeBaseNotFound, http.StatusNotFound},
+		{"a knowledge base that is not there", interfaces.ErrMasterySourceNotFound, http.StatusNotFound},
 		{"not active", service.ErrMasteryPathNotActive, http.StatusConflict},
 		{"changed under the request", interfaces.ErrMasteryPathRevision, http.StatusConflict},
-		{"no model to design with", service.ErrMasteryNoOutlineModel, http.StatusServiceUnavailable},
+		{"no model to design with", interfaces.ErrMasteryNoOutlineModel, http.StatusServiceUnavailable},
 		{"the model never answered",
-			fmt.Errorf("%w: the model endpoint timed out", service.ErrMasteryOutlineUnavailable),
+			fmt.Errorf("%w: the model endpoint timed out", interfaces.ErrMasteryOutlineUnavailable),
 			http.StatusServiceUnavailable},
 		{"the store is down", errors.New("database is locked"), http.StatusInternalServerError},
 	} {

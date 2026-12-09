@@ -175,13 +175,22 @@ func AvailableToolDefinitions() []AvailableTool {
 		{Name: ToolDataAnalysis, Label: "数据分析", Description: "理解数据文件并进行数据分析", Group: ToolGroupData},
 		{Name: ToolDataSchema, Label: "查看数据元信息", Description: "获取表格文件的元信息", Group: ToolGroupData},
 		// The tutor's tools act on the mastery path the chat session is bound
-		// to, and say so when it is bound to none.
+		// to, and say so when it is bound to none — except designing a route,
+		// which is what puts the session on one.
+		{
+			Name:        ToolMasteryDesignPath,
+			Label:       "精通之路设计路线",
+			Description: "从本次对话绑定的资料设计学习路线，以路线卡片交给学习者确认，调用后本轮结束",
+			Group:       ToolGroupMastery,
+		},
+		{Name: ToolMasteryConfirmPath, Label: "精通之路开始学习", Description: "学习者同意后开始路线卡片上的学习路线", Group: ToolGroupMastery},
 		{Name: ToolMasteryStatus, Label: "查看精通进度", Description: "读取精通路径上当前要攻克的目标、待答题目与整体进度", Group: ToolGroupMastery},
 		{Name: ToolMasteryQuiz, Label: "精通之路出题", Description: "把一道练习题作为作答卡片交给学习者，调用后本轮结束", Group: ToolGroupMastery},
 		{Name: ToolMasteryGrade, Label: "精通之路判分", Description: "用留存的标准答案或语义评估批改学习者的作答", Group: ToolGroupMastery},
 		{Name: ToolMasteryAssess, Label: "评估概念理解", Description: "评估学习者对概念类目标用自己的话作出的解释", Group: ToolGroupMastery},
 		{Name: ToolMasterySkipQuestion, Label: "跳过当前题目", Description: "不经批改地放弃当前打开的题目", Group: ToolGroupMastery},
 		{Name: ToolMasteryDeferObjective, Label: "暂缓当前目标", Description: "暂缓当前目标并转到下一个，不标记为已掌握", Group: ToolGroupMastery},
+		{Name: ToolMasteryRepairQuestion, Label: "修正无效题目", Description: "作废无效的题目，或更正错误的答案并按它重新批改", Group: ToolGroupMastery},
 	}
 }
 

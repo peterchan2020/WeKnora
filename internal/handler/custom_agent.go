@@ -285,7 +285,7 @@ func (h *CustomAgentHandler) CreateAgent(c *gin.Context) {
 		_ = c.Error(errors.NewBadRequestError(err.Error()))
 		return
 	}
-	if err := agent.Config.QuestionSuggestions.Validate(); err != nil {
+	if err := agent.Config.Validate(); err != nil {
 		c.Error(errors.NewBadRequestError(err.Error()))
 		return
 	}
@@ -723,7 +723,7 @@ func (h *CustomAgentHandler) saveAgentUpdate(c *gin.Context, id string, req Upda
 		Config:      req.Config,
 	}
 	agent.EnsureDefaults()
-	if err := agent.Config.QuestionSuggestions.Validate(); err != nil {
+	if err := agent.Config.Validate(); err != nil {
 		c.Error(errors.NewBadRequestError(err.Error()))
 		return
 	}

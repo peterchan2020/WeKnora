@@ -246,11 +246,14 @@ var toolHandlePolicies = map[string]toolHandlePolicy{
 	// compacted like any other, but nothing is mined for sources — a question
 	// is grounded by searching the knowledge base, not by the path's metadata.
 	"mastery_status":          {},
+	"mastery_design_path":     {},
+	"mastery_confirm_path":    {},
 	"mastery_quiz":            {},
 	"mastery_grade":           {},
 	"mastery_assess":          {},
 	"mastery_skip_question":   {},
 	"mastery_defer_objective": {},
+	"mastery_repair_question": {},
 }
 
 // HasToolPolicy reports whether a tool has an explicit model-handle policy.

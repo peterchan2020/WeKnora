@@ -22,6 +22,17 @@ type ToolExecContext struct {
 	// wrote it. A tool that must act on what the user actually said — never on
 	// a version a model authored — reads it here.
 	UserQuery string
+	// MasteryMaterials is what this turn bound to the conversation — knowledge
+	// bases and documents named with @, the text of uploads — as
+	// mastery_design_path designs a route off it. Nil when the turn bound
+	// nothing.
+	MasteryMaterials *types.MasteryMaterials
+	// AssessmentOutcome reports what a mastery_assess call came to, as
+	// DeepTutor's augment_kwargs hands that tool an _assessment_outcome
+	// callback: the turn keeps the latest assessment's outcome and ends its
+	// answer with the notice it calls for. Set on a mastery_assess call alone;
+	// nil when the run keeps none.
+	AssessmentOutcome func(outcome string)
 	// ApprovalCtx is the parent ctx WITHOUT defaultToolExecTimeout; used when the tool
 	// must wait for human approval that may exceed normal tool exec timeout (issue #1173).
 	// Falls back to the per-tool execCtx when nil.

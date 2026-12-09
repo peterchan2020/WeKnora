@@ -411,8 +411,9 @@ func TestFilterNonTerminalToolCalls(t *testing.T) {
 
 // The ruling the engine made on a mastery card before the tutor was asked
 // anything is on the turn's record, and stays there. The next turn must not
-// hand it back to the model as a call of its own: it never made it, and the
-// status it opens with states the ruling anyway.
+// hand it back to the model as a call of its own: it never made it. What the
+// turn opened with is replayed as just that (see
+// TestLoadAgentHistoryReplaysTheOpeningOfARuledTurn).
 func TestHistoryLeavesTheOpeningRulingOut(t *testing.T) {
 	msg := &types.Message{
 		Role:    "assistant",

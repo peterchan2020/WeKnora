@@ -32,6 +32,14 @@ type outputLimitProvider interface {
 	OutputLimitChars(args json.RawMessage) int
 }
 
+// argumentReader is implemented by tools that read their own arguments before
+// the registry casts them. The cast follows the advertised schema, and a
+// parameter a tool's contract reads in more shapes than that declares would be
+// lost to it on the way.
+type argumentReader interface {
+	ReadArguments(json.RawMessage) json.RawMessage
+}
+
 // NewToolRegistry creates a new tool registry
 func NewToolRegistry() *ToolRegistry {
 	return &ToolRegistry{
@@ -230,7 +238,11 @@ func (r *ToolRegistry) execute(ctx context.Context, tool types.Tool, args json.R
 	name := tool.Name()
 	// Cast parameters to match expected schema types before execution.
 	// This handles common LLM quirks like returning "true" instead of true.
-	args = CastParams(args, tool.Parameters())
+	if reader, ok := tool.(argumentReader); ok {
+		args = reader.ReadArguments(args)
+	} else {
+		args = CastParams(args, tool.Parameters())
+	}
 
 	// Validate parameters against the tool's JSON Schema before execution.
 	// This catches invalid arguments early, avoiding a wasted tool execution + LLM round.

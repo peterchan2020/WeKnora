@@ -231,6 +231,16 @@ func (s *sessionService) AgentQA(
 		}
 		logger.Infof(ctx, "Loaded %d history messages from DB (budget=%d tokens, token scale=%.2f)",
 			len(llmContext), budget, agentConfig.ContextTokenScale)
+		if masteryToolsAllowed(agentConfig) {
+			// The questions earlier turns posed come back with their keys,
+			// for the model alone.
+			masteryTenantID, _ := types.TenantIDFromContext(ctx)
+			masteryUserID, _ := types.UserIDFromContext(ctx)
+			if masteryUserID == "" {
+				masteryUserID = req.Session.UserID
+			}
+			s.restoreMasteryKeys(ctx, llmContext, masteryTenantID, masteryUserID)
+		}
 	} else {
 		logger.Infof(ctx, "Multi-turn disabled for this agent, running without history")
 		llmContext = []chat.Message{}
@@ -248,6 +258,18 @@ func (s *sessionService) AgentQA(
 		}
 		defer releaseTurn()
 		ctx = turnCtx
+	}
+
+	// A turn that can change a mastery path holds it for as long as it runs,
+	// and a second conversation's turn on the same path is refused: two tutors
+	// do not rule on one learner's progress at once. Taken here, where every
+	// channel's turn begins, and released where each of them ends.
+	releasePath, err := s.holdMasteryPath(ctx, agentConfig, sessionID, req.AssistantMessageID)
+	if err != nil {
+		return err
+	}
+	if releasePath != nil {
+		defer releasePath()
 	}
 
 	// Reconcile all durable session attachments into the session's remote
@@ -599,15 +621,16 @@ func (s *sessionService) buildAgentConfig(
 	}
 
 	// Resolve knowledge bases using shared helper. A session on a mastery path
-	// teaches from the path's own knowledge base: where the request names no
-	// source of its own, that base is the scope, whatever the agent's
-	// selection mode would have chosen.
+	// teaches from the path's own material: where the request names no source
+	// of its own, the path's knowledge bases and documents are the scope,
+	// whatever the agent's selection mode would have chosen — and a route
+	// designed from uploads alone leaves it empty.
 	kbIDs, knowledgeIDs, err := s.resolveKnowledgeBases(ctx, req)
 	if err != nil {
 		return nil, err
 	}
-	if pathKB := s.masteryPathKnowledgeBase(ctx, req); pathKB != "" {
-		kbIDs, knowledgeIDs = []string{pathKB}, nil
+	if scope, bound := s.masteryPathScope(ctx, req); bound {
+		kbIDs, knowledgeIDs = scope.KnowledgeBaseIDs, scope.KnowledgeIDs
 	}
 	agentConfig.KnowledgeBases = kbIDs
 	agentConfig.KnowledgeIDs = knowledgeIDs
@@ -694,6 +717,7 @@ func (s *sessionService) buildAgentConfig(
 	// before the tutor starts.
 	agentConfig.MasteryAnswer = req.MasteryAnswer.Normalize()
 	agentConfig.MasterySkip = req.MasterySkip.Normalize()
+	agentConfig.MasteryPathAction = req.MasteryPathAction.Normalize()
 	agentConfig.ProductDocs = types.GrantsProductDocs(req.CustomAgent)
 	// Document tags are stored in knowledge_tag_relations, so document-KB tag
 	// scopes are resolved to concrete knowledge IDs before retrieval. Preserve
@@ -707,6 +731,11 @@ func (s *sessionService) buildAgentConfig(
 			req.TagScopes,
 		)
 	}
+	// A learning route is designed off what this turn resolved to: the same
+	// knowledge bases and documents, and the uploads the handler read.
+	agentConfig.MasteryMaterials = masteryMaterialsOf(req.MasteryMaterials, agentConfig)
+	// How the turn's mastery side calls reach a model is the agent's own.
+	agentConfig.Mastery = customAgent.Config.Mastery
 	logger.Infof(ctx, "Agent search targets built: %d targets", len(searchTargets))
 
 	// MaxContextTokens is deliberately left unset here. The caller fills it
@@ -715,30 +744,46 @@ func (s *sessionService) buildAgentConfig(
 	return agentConfig, nil
 }
 
-// masteryPathKnowledgeBase is the knowledge base of the path a request's
-// session is bound to, when the request names no source of its own: a turn on
-// a mastery path is scoped to that one base rather than to the agent's
-// selection mode. Empty off a path, and for a request that picks its sources.
-func (s *sessionService) masteryPathKnowledgeBase(ctx context.Context, req *types.QARequest) string {
+// masteryMaterialsOf is what mastery_design_path designs a route off: the
+// turn's uploads as the handler read them, and the knowledge bases and
+// documents the turn's scope resolved to. nil when the turn bound nothing.
+func masteryMaterialsOf(uploads *types.MasteryMaterials, config *types.AgentConfig) *types.MasteryMaterials {
+	if uploads == nil {
+		uploads = &types.MasteryMaterials{}
+	}
+	materials := *uploads
+	materials.KnowledgeBaseIDs = config.KnowledgeBases
+	materials.KnowledgeIDs = config.KnowledgeIDs
+	if materials.Empty() {
+		return nil
+	}
+	return &materials
+}
+
+// masteryPathScope is the scope a request's session owes its mastery path, when
+// the request names no source of its own: a turn on a mastery path is scoped
+// to the path's knowledge bases and documents rather than to the agent's
+// selection mode. Not bound off a path, for a request that picks its sources,
+// and when the scope cannot be read: the turn then keeps the scope it
+// resolved, and the tutor's tools say what the path refuses. A route designed
+// from uploads alone narrows the scope to nothing.
+func (s *sessionService) masteryPathScope(ctx context.Context, req *types.QARequest) (types.MasteryScope, bool) {
 	if s.masteryService == nil || req.Session == nil || req.Session.ID == "" {
-		return ""
+		return types.MasteryScope{}, false
 	}
 	if len(req.KnowledgeBaseIDs) > 0 || len(req.KnowledgeIDs) > 0 || len(req.TagScopes) > 0 {
-		return ""
+		return types.MasteryScope{}, false
 	}
 	tenantID, ok := types.TenantIDFromContext(ctx)
 	if !ok {
-		return ""
+		return types.MasteryScope{}, false
 	}
-	pathKB, err := s.masteryService.SessionKnowledgeBase(ctx, tenantID, req.Session.ID)
+	scope, bound, err := s.masteryService.SessionSources(ctx, tenantID, req.Session.ID)
 	if err != nil {
-		// The turn keeps the scope it resolved; the tutor's tools say what the
-		// path refuses.
-		logger.Warnf(ctx, "[Mastery] path knowledge base could not be read, session %s: %v",
-			req.Session.ID, err)
-		return ""
+		logger.Warnf(ctx, "[Mastery] path sources could not be read, session %s: %v", req.Session.ID, err)
+		return types.MasteryScope{}, false
 	}
-	return pathKB
+	return scope, bound
 }
 
 func mergeResolvedTagKnowledgeIDs(

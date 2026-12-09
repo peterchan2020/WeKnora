@@ -200,10 +200,47 @@ func CompactToolOutputForHistory(toolName string, result *types.ToolResult) stri
 	if !result.Success {
 		return failedToolVisibleContent(result.Output, result.Error)
 	}
+	if full := masteryHistoryOutput(toolName, result); full != "" {
+		return full
+	}
 	if result.Output != "" && !ShouldOmitRawToolOutput(toolName, result.Data) {
 		return result.Output
 	}
 	return compactToolSummary(result.Success, result.Error, result.Data)
+}
+
+// masteryHistoryOutput is what a later turn reads of a mastery card tool's
+// result: the payload the model was handed when the call ran, rebuilt from
+// what storage keeps beside the one-line summary the learner's timeline shows.
+// The tutor's own record of the path is in these — the feedback a ruling gave
+// and the answer it ruled on, what the status was when it asked — and a line
+// saying a grade happened tells it none of that (DeepTutor's tutor keeps every
+// tool result, see its project_mastery_replay). "" when the stored result
+// carries no payload to rebuild from.
+func masteryHistoryOutput(toolName string, result *types.ToolResult) string {
+	var payload map[string]interface{}
+	switch toolName {
+	case ToolMasteryStatus, ToolMasteryGrade:
+		payload, _ = result.Data[toolName].(map[string]interface{})
+	case ToolMasteryQuiz:
+		// The notice the call answered with was this turn's protocol; the card
+		// is what a later turn has use for.
+		payload, _ = result.Data[mastery.QuestionCardKey].(map[string]interface{})
+	case ToolMasteryDesignPath:
+		summary, _ := result.Data[masteryDesignKey].(map[string]interface{})
+		if summary == nil {
+			return ""
+		}
+		return masteryJSON(map[string]any{
+			masteryDesignKey: summary, "note": masteryDesignNote,
+		})
+	default:
+		return ""
+	}
+	if payload == nil {
+		return ""
+	}
+	return masteryJSON(payload)
 }
 
 func isSandboxContentTool(toolName string) bool {
@@ -423,6 +460,8 @@ func compactToolSummary(success bool, errMsg string, data map[string]interface{}
 		}
 	case mastery.DisplayTypeMasteryStatus:
 		return "Mastery path status read (payload omitted from history)"
+	case mastery.DisplayTypeMasteryRoute:
+		return "Mastery route put on the learner's card to confirm (payload omitted from history)"
 	}
 	if displayType := stringField(data, "display_type"); displayType != "" {
 		return fmt.Sprintf("Tool completed (%s; payload omitted from history)", displayType)

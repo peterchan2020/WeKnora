@@ -23,6 +23,9 @@ var (
 	ErrMasteryKnowledgeBaseRequired = errors.New("mastery path knowledge base is required")
 	ErrMasteryPathNoOutline         = errors.New("mastery path has no outline yet")
 	ErrMasteryPathNotActive         = errors.New("mastery path is not active")
+	// ErrMasteryPathNotDraft is a route revised or confirmed on a path that is
+	// not a draft: what is being studied keeps the route it was started on.
+	ErrMasteryPathNotDraft = errors.New("mastery path is not a draft")
 	// ErrMasteryKnowledgeBaseNotFound is a knowledge base a path cannot be
 	// built on. Another tenant's is reported the same way: whether it exists
 	// is not the caller's to learn.
@@ -45,6 +48,9 @@ type masteryService struct {
 	now   func() float64
 	wall  func() time.Time
 	newID func() string
+	// leases is where the turns of this service hold their paths; nil keeps
+	// them with every other (see mastery_lease.go).
+	leases *masteryPathLeases
 }
 
 // NewMasteryService keeps the paths, the sessions bound to them, the model
@@ -75,28 +81,37 @@ func cutRunes(text string, limit int) string {
 	return strings.TrimSpace(string(runes[:limit]))
 }
 
-// CreatePath starts a path as a draft: its goal, an empty aggregate under the
-// path's own id, and nothing to teach until an outline is built on it.
+// CreatePath starts a path as a draft on a knowledge base: its goal, an empty
+// aggregate under the path's own id, and nothing to teach until an outline is
+// built on it.
 func (s *masteryService) CreatePath(ctx context.Context, tenantID uint64, userID,
 	knowledgeBaseID, name, goal string,
 ) (*types.MasteryPath, error) {
-	return s.createPath(ctx, tenantID, userID, knowledgeBaseID, name, goal, nil, s.newID)
+	knowledgeBaseID = strings.TrimSpace(knowledgeBaseID)
+	if knowledgeBaseID == "" {
+		return nil, ErrMasteryKnowledgeBaseRequired
+	}
+	materials := &designMaterials{Sources: []types.MasterySource{
+		{Kind: types.MasterySourceKnowledgeBase, ID: knowledgeBaseID},
+	}}
+	return s.createPath(ctx, tenantID, userID, materials, name, goal, nil, s.newID)
 }
 
-// createPath is CreatePath with a route that goes in with the path, so that
-// a draft is created with its outline or not at all. newID names the path,
-// and is asked only once there is a path to name: a route has to be designed
-// before then, under the id it will be filed at.
-func (s *masteryService) createPath(ctx context.Context, tenantID uint64, userID,
-	knowledgeBaseID, name, goal string, outline *mastery.DesignedOutline, newID func() string,
+// createPath is CreatePath with the materials the route is designed from, and
+// a route that goes in with the path, so that a draft is created with its
+// outline or not at all. newID names the path, and is asked only once there is
+// a path to name: a route has to be designed before then, under the id it will
+// be filed at.
+func (s *masteryService) createPath(ctx context.Context, tenantID uint64, userID string,
+	materials *designMaterials, name, goal string, outline *mastery.DesignedOutline,
+	newID func() string,
 ) (*types.MasteryPath, error) {
 	goal = strings.TrimSpace(goal)
 	if goal == "" {
 		return nil, ErrMasteryGoalRequired
 	}
-	knowledgeBaseID = strings.TrimSpace(knowledgeBaseID)
-	if knowledgeBaseID == "" {
-		return nil, ErrMasteryKnowledgeBaseRequired
+	if materials == nil || len(materials.Sources) == 0 {
+		return nil, interfaces.ErrMasterySourcesRequired
 	}
 	name = cutRunes(strings.TrimSpace(name), masteryPathNameMaxLen)
 	if name == "" {
@@ -125,11 +140,13 @@ func (s *masteryService) createPath(ctx context.Context, tenantID uint64, userID
 	}
 	stamp := s.wall()
 	path := &types.MasteryPath{
-		ID: id, TenantID: tenantID, UserID: userID, KnowledgeBaseID: knowledgeBaseID,
+		ID: id, TenantID: tenantID, UserID: userID,
 		Name: name, Goal: goal, Description: description,
 		Status: types.MasteryPathDraft, State: string(state),
 		CreatedAt: stamp, UpdatedAt: stamp,
 	}
+	path.SetSources(materials.Sources)
+	path.SetPassages(materials.Passages)
 	if err := s.paths.CreatePath(ctx, path); err != nil {
 		return nil, err
 	}
@@ -199,7 +216,7 @@ func (s *masteryService) ArchivePath(ctx context.Context, tenantID uint64, userI
 
 // StartSession opens a chat session on an active path and binds it to the
 // path. The session is an ordinary chat that reopens on the tutor and the
-// path's knowledge base. Should the binding then fail, the session stays as
+// path's knowledge bases. Should the binding then fail, the session stays as
 // an ordinary chat on no path.
 func (s *masteryService) StartSession(ctx context.Context, tenantID uint64, userID, pathID string,
 ) (*types.Session, error) {
@@ -210,6 +227,10 @@ func (s *masteryService) StartSession(ctx context.Context, tenantID uint64, user
 	if path.Status != types.MasteryPathActive {
 		return nil, ErrMasteryPathNotActive
 	}
+	bases := path.Scope().KnowledgeBaseIDs
+	if bases == nil {
+		bases = []string{}
+	}
 	session := &types.Session{
 		TenantID: tenantID,
 		UserID:   userID,
@@ -217,7 +238,7 @@ func (s *masteryService) StartSession(ctx context.Context, tenantID uint64, user
 		LastRequestState: &types.SessionLastRequestState{
 			AgentID:          types.BuiltinMasteryTutorID,
 			AgentEnabled:     true,
-			KnowledgeBaseIDs: []string{path.KnowledgeBaseID},
+			KnowledgeBaseIDs: bases,
 		},
 	}
 	types.StampSessionOwnerSource(ctx, session)
@@ -240,23 +261,25 @@ func (s *masteryService) SessionPath(ctx context.Context, tenantID uint64, sessi
 	return s.paths.GetSessionBinding(ctx, tenantID, sessionID)
 }
 
-// SessionKnowledgeBase is the knowledge base of the path a chat session is
-// bound to: what a tutor's turn on that session teaches from. Empty when the
-// session is on no path, or the binding outlived its path.
-func (s *masteryService) SessionKnowledgeBase(ctx context.Context, tenantID uint64, sessionID string,
-) (string, error) {
+// SessionSources is what a tutor's turn on a bound session teaches from: the
+// knowledge bases and the documents of the path it is bound to. bound is false
+// when the session is on no path, or the binding outlived its path; it is true
+// for a route designed from uploads alone, whose scope is empty.
+func (s *masteryService) SessionSources(ctx context.Context, tenantID uint64, sessionID string,
+) (scope types.MasteryScope, bound bool, err error,
+) {
 	binding, err := s.paths.GetSessionBinding(ctx, tenantID, sessionID)
 	if err != nil || binding == nil {
-		return "", err
+		return types.MasteryScope{}, false, err
 	}
 	path, err := s.paths.GetPath(ctx, tenantID, binding.PathID)
 	if errors.Is(err, gorm.ErrRecordNotFound) {
-		return "", nil
+		return types.MasteryScope{}, false, nil
 	}
 	if err != nil {
-		return "", err
+		return types.MasteryScope{}, false, err
 	}
-	return path.KnowledgeBaseID, nil
+	return path.Scope(), true, nil
 }
 
 // UnbindSession detaches a chat session from its path.

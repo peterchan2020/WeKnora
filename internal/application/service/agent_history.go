@@ -36,12 +36,14 @@ var agentHistoryThinkTagRegex = regexp.MustCompile(`(?s)<think>.*?</think>`)
 // to the current turn (without system prompt; the engine adds that itself).
 //
 // For each historical turn it emits:
-//  1. A user message (RenderedContent if present, else Content, plus any
-//     image captions appended).
-//  2. For each AgentStep with non-terminal tool calls (i.e. excluding
+//  1. The mastery opening the turn kept, when it kept one: the engine's
+//     ruling, and the status snapshot unless the turn before showed the same
+//     one. (DeepTutor's tutor keeps every earlier snapshot and seed.)
+//  2. A user message (its Content, plus any image captions appended).
+//  3. For each AgentStep with non-terminal tool calls (i.e. excluding
 //     final_answer), an assistant message carrying the step's thought and
 //     tool_calls, followed by one tool message per tool result.
-//  3. A final assistant message with the canonical answer (msg.Content with
+//  4. A final assistant message with the canonical answer (msg.Content with
 //     <think> blocks stripped).
 //
 // Turns lacking either user or assistant content are skipped. Turns are
@@ -136,9 +138,18 @@ func LoadAgentHistory(
 		before, beforeID = oldest.CreatedAt, oldest.ID
 	}
 
+	// A snapshot is repeated only when it changed from the one before it, so
+	// a run of turns on an unmoved path does not pay for it again.
+	lastSnapshot := ""
 	for _, t := range turns {
+		if opening := replay.openingMessage(t.assistant.ID, lastSnapshot); opening != nil {
+			out = append(out, *opening)
+		}
 		out = append(out, replay.messages(t)...)
 		used += replay.tokens[t.assistant.ID]
+		if kept := replay.openings[t.assistant.ID]; kept != nil && kept.Snapshot != "" {
+			lastSnapshot = kept.Snapshot
+		}
 	}
 	checkpointID := ""
 	if checkpoint != nil {
@@ -263,6 +274,9 @@ type historyReplay struct {
 	locale                 string
 	built                  map[string][]chat.Message
 	tokens                 map[string]int
+	// openings are the mastery openings kept with each turn, by the ID of its
+	// assistant message; a turn that kept none has no entry.
+	openings map[string]*types.TurnOpening
 	// full holds stored rows by ID until their turn is replayed.
 	full map[string]*types.Message
 }
@@ -276,6 +290,7 @@ func newHistoryReplay(
 		retainRetrievalHistory: retainRetrievalHistory,
 		built:                  make(map[string][]chat.Message),
 		tokens:                 make(map[string]int),
+		openings:               make(map[string]*types.TurnOpening),
 		full:                   make(map[string]*types.Message),
 	}
 }
@@ -307,8 +322,9 @@ func (r *historyReplay) messages(t *agentHistoryTurn) []chat.Message {
 	for i, u := range t.users {
 		users[i] = r.stored(u)
 	}
+	assistant := r.stored(t.assistant)
 	msgs := append([]chat.Message{r.openingUserMessage(users[0])},
-		buildTurnBodyMessages(r.stored(t.assistant), users[1:])...)
+		buildTurnBodyMessages(assistant, users[1:])...)
 	for i := range msgs {
 		msgs[i].TurnID = id
 	}
@@ -317,6 +333,10 @@ func (r *historyReplay) messages(t *agentHistoryTurn) []chat.Message {
 	for i := range sent {
 		tokens += r.estimator.EstimateMessage(&sent[i])
 	}
+	if opening := turnOpeningOf(assistant); opening != nil {
+		r.openings[id] = opening
+		tokens += r.openingCost(opening)
+	}
 	r.built[id] = sent
 	r.tokens[id] = tokens
 	for _, u := range t.users {
@@ -324,6 +344,51 @@ func (r *historyReplay) messages(t *agentHistoryTurn) []chat.Message {
 	}
 	delete(r.full, t.assistant.ID)
 	return sent
+}
+
+// openingMessage is the mastery opening a turn kept, replayed ahead of the
+// message that started it — where the turn read it. The ruling is kept for
+// every turn. A snapshot is replayed only when it differs from the one before
+// it: DeepTutor's tutor appends a snapshot when the status changed, and a run
+// of turns on an unmoved path has one state to show.
+func (r *historyReplay) openingMessage(id, previousSnapshot string) *chat.Message {
+	opening := r.openings[id]
+	if opening == nil {
+		return nil
+	}
+	snapshot := opening.Snapshot
+	if snapshot == previousSnapshot {
+		snapshot = ""
+	}
+	block := agent.MasteryTurnBlock(snapshot, opening.Ruling)
+	if block == "" {
+		return nil
+	}
+	msg := chat.Message{Role: "user", Content: block, TurnID: id}
+	return &msg
+}
+
+// openingCost prices a turn's opening with its snapshot, an upper bound: turns
+// are kept newest first, before it is known whether one repeats the snapshot of
+// the turn before it.
+func (r *historyReplay) openingCost(opening *types.TurnOpening) int {
+	block := agent.MasteryTurnBlock(opening.Snapshot, opening.Ruling)
+	if block == "" {
+		return 0
+	}
+	return r.estimator.EstimateMessage(&chat.Message{Role: "user", Content: block})
+}
+
+// turnOpeningOf returns the mastery opening kept with a turn's record, or nil
+// when it kept none. The engine leaves it on the turn's first step
+// (agent.withTurnOpening).
+func turnOpeningOf(assistant *types.Message) *types.TurnOpening {
+	for i := range assistant.AgentSteps {
+		if assistant.AgentSteps[i].Opening != nil {
+			return assistant.AgentSteps[i].Opening
+		}
+	}
+	return nil
 }
 
 // stored returns the full row behind msg, or msg itself when it is not a

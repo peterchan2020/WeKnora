@@ -19,6 +19,7 @@ import (
 	appconfig "github.com/Tencent/WeKnora/internal/config"
 	"github.com/Tencent/WeKnora/internal/event"
 	"github.com/Tencent/WeKnora/internal/logger"
+	"github.com/Tencent/WeKnora/internal/mastery"
 	"github.com/Tencent/WeKnora/internal/modelcontext"
 	"github.com/Tencent/WeKnora/internal/models/chat"
 	"github.com/Tencent/WeKnora/internal/sandbox"
@@ -258,6 +259,11 @@ func (e *AgentEngine) buildSystemPrompt(ctx context.Context) string {
 		logger.Debugf(ctx, "[Agent][Prompt] section=%s bytes=%d", section.Name, len(section.Content))
 	}
 	prompt := renderSystemPromptSections(sections) + e.collaborationGuidance()
+	if e.tutorsMastery() {
+		// The run shares repeated mastery state across its tool results
+		// (shareMasteryState); a reference is only as good as its reading.
+		prompt += mastery.StateReferenceNotice
+	}
 	if e.runNote != "" {
 		prompt += "\n\n" + e.runNote
 	}
@@ -545,12 +551,39 @@ func (e *AgentEngine) recordOpeningRulings(ctx context.Context, state *types.Age
 	}
 }
 
-// isOpeningRuling reports a step that holds only rulings the engine made
-// before the model was asked anything: the turn's record, never the model's
-// work, so it is not handed back as calls the model made.
+// withTurnOpening keeps a mastery turn's opening with the turn's record: the
+// status snapshot it opened on and the engine's rulings, on the first step —
+// where the rulings already are when it made any. A later turn replays it, as
+// DeepTutor's tutor reads every earlier snapshot and seed; kept nowhere, the
+// next turn would know only what its own snapshot says now. A turn that
+// recorded no step gets one to carry it.
+func withTurnOpening(steps types.AgentSteps, opening *types.MasteryTurnOpening) types.AgentSteps {
+	// An opening that says the status is unknown keeps nothing: none of it
+	// was read, and the next turn reads the path again.
+	if opening == nil || opening.Unavailable != "" || (opening.Snapshot == "" && opening.Seed == "") {
+		return steps
+	}
+	for i := range steps {
+		if steps[i].Opening != nil {
+			return steps
+		}
+	}
+	kept := &types.TurnOpening{Snapshot: opening.Snapshot, Ruling: opening.Seed}
+	if len(steps) == 0 {
+		return types.AgentSteps{{Iteration: 0, Timestamp: time.Now().UTC(), Opening: kept}}
+	}
+	keptSteps := append(types.AgentSteps(nil), steps...)
+	keptSteps[0].Opening = kept
+	return keptSteps
+}
+
+// isOpeningRuling reports a step that holds only what the engine recorded
+// before the model was asked anything: rulings it made on the learner's card,
+// or a snapshot a turn opened on when it ruled nothing. The turn's record,
+// never the model's work, so it is not handed back as calls the model made.
 func isOpeningRuling(step types.AgentStep) bool {
 	if len(step.ToolCalls) == 0 {
-		return false
+		return step.Opening != nil
 	}
 	for _, call := range step.ToolCalls {
 		if !types.IsMasteryToolCallID(call.ID) {
@@ -616,12 +649,20 @@ func (e *AgentEngine) withinIterationBudget(round int) bool {
 
 // loopGuards is the per-turn state the ReAct loop uses to notice it is not
 // making progress. The counters cover empty answers, repeated answers,
-// completion-token cutoffs, and identical failed tool calls.
+// completion-token cutoffs, and identical failed tool calls. It also follows
+// what became of a mastery quiz the turn selected.
 type loopGuards struct {
 	// emptyRetries counts nudges sent after a stop with no content.
 	emptyRetries         int
 	pendingRuntimeNotice string
 	childAnswerRevised   bool
+	// quizRequested is whether the model called mastery_quiz this turn, and
+	// cardPosted whether a mastery card of its reached the learner. A question
+	// is delivered by its card or not at all: with the first set and the second
+	// not, a reply in prose is not an answer.
+	quizRequested     bool
+	cardPosted        bool
+	quizDeliveryUrged bool
 	// consecutiveSameContent counts plain rounds that repeated the previous
 	// plain round verbatim, an identical lack of content included.
 	consecutiveSameContent int
@@ -675,6 +716,72 @@ func (g *loopGuards) resetFailedToolCallStreak() {
 	g.failedToolCallSignature = ""
 	g.consecutiveFailedToolCalls = 0
 	g.failedToolCallNudged = false
+}
+
+// noteMasteryDelivery records what a round's mastery calls came to: a quiz the
+// model selected, and a card of its that reached the learner.
+func (g *loopGuards) noteMasteryDelivery(calls []types.ToolCall) {
+	for _, call := range calls {
+		if agenttools.IsMasteryQuizTool(call.Name) {
+			g.quizRequested = true
+		}
+	}
+	if masteryCardPosted(calls) {
+		g.cardPosted = true
+	}
+}
+
+// quizUndelivered reports whether the turn selected a mastery_quiz and has yet
+// to put its question on the learner's card. Such a turn is not answered by
+// prose: the learner answers the card, and there is none to answer.
+func (g *loopGuards) quizUndelivered() bool {
+	return g.quizRequested && !g.cardPosted
+}
+
+// callsMasteryCard reports whether a reply asks for a mastery card.
+func callsMasteryCard(response *types.ChatResponse) bool {
+	for _, tc := range response.ToolCalls {
+		if agenttools.IsMasteryCardTool(tc.Function.Name) {
+			return true
+		}
+	}
+	return false
+}
+
+// masteryCardPosted reports whether any of the calls put a mastery card in
+// front of the learner: a call for one that succeeded.
+func masteryCardPosted(calls []types.ToolCall) bool {
+	for _, call := range calls {
+		if agenttools.IsMasteryCardTool(call.Name) && call.Result != nil && call.Result.Success {
+			return true
+		}
+	}
+	return false
+}
+
+// publishProgress retracts the round's plain text from the answer area: text
+// streamed live that the turn went on from was a preamble to further work, not
+// the answer. The progress event carries the answer's own event id, which is
+// how the stream handler and the client are told to relocate it, and the step
+// keeps it as the same thing. Nothing is published for a round without text.
+func (e *AgentEngine) publishProgress(
+	ctx context.Context, state *types.AgentState, response *types.ChatResponse,
+	step *types.AgentStep, sessionID string,
+) {
+	progress := agenttools.StripThinkBlocks(response.Content)
+	if strings.TrimSpace(progress) == "" {
+		return
+	}
+	step.Progress = progress
+	progressID := response.AnswerEventID
+	if progressID == "" {
+		progressID = generateEventID("collaboration-progress")
+	}
+	step.ProgressEventID = progressID
+	_ = e.eventBus.Emit(ctx, event.Event{
+		ID: progressID, Type: event.EventAgentProgress, SessionID: sessionID,
+		Data: event.AgentProgressData{Content: progress, Iteration: state.CurrentRound},
+	})
 }
 
 // closeAnswerStream emits the Done:true marker for an answer that is actually
@@ -887,7 +994,14 @@ loop:
 		if e.collaboration != nil && e.collaboration.Child == nil && e.collaborationOwnsFailure(ctx) {
 			return state, fmt.Errorf("parent iteration budget exhausted; remaining delegated work was cancelled")
 		}
-		if err := e.handleMaxIterations(ctx, query, state, sessionID, messages); err != nil {
+		// A turn that ran out of rounds with its question never posted is not
+		// summed up as though one had been: the synthesis is told what it must
+		// not claim.
+		var guidance []string
+		if guards.quizUndelivered() {
+			guidance = append(guidance, quizUndeliveredSynthesis)
+		}
+		if err := e.handleMaxIterations(ctx, query, state, sessionID, messages, guidance...); err != nil {
 			return state, err
 		}
 	}
@@ -1235,20 +1349,39 @@ func (e *AgentEngine) runReActIteration(
 	// 2. Analyze: Check for stop conditions (natural stop with no tool calls).
 	// An answer with terminal cards (page buttons, a posed mastery question)
 	// stops like a plain answer once the cards are offered; if one fails, the
-	// round goes on so the model can fix it.
-	analyzed, buttonsRan := response, false
-	if answersWithTerminalCards(response) {
+	// round goes on so the model can fix it. A mastery card ends the turn
+	// however the reply was shaped: posted with no text beside it, or beside
+	// tools that are not cards, the card is still what the turn was for.
+	analyzed, buttonsRan, cardAnswer := response, false, false
+	if answersWithTerminalCards(response) || callsMasteryCard(response) {
 		if e.runRoundTools(ctx, state, response, &step, sessionID, assistantMessageID) {
 			return iterOutcomeBreak, nil
 		}
 		buttonsRan = true
-		if toolCallsSucceeded(step.ToolCalls) {
+		guards.noteMasteryDelivery(step.ToolCalls)
+		if toolCallsSucceeded(step.ToolCalls) || masteryCardPosted(step.ToolCalls) {
 			answer := *response
 			answer.ToolCalls, answer.FinishReason = nil, "stop"
+			if !answersWithTerminalCards(response) {
+				// Nothing the tutor wrote beside the card is the answer: text
+				// before a tool that is not a card was a preamble, which the
+				// stream dropped when that tool was called. The turn ends on
+				// an empty answer, and the card is what it shows.
+				e.publishProgress(ctx, state, response, &step, sessionID)
+				answer.Content, answer.AnswerStreamed, answer.AnswerEventID = "", false, ""
+				cardAnswer = true
+			}
 			analyzed = &answer
 		}
 	}
 	verdict := e.analyzeResponse(ctx, analyzed, step, state.CurrentRound, sessionID, roundStart)
+	if cardAnswer {
+		// The empty answer is the turn's real one, not the empty stop the loop
+		// retries, and it is closed like any other, so the client ends its
+		// turn over the card.
+		verdict.emptyContent = false
+		verdict.answerID = generateEventID("answer")
+	}
 	if verdict.isDone {
 		// Guard against empty content: when the LLM stops naturally with no
 		// content and no tool calls (e.g., thinking-only loop without KB),
@@ -1302,6 +1435,24 @@ func (e *AgentEngine) runReActIteration(
 			e.closeAnswerStream(ctx, sessionID, verdict.answerID, verdict.truncated)
 			return iterOutcomeBreak, nil
 		}
+		// The turn selected a mastery_quiz and no question card reached the
+		// learner, and now the model has stopped to answer in prose. A question
+		// is delivered by its card or not at all, so the round is sent back
+		// with that said plainly — once. A quiz the path cannot take is refused
+		// for good, and the tutor's account of why is then its answer. What it
+		// wrote stays on the record as progress, not as a final answer.
+		if guards.quizUndelivered() && !guards.quizDeliveryUrged && len(response.ToolCalls) == 0 &&
+			!verdict.truncated && response.FinishReason != "content_filter" &&
+			e.withinIterationBudget(state.CurrentRound+1) {
+			guards.quizDeliveryUrged = true
+			logger.Warnf(ctx, "[Agent][Round-%d] mastery_quiz was called but no question card was "+
+				"posted; sending the round back", round)
+			e.publishProgress(ctx, state, response, &step, sessionID)
+			state.RoundSteps = append(state.RoundSteps, step)
+			*messagesPtr = e.appendToolResults(*messagesPtr, step)
+			guards.pendingRuntimeNotice = quizUndeliveredNotice
+			return iterOutcomeNext, nil
+		}
 		// Loop-end inject: a user message queued while this finishing round
 		// ran, or background work this run started that is still running,
 		// keeps the agent going instead of emitting a final answer.
@@ -1312,18 +1463,26 @@ func (e *AgentEngine) runReActIteration(
 			nextRound := state.CurrentRound + 1
 			canContinue := e.withinIterationBudget(nextRound) || e.steerOverruns < maxSteerOverruns
 			if canContinue {
-				*messagesPtr = append(*messagesPtr, chat.Message{
-					Role:               "assistant",
-					Content:            verdict.finalAnswer,
-					ReasoningContent:   response.ReasoningContent,
-					ReasoningSignature: response.ReasoningSignature,
-					ReasoningMetadata:  response.ReasoningMetadata,
-				})
+				if cardAnswer {
+					// The turn said nothing after its card: the card's own
+					// round is what the transcript keeps of it.
+					*messagesPtr = e.appendToolResults(*messagesPtr, step)
+				} else {
+					*messagesPtr = append(*messagesPtr, chat.Message{
+						Role:               "assistant",
+						Content:            verdict.finalAnswer,
+						ReasoningContent:   response.ReasoningContent,
+						ReasoningSignature: response.ReasoningSignature,
+						ReasoningMetadata:  response.ReasoningMetadata,
+					})
+				}
 				injected := e.drainSteerMessages(ctx, state, messagesPtr, sessionID, assistantMessageID)
 				injected += e.injectBackground(ctx, state, messagesPtr, true)
 				if injected > 0 {
 					*messagesPtr = e.appendCollaborationDeliveryBoundary(*messagesPtr, verdict.finalAnswer)
-					verdict.step.IntermediateAnswer = true
+					if !cardAnswer {
+						verdict.step.IntermediateAnswer = true
+					}
 					state.RoundSteps = append(state.RoundSteps, verdict.step)
 					if !e.withinIterationBudget(nextRound) {
 						e.steerOverruns++
@@ -1387,6 +1546,10 @@ func (e *AgentEngine) runReActIteration(
 				return iterOutcomeNext, nil
 			}
 		}
+		// Nothing continues the turn from here: its answer is the one the
+		// notices go on. An assessment that recorded nothing says so in front
+		// of whatever the tutor wrote about it.
+		e.settleAssessmentNotice(ctx, &verdict, sessionID, cardAnswer)
 		if e.holdCollaborationAnswer && response.FinishReason != "content_filter" {
 			_ = e.eventBus.Emit(
 				ctx,
@@ -1398,7 +1561,7 @@ func (e *AgentEngine) runReActIteration(
 		}
 		state.FinalAnswer = verdict.finalAnswer
 		state.IsComplete = true
-		if buttonsRan {
+		if buttonsRan && !cardAnswer {
 			// The text is the turn's answer; left on the step it would replay
 			// twice in later turns and show again as a step on reload.
 			verdict.step.Thought = ""
@@ -1423,23 +1586,16 @@ func (e *AgentEngine) runReActIteration(
 	// Terminal cards that failed leave their answer text live, since the
 	// stream handler and the client keep text before a page button or a posed
 	// question; retract it the same way.
-	progress := agenttools.StripThinkBlocks(response.Content)
-	if (buttonsRan || e.collaboration != nil && e.collaboration.Child == nil) && strings.TrimSpace(progress) != "" {
-		step.Progress = progress
-		progressID := response.AnswerEventID
-		if progressID == "" {
-			progressID = generateEventID("collaboration-progress")
-		}
-		step.ProgressEventID = progressID
-		_ = e.eventBus.Emit(ctx, event.Event{
-			ID: progressID, Type: event.EventAgentProgress, SessionID: sessionID,
-			Data: event.AgentProgressData{Content: progress, Iteration: state.CurrentRound},
-		})
+	if buttonsRan || e.collaboration != nil && e.collaboration.Child == nil {
+		e.publishProgress(ctx, state, response, &step, sessionID)
 	}
 
 	// 3. Act: Execute tool calls
-	if !buttonsRan && e.runRoundTools(ctx, state, response, &step, sessionID, assistantMessageID) {
-		return iterOutcomeBreak, nil
+	if !buttonsRan {
+		if e.runRoundTools(ctx, state, response, &step, sessionID, assistantMessageID) {
+			return iterOutcomeBreak, nil
+		}
+		guards.noteMasteryDelivery(step.ToolCalls)
 	}
 	toolCallCount = len(step.ToolCalls)
 

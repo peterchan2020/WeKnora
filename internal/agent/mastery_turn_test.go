@@ -14,6 +14,7 @@ import (
 
 	agenttools "github.com/Tencent/WeKnora/internal/agent/tools"
 	"github.com/Tencent/WeKnora/internal/event"
+	"github.com/Tencent/WeKnora/internal/mastery"
 	"github.com/Tencent/WeKnora/internal/types"
 )
 
@@ -139,6 +140,135 @@ func TestOpeningRulingIsToldApartFromTheModelsCalls(t *testing.T) {
 	require.False(t, isOpeningRuling(mixed))
 	require.Equal(t, 1, countTotalToolCalls([]types.AgentStep{mixed}),
 		"only the model's call is work a failing round could draw on")
+
+	// A step that carries only the opening is the engine's record as well.
+	carrier := types.AgentStep{Opening: &types.TurnOpening{Snapshot: "status"}}
+	require.True(t, isOpeningRuling(carrier))
+}
+
+// The opening a turn ran on is kept with the turn's published record, for the
+// next turn to replay: on the first step, where the rulings already are.
+func TestCompletionKeepsTheTurnOpeningWithTheRecord(t *testing.T) {
+	model := &mockChat{responses: []mockResponse{{chunks: []types.StreamResponse{
+		{ResponseType: types.ResponseTypeAnswer, Content: "Right.", Done: true, FinishReason: "stop"},
+	}}}}
+	engine := newTestEngine(t, model)
+	engine.toolRegistry = agenttools.NewToolRegistry()
+	engine.SetMasteryTurn(&types.MasteryTurnOpening{
+		Snapshot: "[Current-turn mastery_status snapshot]\n" + `{"path_id":"path-1"}`,
+		Seed:     "[Mastery] The engine already graded this reply; do not call mastery_grade.",
+		Steps:    openingRuling(),
+	})
+	var completed event.AgentCompleteData
+	engine.eventBus.On(event.EventAgentComplete, func(_ context.Context, evt event.Event) error {
+		completed = evt.Data.(event.AgentCompleteData)
+		return nil
+	})
+
+	state, err := engine.Execute(context.Background(), "sess-1", "msg-1", "4", emptyMessages())
+	require.NoError(t, err)
+
+	want := types.TurnOpening{
+		Snapshot: "[Current-turn mastery_status snapshot]\n" + `{"path_id":"path-1"}`,
+		Ruling:   "[Mastery] The engine already graded this reply; do not call mastery_grade.",
+	}
+	published := completed.AgentSteps.([]types.AgentStep)
+	require.Len(t, published, 2, "the ruling, then the tutor's reply")
+	require.Equal(t, &want, published[0].Opening)
+	require.Nil(t, published[1].Opening, "kept once, on the turn's first step")
+	for i := range state.RoundSteps {
+		require.Nil(t, state.RoundSteps[i].Opening, "the run's own steps are left as they were")
+	}
+
+	// Through storage sanitizing and a JSON round trip, as a reload reads it.
+	stored, err := json.Marshal(agenttools.SanitizeAgentStepsForStorage(published))
+	require.NoError(t, err)
+	var reloaded types.AgentSteps
+	require.NoError(t, json.Unmarshal(stored, &reloaded))
+	require.Equal(t, &want, reloaded[0].Opening)
+}
+
+// A turn that recorded no step gets one to carry its opening, and a turn that
+// opened with nothing gets none.
+func TestTurnOpeningIsKeptOnceAndOnAStepOfItsOwn(t *testing.T) {
+	opening := &types.MasteryTurnOpening{Snapshot: "status", Seed: "ruling"}
+	want := types.TurnOpening{Snapshot: "status", Ruling: "ruling"}
+
+	steps := withTurnOpening(nil, opening)
+	require.Len(t, steps, 1)
+	require.Empty(t, steps[0].ToolCalls, "a carrier holds no call of the model's")
+	require.Equal(t, &want, steps[0].Opening)
+
+	run := types.AgentSteps{{Iteration: 1, Thought: "thinking"}, {Iteration: 2}}
+	kept := withTurnOpening(run, opening)
+	require.Nil(t, run[0].Opening, "the run's steps are not touched")
+	require.Equal(t, &want, kept[0].Opening)
+	require.Nil(t, kept[1].Opening)
+
+	// Recorded already: left as it is, whatever the engine holds now.
+	again := withTurnOpening(kept, &types.MasteryTurnOpening{Snapshot: "later", Seed: "later"})
+	require.Same(t, kept[0].Opening, again[0].Opening)
+
+	// A turn that opened with nothing is given no step.
+	untouched := withTurnOpening(run, nil)
+	require.Nil(t, untouched[0].Opening)
+	require.Len(t, untouched, 2)
+	require.Nil(t, withTurnOpening(run, &types.MasteryTurnOpening{})[0].Opening)
+	require.Empty(t, withTurnOpening(nil, &types.MasteryTurnOpening{}))
+}
+
+// The block a turn reads live is the block a later turn replays, so the
+// snapshot means the same thing in both.
+func TestMasteryTurnBlockCarriesStatusAndRuling(t *testing.T) {
+	require.Equal(t, "", MasteryTurnBlock("", ""))
+	require.Equal(t, "", MasteryTurnBlock("  ", ""))
+
+	block := MasteryTurnBlock("status <A>", "ruling")
+	require.Equal(t, `<mastery scope="this_turn">`+"\n"+
+		"  <status_snapshot>\n"+
+		"    status &lt;A&gt;\n"+
+		"  </status_snapshot>\n"+
+		"  <engine_ruling>\n"+
+		"    ruling\n"+
+		"  </engine_ruling>\n"+
+		"</mastery>", block)
+
+	// A ruling without a snapshot, as a turn on an unmoved path replays it.
+	ruling := MasteryTurnBlock("", "ruling")
+	require.NotContains(t, ruling, "status_snapshot")
+	require.Contains(t, ruling, "<engine_ruling>")
+}
+
+// A turn whose path could not be read opens on a block that says so. Absent,
+// the block is what tells the tutor a conversation is on no path — and to
+// design a route, over the path being studied.
+func TestMasteryTurnBlockSaysWhenTheStatusCouldNotBeRead(t *testing.T) {
+	require.Empty(t, MasteryUnavailableBlock("  \n"))
+
+	const notice = "The status <could not> be read & ruled on."
+	require.Equal(t, `<mastery scope="this_turn">`+"\n"+
+		"  <status_unavailable>\n"+
+		"    The status &lt;could not&gt; be read &amp; ruled on.\n"+
+		"  </status_unavailable>\n"+
+		"</mastery>", MasteryUnavailableBlock(" "+notice+"\n"))
+
+	// In the turn's context it stands where a snapshot would, and whatever
+	// else the opening carries is not written: none of it was read.
+	turn := &types.MasteryTurnOpening{
+		Unavailable: mastery.StatusUnavailableNotice,
+		Snapshot:    "[Current-turn mastery_status snapshot]\n{}", Seed: "a ruling",
+	}
+	block := buildRuntimeContextBlock("sess-1", nil, nil, nil, nil, "", turn)
+	require.Contains(t, block, "<status_unavailable>")
+	require.Contains(t, block, escapeXMLText(mastery.StatusUnavailableNotice))
+	require.NotContains(t, block, "<status_snapshot>")
+	require.NotContains(t, block, "<engine_ruling>")
+	require.NotContains(t, buildRuntimeContextBlock("sess-1", nil, nil, nil, nil, "", nil), "<mastery")
+
+	// Nothing of it is kept: the next turn reads the path again.
+	require.Empty(t, withTurnOpening(nil, turn))
+	steps := withTurnOpening(types.AgentSteps{{Iteration: 0}}, turn)
+	require.Nil(t, steps[0].Opening)
 }
 
 // The tools that act on what the learner wrote read the turn's own message

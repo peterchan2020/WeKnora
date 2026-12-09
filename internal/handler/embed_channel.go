@@ -979,9 +979,10 @@ func patchEmbedChatPayload(body io.Reader, ch *types.EmbedChannel, agentMode boo
 	delete(payload, "question_origin")
 	delete(payload, "page_context")
 	// No mastery cards on a channel: its sessions are on no path, and a
-	// visitor's message is never an answer on one.
+	// visitor's message is never an answer on one nor an act on a route.
 	delete(payload, "mastery_answer")
 	delete(payload, "mastery_skip")
+	delete(payload, "mastery_path_action")
 	clientWebSearch := false
 	if v, ok := payload["web_search_enabled"].(bool); ok {
 		clientWebSearch = v

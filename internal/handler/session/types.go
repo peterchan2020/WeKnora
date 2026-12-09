@@ -93,6 +93,10 @@ type CreateKnowledgeQARequest struct {
 	// both before the tutor starts.
 	MasteryAnswer *types.MasteryCardAnswer `json:"mastery_answer,omitempty"`
 	MasterySkip   *types.MasteryCardSkip   `json:"mastery_skip,omitempty"`
+	// MasteryPathAction is what the learner did on a learning route's card:
+	// started the route, or asked to have it designed again. The engine does it
+	// before the tutor starts, and the message may carry no text of its own.
+	MasteryPathAction *types.MasteryPathAction `json:"mastery_path_action,omitempty"`
 	// AssistantAccess is the WeKnora assistant access level: read_only,
 	// confirm or auto_write. The workspace ceiling caps it; other agents
 	// ignore it.

@@ -15,13 +15,16 @@ import (
 	"github.com/Tencent/WeKnora/internal/types"
 )
 
-// streamFinalAnswerToEventBus streams the final answer generation through EventBus
+// streamFinalAnswerToEventBus streams the final answer generation through EventBus.
+// A guidance notice rides beside the synthesis instruction when the turn ends
+// in a state the model must not sum past, such as a question it never posted.
 func (e *AgentEngine) streamFinalAnswerToEventBus(
 	ctx context.Context,
 	query string,
 	state *types.AgentState,
 	sessionID string,
 	conversation []chat.Message,
+	guidance ...string,
 ) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -47,6 +50,9 @@ func (e *AgentEngine) streamFinalAnswerToEventBus(
 		"remaining work and explain any missing evidence. Use the user's requested " +
 		"language and format. Do not claim that an unperformed action " +
 		"succeeded.\"}</runtime_event>"
+	if len(guidance) > 0 && guidance[0] != "" {
+		runtimeNotice += "\n" + guidance[0]
+	}
 	if e.finalAnswerNeedsCompaction(messages, runtimeNotice) {
 		messages, _ = e.compactFinalAnswerContext(ctx, messages, state.CurrentRound+1,
 			runtimeNotice, compaction.ReasonThreshold)
@@ -253,8 +259,10 @@ func (e *AgentEngine) compactFinalAnswerContext(
 // handleMaxIterations generates a final answer when the agent loop exhausted all iterations
 // without the LLM producing a natural stop. Completion still persists the
 // fallback and prior steps on failure, while the error remains observable.
+// Guidance is the notice the synthesis is given beside its instruction.
 func (e *AgentEngine) handleMaxIterations(
 	ctx context.Context, query string, state *types.AgentState, sessionID string, messages []chat.Message,
+	guidance ...string,
 ) error {
 	logger.Info(ctx, "Reached max iterations, generating final answer")
 	common.PipelineWarn(ctx, "Agent", "max_iterations_reached", map[string]interface{}{
@@ -263,7 +271,7 @@ func (e *AgentEngine) handleMaxIterations(
 	})
 
 	// Stream final answer generation through EventBus
-	if err := e.streamFinalAnswerToEventBus(ctx, query, state, sessionID, messages); err != nil {
+	if err := e.streamFinalAnswerToEventBus(ctx, query, state, sessionID, messages, guidance...); err != nil {
 		logger.Errorf(ctx, "Failed to synthesize final answer: %v", err)
 		common.PipelineError(ctx, "Agent", "final_answer_failed", map[string]interface{}{
 			"error": err.Error(),
@@ -284,6 +292,7 @@ func (e *AgentEngine) emitCompletionEvent(
 	if state.SuspendedStep != nil {
 		steps = append(append([]types.AgentStep(nil), steps...), *state.SuspendedStep)
 	}
+	steps = withTurnOpening(steps, e.masteryTurn)
 	seen := e.takeBackgroundSeen()
 	if len(state.PendingSteerMessages) > 0 || len(state.PendingBackground) > 0 || len(seen) > 0 {
 		// A stop or model failure can arrive after delivery but before the next

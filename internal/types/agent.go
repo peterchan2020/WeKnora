@@ -175,6 +175,17 @@ type AgentConfig struct {
 	// resumed run, whose card was ruled on when it began).
 	MasteryAnswer *MasteryCardAnswer `json:"-"`
 	MasterySkip   *MasteryCardSkip   `json:"-"`
+	// MasteryPathAction is what the learner did on a route's card: started it,
+	// or asked to have it designed again. It is done before the tutor starts,
+	// the way a card's answer is ruled on (runtime only, and likewise not
+	// carried into a resumed run).
+	MasteryPathAction *MasteryPathAction `json:"-"`
+	// MasteryMaterials is what this turn bound to the conversation, as
+	// mastery_design_path designs a route off it (runtime only).
+	MasteryMaterials *MasteryMaterials `json:"-"`
+	// Mastery is the agent's settings for the model calls a mastery turn makes
+	// beside the tutor's own (runtime only; copied from the agent record).
+	Mastery *MasteryConfig `json:"-"`
 	// SharedAgentReadOnly prevents a shared agent from mutating resources in
 	// its source workspace. It is set from the verified share relation, never
 	// inferred from a client-provided tenant ID.
@@ -501,13 +512,29 @@ func IsSyntheticToolCallID(id string) bool {
 // the tutor was asked anything.
 type MasteryTurnOpening struct {
 	// Snapshot is the status as this turn reads it: its header line, then JSON.
-	// It goes into this turn's runtime context and is not persisted.
+	// It goes into this turn's runtime context, and is kept with the turn's
+	// first step for later turns to replay (see TurnOpening).
 	Snapshot string
 	// Seed states the rulings as fact, and what is left for the tutor to do.
 	Seed string
 	// Steps are those rulings as tool results, published when the turn starts
 	// and kept with it. The model never issued them.
 	Steps AgentSteps
+	// Unavailable stands in for the snapshot and the rulings when the path's
+	// status could not be read before the turn: the notice the tutor opens
+	// on, for this turn alone. Nothing of it is kept — the next turn reads
+	// the path again.
+	Unavailable string
+}
+
+// TurnOpening is a mastery turn's opening as it is kept with the turn: what a
+// later turn replays of it, where DeepTutor's tutor keeps every earlier
+// snapshot and seed in its history. It carries no answer key.
+type TurnOpening struct {
+	// Snapshot is the path's status as the turn opened, under its header line.
+	Snapshot string `json:"snapshot,omitempty"`
+	// Ruling is what the engine had already ruled, and what is left for the tutor.
+	Ruling string `json:"ruling,omitempty"`
 }
 
 // BackgroundInjection is one background-work message the engine put in front
@@ -559,6 +586,10 @@ type AgentStep struct {
 	// looking finished. Live streaming carries the same fact on the answer
 	// event; this is what survives the round trip.
 	Truncated bool `json:"truncated,omitempty"`
+	// Opening is what a turn on a mastery path opened with, kept on the turn's
+	// first step so a later turn replays it. Nothing else of a turn's runtime
+	// context is kept: the rest is that turn's alone.
+	Opening *TurnOpening `json:"opening,omitempty"`
 }
 
 // HostApprovalSnapshot is the Lite host card stored with a tool approval.

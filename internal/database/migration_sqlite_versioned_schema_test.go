@@ -92,6 +92,8 @@ var versionedSQLiteColumns = map[string][]string{
 	"mcp_tool_approvals":          {"enabled", "risk", "observed_risk"}, // 000091, 000126
 	"mcp_services":                {"usage_instructions"},               // 000092
 	"message_artifacts":           {"deleted_at"},                       // 000107
+	// 000057: what a path's route was designed from, and what its uploads said.
+	"mastery_paths": {"sources", "passages"},
 	"tenant_skills": {
 		"envs", "served", "catalog_id", "install_session_id", "install_message_id",
 	}, // 000028
@@ -101,7 +103,7 @@ var versionedSQLiteColumns = map[string][]string{
 	}, // 000028
 }
 
-const expectedSQLiteMigrationVersion = 56
+const expectedSQLiteMigrationVersion = 57
 
 func TestSQLiteMigrationsCreateVersionedSchema(t *testing.T) {
 	repoRoot := sqliteRepoRoot(t)
@@ -387,6 +389,78 @@ func TestSQLiteMasteryMigrationRollsBack(t *testing.T) {
 	assertSchema(true)
 	require.NoError(t, pose("path-1", "q1", "awaiting_input"))
 	require.Error(t, pose("path-1", "q2", "registered"), "the index is back with the table")
+}
+
+// The sources migration gives every path the list of the materials its route
+// was designed from. A path that predates the list is read as the one knowledge
+// base it was built on, so applying the migration fills the list from that
+// column; backing it out drops the two columns, and applying it again reads
+// the column anew. PostgreSQL twin: TestPostgresMasterySourcesMigration.
+func TestSQLiteMasterySourcesMigrationBackfillsPaths(t *testing.T) {
+	repoRoot := sqliteRepoRoot(t)
+	chdirAndRestore(t, repoRoot)
+
+	dbPath := filepath.Join(t.TempDir(), "mastery-sources.db")
+	require.NoError(t, RunMigrationsWithOptions("sqlite3://unused", MigrationOptions{SQLiteDBPath: dbPath}))
+
+	sqlDB, err := sql.Open("sqlite3", dbPath)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = sqlDB.Close() })
+	sqlDB.SetMaxOpenConns(1)
+	driver, err := sqlite3migrate.WithInstance(sqlDB, &sqlite3migrate.Config{})
+	require.NoError(t, err)
+	m, err := migrate.NewWithDatabaseInstance("file://migrations/sqlite", "sqlite3", driver)
+	require.NoError(t, err)
+	t.Cleanup(func() { _, _ = m.Close() })
+
+	read := func(query string) string {
+		t.Helper()
+		var value string
+		require.NoError(t, sqlDB.QueryRow(query, "path-9").Scan(&value))
+		return value
+	}
+	sources := func() string {
+		return read(`SELECT sources FROM mastery_paths WHERE id = ?`)
+	}
+	passages := func() string {
+		return read(`SELECT passages FROM mastery_paths WHERE id = ?`)
+	}
+	const sourcesVersion = 57
+	const fromOneBase = `[{"kind":"knowledge_base","id":"kb-1","label":""}]`
+
+	// A path as it stood before the list: the one base it was built on.
+	require.NoError(t, m.Migrate(sourcesVersion-1))
+	require.False(t, sqliteColumnExists(t, sqlDB, "mastery_paths", "sources"))
+	require.False(t, sqliteColumnExists(t, sqlDB, "mastery_paths", "passages"))
+	_, err = sqlDB.Exec(`INSERT INTO mastery_paths
+		(id, tenant_id, user_id, knowledge_base_id, name, goal, status, state)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?)`, "path-9", 7, "learner", "kb-1", "Vectors", "Diagonalise", "draft", "{}")
+	require.NoError(t, err)
+
+	require.NoError(t, m.Migrate(sourcesVersion))
+	require.True(t, sqliteColumnExists(t, sqlDB, "mastery_paths", "sources"))
+	require.True(t, sqliteColumnExists(t, sqlDB, "mastery_paths", "passages"))
+	require.Equal(t, fromOneBase, sources(), "the path reads as built on its base")
+	require.Equal(t, "[]", passages())
+
+	// What a later design wrote is the column's to lose: the migration stores
+	// it, and taking the migration back out takes it off.
+	_, err = sqlDB.Exec(`UPDATE mastery_paths SET sources = ?, passages = ? WHERE id = ?`,
+		`[{"kind":"attachment","id":"","label":"notes.pdf"}]`,
+		`[{"name":"notes.pdf","content":"Eigenvalues"}]`, "path-9")
+	require.NoError(t, err)
+	require.Equal(t, `[{"name":"notes.pdf","content":"Eigenvalues"}]`, passages())
+	require.NoError(t, m.Migrate(sourcesVersion-1))
+	require.False(t, sqliteColumnExists(t, sqlDB, "mastery_paths", "sources"))
+	require.False(t, sqliteColumnExists(t, sqlDB, "mastery_paths", "passages"))
+
+	// Applied again, the list is filled from the base column as before.
+	require.NoError(t, m.Migrate(sourcesVersion))
+	version, dirty := sqliteMigrationState(t, sqlDB)
+	require.Equal(t, sourcesVersion, version)
+	require.False(t, dirty)
+	require.Equal(t, fromOneBase, sources())
+	require.Equal(t, "[]", passages())
 }
 
 func sqliteRepoRoot(t *testing.T) string {

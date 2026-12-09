@@ -368,6 +368,14 @@ type CustomAgentConfig struct {
 	// before the first user turn and the contextual follow-up questions shown
 	// after a completed assistant answer.
 	QuestionSuggestions *QuestionSuggestionConfig `yaml:"question_suggestions,omitempty" json:"question_suggestions,omitempty"`
+
+	// ===== Mastery Path Settings =====
+	// Mastery is how a run that tutors a mastery path makes the model calls its
+	// own model does not answer: the route designed from the material, the
+	// ruling on an answer a stored key cannot settle, and the reading of an
+	// image put before a design. It is read only by a run whose tools include
+	// mastery ones. Nil is every call as shipped.
+	Mastery *MasteryConfig `yaml:"mastery,omitempty" json:"mastery,omitempty"`
 }
 
 const (
@@ -491,6 +499,17 @@ func oneOf(value string, allowed ...string) bool {
 		}
 	}
 	return false
+}
+
+// Validate rejects a setting of the agent's own that could not be run with:
+// what its question suggestions name, and what its mastery calls are asked
+// with. It is checked before an agent is persisted, and by the HTTP handler
+// for the 400; a nil-pointer section validates as unset.
+func (c *CustomAgentConfig) Validate() error {
+	if err := c.QuestionSuggestions.Validate(); err != nil {
+		return err
+	}
+	return c.Mastery.Validate()
 }
 
 // ResolveChatParserEngine returns the agent-configured parser engine for a
@@ -702,20 +721,21 @@ var BuiltinAgentRegistry = map[string]func(uint64) *CustomAgent{}
 // builtinAgentIDsOrdered defines the fixed display order of built-in agents
 // that are exposed in the user-facing agent list (ListAgents).
 //
-// NOTE: BuiltinWikiFixerID, BuiltinSkillInstallerID, BuiltinWeKnoraAssistantID
-// and BuiltinMasteryTutorID are intentionally excluded here. They are internal
+// NOTE: BuiltinWikiFixerID, BuiltinSkillInstallerID and
+// BuiltinWeKnoraAssistantID are intentionally excluded here. They are internal
 // agents opened from a specific surface — the wiki fixer from the Wiki editor,
 // the skill installer from the sandbox-config skill upload flow, the assistant
-// from its global drawer, the tutor from a mastery path's chat session — and
-// should not clutter the tenant's agent picker. They remain fully usable via
-// GetAgentByID because the YAML entries still register them in
-// BuiltinAgentRegistry.
+// from its global drawer — and should not clutter the tenant's agent picker.
+// They remain fully usable via GetAgentByID because the YAML entries still
+// register them in BuiltinAgentRegistry. The mastery tutor is in the picker
+// like any other: a learner opens a conversation on it and states a goal.
 var builtinAgentIDsOrdered = []string{
 	BuiltinQuickAnswerID,
 	BuiltinSmartReasoningID,
 	BuiltinWikiResearcherID,
 	BuiltinDeepResearcherID,
 	BuiltinDataAnalystID,
+	BuiltinMasteryTutorID,
 	BuiltinKnowledgeGraphExpertID,
 	BuiltinDocumentAssistantID,
 }

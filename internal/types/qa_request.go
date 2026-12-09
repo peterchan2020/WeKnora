@@ -15,6 +15,25 @@ func UploadOnlyQuestion(locale string) string {
 	return "Please answer based on what I uploaded."
 }
 
+// MasteryRouteActionQuestion is the message asked on the user's behalf when
+// they act on a route's card and write nothing. The engine has done what they
+// asked before the tutor reads it; this only says what that was. The stored
+// user message keeps its empty text; only model input uses it. Empty for
+// anything that is not a route's action.
+func MasteryRouteActionQuestion(action, locale string) string {
+	pressed := map[string]string{
+		MasteryPathActionStart:    `I pressed "Start learning" on the route's card.`,
+		MasteryPathActionRedesign: `I pressed "Redesign the route" on the route's card.`,
+		MasteryPathActionCover:    `I pressed "Cover these files too" on the route's card.`,
+	}
+	if strings.HasPrefix(locale, "zh") {
+		pressed[MasteryPathActionStart] = "我在路线卡片上点了「开始学习」。"
+		pressed[MasteryPathActionRedesign] = "我在路线卡片上点了「重新设计」。"
+		pressed[MasteryPathActionCover] = "我在路线卡片上点了「把这些文件也覆盖」。"
+	}
+	return pressed[action]
+}
+
 // SteerMessageContent adds delivery context only to model input. The persisted
 // user message and the UI always retain the user's original text.
 func SteerMessageContent(content string) string {
@@ -240,6 +259,13 @@ type QARequest struct {
 	// declined instead. The engine rules on both before the tutor starts.
 	MasteryAnswer *MasteryCardAnswer
 	MasterySkip   *MasteryCardSkip
+	// MasteryPathAction is what the learner did on a route's card: started
+	// it, or asked to have it designed again.
+	MasteryPathAction *MasteryPathAction
+	// MasteryMaterials is what the turn bound to the conversation, as
+	// mastery_design_path designs a route off it: the knowledge bases and
+	// documents named with @, and the text of the files and images sent along.
+	MasteryMaterials *MasteryMaterials
 	// AssistantAccess is the access level the user picked for the WeKnora
 	// assistant; the workspace ceiling still caps it. Ignored by other agents.
 	AssistantAccess AssistantAccessLevel

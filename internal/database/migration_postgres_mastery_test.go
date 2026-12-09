@@ -111,3 +111,59 @@ func TestPostgresMasteryMigration(t *testing.T) {
 		`SELECT description FROM mastery_paths WHERE id = $1`, "path-9").Scan(&description))
 	require.Equal(t, "From vectors to eigenvalues.", description)
 }
+
+// TestPostgresMasterySourcesMigration is the PostgreSQL twin of
+// TestSQLiteMasterySourcesMigrationBackfillsPaths: the migration gives a path
+// that predates the list of its materials the one knowledge base it was built
+// on, and backs out cleanly. The database ends at the latest version.
+func TestPostgresMasterySourcesMigration(t *testing.T) {
+	dsn := os.Getenv("WEKNORA_MIGRATION_TEST_POSTGRES_DSN")
+	if dsn == "" {
+		t.Skip("set WEKNORA_MIGRATION_TEST_POSTGRES_DSN to run PostgreSQL migration tests")
+	}
+	root := sqliteRepoRoot(t)
+	chdirAndRestore(t, root)
+	require.NoError(t, RunMigrationsWithOptions(dsn, MigrationOptions{}))
+
+	db, err := sql.Open("postgres", dsn)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
+
+	m, err := migrate.New("file://migrations/versioned", dsn)
+	require.NoError(t, err)
+	t.Cleanup(func() { _, _ = m.Close() })
+
+	const sourcesVersion = 144
+	const fromOneBase = `[{"kind":"knowledge_base","id":"kb-1","label":""}]`
+	const pathID = "path-sources"
+	_, err = db.Exec(`DELETE FROM mastery_paths WHERE id = $1`, pathID)
+	require.NoError(t, err)
+	t.Cleanup(func() { _, _ = db.Exec(`DELETE FROM mastery_paths WHERE id = $1`, pathID) })
+	var sourcesColumn, passagesColumn int
+	require.NoError(t, db.QueryRow(`SELECT count(*) FILTER (WHERE column_name = 'sources'),
+		count(*) FILTER (WHERE column_name = 'passages') FROM information_schema.columns
+		WHERE table_name = 'mastery_paths'`).Scan(&sourcesColumn, &passagesColumn))
+
+	// A path as it stood before the list: the one base it was built on.
+	require.NoError(t, ignoreNoChange(m.Migrate(sourcesVersion-1)))
+	require.NoError(t, db.QueryRow(`SELECT count(*) FILTER (WHERE column_name = 'sources'),
+		count(*) FILTER (WHERE column_name = 'passages') FROM information_schema.columns
+		WHERE table_name = 'mastery_paths'`).Scan(&sourcesColumn, &passagesColumn))
+	require.Equal(t, [2]int{0, 0}, [2]int{sourcesColumn, passagesColumn})
+	_, err = db.Exec(`INSERT INTO mastery_paths
+		(id, tenant_id, user_id, knowledge_base_id, name, goal, status, state)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+		pathID, 7, "learner", "kb-1", "Vectors", "Diagonalise", "draft", "{}")
+	require.NoError(t, err)
+
+	require.NoError(t, ignoreNoChange(m.Migrate(sourcesVersion)))
+	require.NoError(t, db.QueryRow(`SELECT count(*) FILTER (WHERE column_name = 'sources'),
+		count(*) FILTER (WHERE column_name = 'passages') FROM information_schema.columns
+		WHERE table_name = 'mastery_paths'`).Scan(&sourcesColumn, &passagesColumn))
+	require.Equal(t, [2]int{1, 1}, [2]int{sourcesColumn, passagesColumn})
+	var sources, passages string
+	require.NoError(t, db.QueryRow(`SELECT sources FROM mastery_paths WHERE id = $1`, pathID).Scan(&sources))
+	require.NoError(t, db.QueryRow(`SELECT passages FROM mastery_paths WHERE id = $1`, pathID).Scan(&passages))
+	require.Equal(t, fromOneBase, sources, "the path reads as built on its base")
+	require.Equal(t, "[]", passages)
+}

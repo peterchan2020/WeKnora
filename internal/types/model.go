@@ -51,6 +51,10 @@ const (
 	ModelUsageBindingQueryUnderstandModel ModelUsageBinding = "query_understand_model"
 	ModelUsageBindingFollowUpModel        ModelUsageBinding = "follow_up_model"
 	ModelUsageBindingExtractModel         ModelUsageBinding = "extract_model"
+	// A mastery tutor's two side calls, each of which may name its own model
+	// beside the tutor's.
+	ModelUsageBindingMasteryOutlineModel ModelUsageBinding = "mastery_outline_model"
+	ModelUsageBindingMasteryJudgeModel   ModelUsageBinding = "mastery_judge_model"
 )
 
 // ModelUsageResource is the minimal, non-sensitive projection returned when a

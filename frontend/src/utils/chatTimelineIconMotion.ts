@@ -182,6 +182,8 @@ export function getTimelineIconMotion(name: string, paths: string[]): TimelineIc
       return [parts[0], trace(parts[1].path)]
     case 'chevron-right':
     case 'chevron-down':
+    case 'route':
+      // A route being designed has no working part to show: the wait is the model's.
       return parts
     default:
       // Unknown tools keep the generic file glyph and its reading gesture.

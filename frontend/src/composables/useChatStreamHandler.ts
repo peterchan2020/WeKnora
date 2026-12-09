@@ -24,9 +24,34 @@ const DATA_CHANGE_TOOLS = new Set([
 ])
 
 // Tools that only put a card in front of the user: a page button, a posed
-// mastery question. The answer text precedes them (see IsTerminalCardTool on
-// the server).
-const TERMINAL_CARD_TOOLS = new Set(['open_page', 'mastery_quiz'])
+// mastery question, a learning route awaiting a word. The answer text
+// precedes them (see IsTerminalCardTool on the server).
+const TERMINAL_CARD_TOOLS = new Set(['open_page', 'mastery_quiz', 'mastery_design_path'])
+
+// The cards a mastery turn ends on, by the call that posts one and the
+// display type its result carries (see IsMasteryCardTool on the server).
+const MASTERY_CARD_DISPLAY_TYPES: ReadonlyMap<string, string> = new Map([
+  ['mastery_quiz', 'mastery_question'],
+  ['mastery_design_path', 'mastery_route'],
+])
+
+/**
+ * Whether a rebuilt stream ends on a mastery card — its last tool call posted
+ * one — rather than on text. Such a turn has nothing to say after its card:
+ * live, the engine closes an empty answer over it and the card shows under
+ * that, so a rebuild needs the same empty answer. Without it the turn reads as
+ * one the learner stopped, which is what a completed message with no text
+ * otherwise is.
+ */
+function endsOnMasteryCard(events: ChatMessage[]): boolean {
+  for (let i = events.length - 1; i >= 0; i--) {
+    const event = events[i]
+    if (event.type !== 'tool_call') continue
+    const displayType = MASTERY_CARD_DISPLAY_TYPES.get(String(event.tool_name))
+    return !!displayType && event.success !== false && event.display_type === displayType
+  }
+  return false
+}
 
 export interface UseChatStreamHandlerOptions {
   messagesList: ChatMessage[]
@@ -628,11 +653,17 @@ export function useChatStreamHandler(options: UseChatStreamHandlerOptions) {
       if (agentStepsAreTruncated(agentSteps)) answerEvent.truncated = true
       events.push(answerEvent)
     } else if (isCompleted) {
-      events.push({
-        type: 'stop',
-        timestamp: Date.now(),
-        reason: 'user_requested',
-      })
+      if (endsOnMasteryCard(events)) {
+        // The turn ended on its card, which is what it shows. An empty answer
+        // is what that card is shown under, as it is live.
+        events.push({ type: 'answer', content: '', done: true })
+      } else {
+        events.push({
+          type: 'stop',
+          timestamp: Date.now(),
+          reason: 'user_requested',
+        })
+      }
     }
 
     return events

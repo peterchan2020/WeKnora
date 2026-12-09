@@ -74,6 +74,10 @@ test('every tool icon family has a semantic motion, including the unknown-tool f
   for (const name of ['chevron-right', 'chevron-down']) {
     assert.doesNotMatch(await render(name, true), /<animate/i, 'disclosure controls remain still')
   }
+  assert.equal(getAgentToolIconName('mastery_design_path'), 'route')
+  assert.equal(getAgentToolIconName('mastery_confirm_path'), 'check-circle')
+  assert.doesNotMatch(await render('route', true), /<animate/i, 'a route being designed stays still')
+  assert.match(await render('check-circle', true), /<animate/i)
 })
 
 test('reduced motion keeps the exact static glyph and movement is opt-in', async () => {

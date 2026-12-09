@@ -88,6 +88,12 @@ export function getAgentToolIconName(
     return 'file'
   }
   // The mastery tutor's tools, by what each does to the learner's card.
+  if (toolName === 'mastery_design_path') {
+    return 'route'
+  }
+  if (toolName === 'mastery_confirm_path') {
+    return 'check-circle'
+  }
   if (toolName === 'mastery_status') {
     return 'task'
   }
@@ -105,6 +111,9 @@ export function getAgentToolIconName(
   }
   if (toolName === 'mastery_defer_objective') {
     return 'time'
+  }
+  if (toolName === 'mastery_repair_question') {
+    return 'edit-1'
   }
   return 'file-paste'
 }

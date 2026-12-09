@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
-  collectMasteryRulings, masteryRulingsOf, parseMasteryGrade, parseMasteryQuestion, parseMasteryStatus,
-  readMasteryGrade, readMasteryQuestion, readMasteryRejection, readMasterySkip, readMasteryStatus,
+  collectMasteryRulings, collectMasteryRoutes, masteryRouteCardOf, masteryRulingsOf, masteryRoutesOf,
+  parseMasteryGrade, parseMasteryQuestion, parseMasteryRoute, parseMasteryStatus, readMasteryGrade,
+  readMasteryQuestion, readMasteryRejection, readMasteryRoute, readMasteryRouteConfirmation,
+  readMasteryRouteFailure, readMasteryRepair, readMasterySkip, readMasteryStatus,
 } from './masteryCards'
 
 // The shapes are the engine's own (internal/mastery: BuildQuestionCard,
@@ -133,6 +135,42 @@ test('rulings are collected across the whole conversation, the latest word kept'
   })
 })
 
+test('a repair is the latest word on its question: voided shows no verdict, corrected shows the new one', () => {
+  const graded = call('mastery_grade', { display_type: 'mastery_grade', mastery_grade: gradePayload() })
+  const repair = (fields: Record<string, unknown>) => call('mastery_repair_question', {
+    mastery_repair_question: {
+      status: 'repaired', question_id: 'q-1', knowledge_point_id: 'path-1_m0_kp0', path_revision: 8,
+      mastery: 0.5, mastered: false, next: { action: 'practice' }, ...fields,
+    },
+  })
+  // A void takes the verdict off the record.
+  const voided = collectMasteryRulings([
+    { agentEventStream: [graded] },
+    { agentEventStream: [repair({ action: 'void', is_correct: null })] },
+  ])
+  assert.deepEqual([...voided.voided], ['q-1'])
+  assert.equal(voided.grades.has('q-1'), false)
+
+  // A correction keeps the card's verdict, under the corrected key.
+  const corrected = collectMasteryRulings([
+    { agentEventStream: [graded] },
+    { agentEventStream: [repair({ action: 'correct', is_correct: true, result: 'correct', feedback: 'It does hold.' })] },
+  ])
+  assert.equal(corrected.voided.size, 0)
+  const verdict = parseMasteryGrade(gradePayload())
+  if (!verdict) throw new Error('the fixture is a grade')
+  assert.deepEqual(corrected.grades.get('q-1')?.result, {
+    ...verdict.result, isCorrect: true, result: 'correct', feedback: 'It does hold.',
+  })
+
+  // A refused repair, one that names no question, or one that repairs nothing is no repair.
+  assert.equal(readMasteryRepair(repair({ question_id: ' ' })), null)
+  assert.equal(readMasteryRepair(call('mastery_repair_question', null, { success: false })), null)
+  assert.equal(readMasteryRepair(call('mastery_repair_question', {
+    mastery_repair_question: { action: 'forget', question_id: 'q-1' },
+  })), null)
+})
+
 test('each reader sees only its own event', () => {
   const rejected = call('mastery_grade', { mastery_answer_rejected: { question_id: 'q-1', message: 'm' } }, { success: false, error: '' })
   assert.deepEqual(readMasteryRejection(rejected), { questionId: 'q-1', message: 'm', reason: '' })
@@ -181,6 +219,218 @@ test('a view that offers no rulings leaves every card unanswered', () => {
   assert.equal(rulings.grades.size, 0)
   assert.equal(rulings.skipped.size, 0)
   assert.equal(rulings.rejections.size, 0)
+  assert.equal(rulings.voided.size, 0)
   assert.deepEqual(collectMasteryRulings([{ agentEventStream: 'not a list' }, {}]),
-    { grades: new Map(), skipped: new Set(), rejections: new Map() })
+    { grades: new Map(), skipped: new Set(), voided: new Set(), rejections: new Map() })
+})
+
+// The shape is the service's own (types.MasteryPathDesign, as
+// MasteryDesignResult puts it on the card).
+const route = (fields: Record<string, unknown> = {}) => ({
+  id: 'path-1', name: 'Linear algebra', goal: 'Diagonalise a matrix', description: 'From vectors to eigenvalues.',
+  status: 'draft', knowledge_base_id: 'kb-1',
+  sources: [{ kind: 'knowledge_base', id: 'kb-1', label: 'Notes' }, { kind: 'attachment', label: 'notes.pdf' }],
+  modules: [{
+    id: 'path-1_m0', name: 'Vectors', order: 1, objective: 'Read a vector space',
+    knowledge_points: [
+      { id: 'path-1_m0_kp0', name: 'Basis', type: 'memory' },
+      { id: 'path-1_m0_kp1', name: 'Span', type: 'concept' },
+    ],
+  }],
+  unplaced_themes: ['Limits'], revision: 1, created_at: '2026-12-08T09:00:00Z', updated_at: '2026-12-08T09:00:00Z',
+  ...fields,
+})
+
+const designed = (callId: string, payload: unknown = route(), fields: Record<string, unknown> = {}) => call(
+  'mastery_design_path', { display_type: 'mastery_route', mastery_route: payload },
+  { tool_call_id: callId, arguments: { goal: 'Diagonalise a matrix' }, ...fields },
+)
+const confirmed = (pathId = 'path-1') => call('mastery_confirm_path', {
+  mastery_confirm_path: { path_id: pathId, status: 'active', path_revision: 2 },
+}, { tool_call_id: `confirm-${pathId}`, arguments: { action: 'start', path_id: pathId } })
+const failed = (reason: string, args: Record<string, unknown>, toolName = 'mastery_design_path') => call(toolName, {
+  mastery_route_failure: { reason }, display_type: 'mastery_route',
+}, { success: false, error: 'The tutor is told why.', arguments: args })
+const activeStatus = (pathId = 'path-1') => call('mastery_status', {
+  display_type: 'mastery_status',
+  mastery_status: {
+    status: 'active', path_id: pathId, path_name: 'Linear algebra', goal: 'Diagonalise a matrix',
+    next: { action: 'probe', module_name: 'Vectors', knowledge_point_name: 'Basis' },
+    map: { counts: { mastered: 1, learning: 2, new: 9, total: 12 } },
+  },
+})
+
+test('a route is read off the design its result carries', () => {
+  assert.deepEqual(readMasteryRoute(designed('call-1')), {
+    pathId: 'path-1', name: 'Linear algebra', goal: 'Diagonalise a matrix', description: 'From vectors to eigenvalues.',
+    status: 'draft',
+    sources: [
+      { kind: 'knowledge_base', id: 'kb-1', label: 'Notes' },
+      { kind: 'attachment', id: '', label: 'notes.pdf' },
+    ],
+    modules: [{
+      id: 'path-1_m0', name: 'Vectors', objective: 'Read a vector space',
+      knowledgePoints: [
+        { id: 'path-1_m0_kp0', name: 'Basis', type: 'memory' },
+        { id: 'path-1_m0_kp1', name: 'Span', type: 'concept' },
+      ],
+    }],
+    unplacedThemes: ['Limits'], revision: 1,
+  })
+})
+
+test('a design still running, a failed one or another tool puts no route on the card', () => {
+  assert.equal(readMasteryRoute(designed('call-1', route(), { pending: true })), null)
+  assert.equal(readMasteryRoute(designed('call-1', route(), { success: false })), null)
+  assert.equal(readMasteryRoute(call('mastery_status', { mastery_route: route() })), null)
+  assert.equal(readMasteryRoute(designed('call-1', null)), null)
+  assert.equal(readMasteryRoute(null), null)
+})
+
+test('a route without its id or name is none; the rest falls back', () => {
+  assert.equal(parseMasteryRoute(route({ id: ' ' })), null)
+  assert.equal(parseMasteryRoute(route({ name: '' })), null)
+  assert.equal(parseMasteryRoute('mastery_route'), null)
+  // A source that says no kind it is known by is read by whether it has an id.
+  assert.deepEqual(parseMasteryRoute(route({
+    status: 'archived', revision: 'x',
+    sources: [{ id: 'kb-9' }, { label: 'scan.png' }, { id: '', label: '' }, 'x'],
+    modules: [{ name: 'Vectors', knowledge_points: [{ name: 'Basis' }, { name: ' ' }, 'x'] }, { name: '' }, 'x'],
+    unplaced_themes: ['Limits', ' ', 4],
+  })), {
+    pathId: 'path-1', name: 'Linear algebra', goal: 'Diagonalise a matrix', description: 'From vectors to eigenvalues.',
+    status: 'archived',
+    sources: [{ kind: 'knowledge_base', id: 'kb-9', label: '' }, { kind: 'attachment', id: '', label: 'scan.png' }],
+    modules: [{ id: '', name: 'Vectors', objective: '', knowledgePoints: [{ id: '', name: 'Basis', type: '' }] }],
+    unplacedThemes: ['Limits'], revision: 0,
+  })
+  assert.equal(parseMasteryRoute(route({ status: 'retired' }))?.status, 'draft', 'a status not known is a draft: nothing is studied on it')
+})
+
+test('a route names the material that could not be read, and which files it left out', () => {
+  const gap = { label: 'Notes', document: 'Lecture 2' }
+  const parsed = parseMasteryRoute(route({
+    sources: [
+      { kind: 'attachment', label: 'scan.pdf', unavailable: true },
+      { kind: 'knowledge_base', id: 'kb-1', label: 'Notes', unavailable: false },
+    ],
+    coverage: { documents: 3, covered: 1, reported: true, missing: [gap, { document: ' ' }, 'x'] },
+  }))
+  assert.deepEqual(parsed?.sources, [
+    { kind: 'attachment', id: '', label: 'scan.pdf', unavailable: true },
+    { kind: 'knowledge_base', id: 'kb-1', label: 'Notes' },
+  ], 'said only of the material it is true of')
+  assert.deepEqual(parsed?.coverage, { documents: 3, covered: 1, reported: true, missing: [gap] })
+  // A route the server said nothing of carries nothing; one that named no
+  // material reports nothing, and calls no file missed.
+  assert.equal('coverage' in (parseMasteryRoute(route()) ?? {}), false)
+  assert.equal('coverage' in (parseMasteryRoute(route({ coverage: null })) ?? {}), false)
+  assert.deepEqual(parseMasteryRoute(route({ coverage: { documents: 3, reported: false } }))?.coverage,
+    { documents: 3, covered: 0, reported: false, missing: [] })
+})
+
+test('a cover the engine could not do is read off the call, as the learner\'s request', () => {
+  assert.deepEqual(
+    readMasteryRouteFailure(failed('action_failed', { action: 'cover', must_cover: ['Lecture 2'], path_id: 'path-1' })),
+    { reason: 'action_failed', action: 'cover', pathId: 'path-1' })
+})
+
+test('a route that could not be designed or started is read off the failed call itself', () => {
+  assert.deepEqual(
+    readMasteryRouteFailure(failed('sources_missing', { goal: 'Diagonalise a matrix' })),
+    { reason: 'sources_missing', action: '', pathId: '' },
+    'a first design was no card\'s request')
+  assert.deepEqual(
+    readMasteryRouteFailure(failed('outline_unavailable', { action: 'redesign', restart: true, path_id: 'path-1' })),
+    { reason: 'outline_unavailable', action: 'redesign', pathId: 'path-1' })
+  assert.deepEqual(
+    readMasteryRouteFailure(failed('not_found', { action: 'start', path_id: 'path-1' }, 'mastery_confirm_path')),
+    { reason: 'not_found', action: 'start', pathId: 'path-1' })
+  assert.deepEqual(readMasteryRouteFailure(failed('something new', {})), { reason: '', action: '', pathId: '' })
+  // A call that failed for a reason the card does not know is no route failure.
+  assert.equal(readMasteryRouteFailure(call('mastery_design_path', {}, { success: false })), null)
+  assert.equal(readMasteryRouteFailure(failed('sources_missing', {}, 'mastery_quiz')), null)
+  assert.equal(readMasteryRouteFailure(call('mastery_design_path', {
+    mastery_route_failure: { reason: 'sources_missing' },
+  }, { arguments: { action: 'start' } })), null, 'a call that did not fail')
+  assert.equal(readMasteryRouteFailure(null), null)
+})
+
+test('the route the learner started is read off the confirm result', () => {
+  assert.deepEqual(readMasteryRouteConfirmation(confirmed()), { pathId: 'path-1', revision: 2 })
+  assert.equal(readMasteryRouteConfirmation(confirmed(' ')), null)
+  assert.equal(readMasteryRouteConfirmation(call('mastery_confirm_path', {
+    mastery_confirm_path: { path_id: 'path-1' },
+  }, { success: false })), null, 'a route that did not start was not started')
+  assert.equal(readMasteryRouteConfirmation(call('mastery_status', { mastery_confirm_path: { path_id: 'path-1' } })), null)
+})
+
+test('routes are collected across the conversation: numbered, replaced and started', () => {
+  const messages = [
+    // The learner's goal, designed; adjusted in place before a word was said.
+    { role: 'assistant', agentEventStream: [designed('call-1')] },
+    { role: 'assistant', agentEventStream: [designed('call-2', route({ revision: 2 }), { arguments: { instructions: 'Fewer modules' } })] },
+    { role: 'user', content: '开始学习这条路线' },
+    // Started on the card, then reported.
+    { role: 'assistant', agentEventStream: [confirmed(), activeStatus()] },
+    // Studied for a while, then designed again from the card: a new draft.
+    { role: 'assistant', agentEventStream: [
+      designed('call-3', route({ id: 'path-2', name: 'Linear algebra again', revision: 1 }),
+        { arguments: { action: 'redesign', restart: true, path_id: 'path-1' } }),
+    ] },
+  ]
+  const routes = collectMasteryRoutes(messages)
+  assert.deepEqual(routes.cards.map((card) => [card.version, card.route.pathId, card.supersededBy, card.started, card.restart]), [
+    [1, 'path-1', 3, true, false],
+    [2, 'path-1', 3, true, false],
+    [3, 'path-2', 0, false, true],
+  ])
+  assert.equal(routes.pending, routes.cards[2], 'the newest design awaits a word')
+  assert.equal(routes.cards[1].status?.next.knowledgePointName, 'Basis', 'a started route is told where it stands')
+  assert.equal(routes.cards[2].status, null, 'a draft has nothing to stand at')
+  assert.equal(routes.byCall.get('call-3'), routes.cards[2])
+  assert.equal(routes.designing, false)
+
+  // Started in the conversation rather than on the card: the same word.
+  const byWord = collectMasteryRoutes([
+    { agentEventStream: [designed('call-1'), confirmed(), activeStatus()] },
+  ])
+  assert.equal(byWord.pending, null)
+  assert.equal(byWord.cards[0].started, true)
+})
+
+test('one call is one design, however many times its event is met', () => {
+  const event = designed('call-1')
+  const routes = collectMasteryRoutes([{ agentEventStream: [event] }, { agentEventStream: [event] }])
+  assert.deepEqual(routes.cards.map((card) => card.version), [1])
+  // A call that lost its id is still told apart from another by its order.
+  const unnamed = { ...event, tool_call_id: '' }
+  assert.deepEqual(
+    collectMasteryRoutes([{ agentEventStream: [unnamed, { ...unnamed }] }]).cards.map((card) => card.callId),
+    ['route-1', 'route-2'])
+})
+
+test('the conversation is designing a route while its last message holds a design still running', () => {
+  const running = designed('call-1', route(), { pending: true })
+  const interrupted = [{ agentEventStream: [running] }, {}, {}]
+  assert.equal(collectMasteryRoutes([{ agentEventStream: [running] }]).designing, true)
+  assert.equal(collectMasteryRoutes(interrupted).designing, false,
+    'a message since with no events ends the wait')
+  assert.equal(collectMasteryRoutes([
+    { agentEventStream: [running] },
+    { agentEventStream: [confirmed()] },
+  ]).designing, false, 'a later message with no design running ends it too')
+})
+
+test('a view that offers no collection shows a route as it arrived', () => {
+  const routes = masteryRoutesOf(undefined)
+  assert.equal(routes.cards.length, 0)
+  assert.equal(routes.pending, null)
+  const card = masteryRouteCardOf(routes, designed('call-1'))
+  assert.deepEqual([card?.version, card?.supersededBy, card?.started], [1, 0, false])
+  const active = masteryRouteCardOf(routes, designed('call-1', route({ status: 'active' })))
+  assert.equal(active?.started, true, 'a route recorded as started reads as started')
+  assert.equal(masteryRouteCardOf(routes, confirmed()), null)
+  const collected = collectMasteryRoutes([{ agentEventStream: [designed('call-1')] }])
+  assert.equal(masteryRouteCardOf(collected, designed('call-1')), collected.cards[0])
 })

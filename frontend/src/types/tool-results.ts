@@ -41,7 +41,8 @@ export type DisplayType =
     | 'work_wait'
     | 'mastery_question'
     | 'mastery_grade'
-    | 'mastery_status';
+    | 'mastery_status'
+    | 'mastery_route';
 
 // Search result item
 export interface SearchResultItem {

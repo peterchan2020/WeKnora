@@ -143,3 +143,25 @@ test('SSE body carries the mastery card an answer or a skip came from', async ()
     assert.equal(Object.hasOwn(embedded, 'mastery_answer'), false)
   } finally { stream.stopStream() }
 })
+
+test('SSE body carries what the learner did on a learning route\'s card', async () => {
+  let stream!: ReturnType<typeof useStream>
+  await renderToString(createSSRApp({ setup() { stream = useStream(); return () => null } }))
+  const send = async (params: Record<string, unknown>) => {
+    await stream.startStream({
+      session_id: 'session', query: '开始学习这条路线', method: 'POST', url: '/api/v1/agent-chat', agent_enabled: true, ...params,
+    })
+    assert.equal(stream.error.value, null)
+    return JSON.parse(transport.requests.at(-1)!.options.body)
+  }
+  try {
+    const started = await send({ mastery_path_action: { action: 'start', path_id: 'path-1' } })
+    // The click is sent as the learner's own line, so the chat keeps a record
+    // of what they asked; the engine acts on it before the tutor reads.
+    assert.equal(started.query, '开始学习这条路线')
+    assert.deepEqual(started.mastery_path_action, { action: 'start', path_id: 'path-1' })
+
+    const plain = await send({})
+    assert.equal(Object.hasOwn(plain, 'mastery_path_action'), false)
+  } finally { stream.stopStream() }
+})

@@ -91,6 +91,16 @@ const icons: Record<string, string[]> = {
   ],
   'chevron-right': ['m9 6 6 6-6 6'],
   'chevron-down': ['m6 9 6 6 6-6'],
+  // The learning route of a mastery path, and the marks its cards state by.
+  route: [
+    'M8.16 6a2.16 2.16 0 1 1-4.32 0 2.16 2.16 0 0 1 4.32 0Z',
+    'M20.16 18a2.16 2.16 0 1 1-4.32 0 2.16 2.16 0 0 1 4.32 0Z',
+    'M8.16 6h5.04a3.36 3.36 0 0 1 0 6.72h-5.04a3.36 3.36 0 0 0 0 6.72h5.28',
+  ],
+  target: ['M19.5 12a7.5 7.5 0 1 1-15 0 7.5 7.5 0 0 1 15 0Z', 'M14.4 12a2.4 2.4 0 1 1-4.8 0 2.4 2.4 0 0 1 4.8 0Z'],
+  check: ['m5 12.5 4.5 4.5L19 7.5'],
+  'info-circle': [circle, 'M12 11v5', 'M12 8h.01'],
+  'error-circle': [circle, 'M12 7.5V13', 'M12 16.5h.01'],
 }
 const iconName = computed(() => Object.hasOwn(icons, props.name) ? props.name : 'file-paste')
 const paths = computed(() => icons[iconName.value])

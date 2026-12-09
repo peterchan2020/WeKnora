@@ -43,6 +43,9 @@ const rejected = (reason = '') => call('mastery_grade', {
 const skippedCall = () => call('mastery_skip_question', {
   mastery_skip_question: { status: 'skipped', skipped: true, question_id: 'q-1' },
 })
+const repaired = (fields: Record<string, unknown>) => call('mastery_repair_question', {
+  mastery_repair_question: { status: 'repaired', question_id: 'q-1', ...fields },
+})
 
 type Pending = { questionId: string; kind: 'answer' | 'skip' } | null
 
@@ -211,6 +214,26 @@ test('a skip sets the card aside without a verdict', (t) => {
   assert.equal(card.rule, 'set-aside')
   card.submit()
   assert.deepEqual(view.calls, [])
+})
+
+test('a voided question is closed with no verdict; a corrected one shows the verdict the new key gave', (t) => {
+  const voided = mount(t, choice, host([graded(), repaired({ action: 'void', is_correct: null })]))
+  assert.equal(voided.voided, true)
+  assert.equal(voided.settled, true)
+  assert.equal(voided.grade, null, 'what was ruled on it no longer counts')
+  assert.equal(voided.rule, 'set-aside')
+  assert.equal(voided.optionState(optionA), 'idle')
+  voided.submit()
+  voided.skip()
+
+  const corrected = mount(t, choice, host([
+    graded(), repaired({ action: 'correct', is_correct: true, result: 'correct', feedback: 'It holds.' }),
+  ]))
+  assert.equal(corrected.voided, false)
+  assert.equal(corrected.settled, true)
+  assert.equal(corrected.rule, 'correct')
+  assert.equal(corrected.grade?.result.isCorrect, true)
+  assert.equal(corrected.grade?.result.feedback, 'It holds.')
 })
 
 test('a reply the engine could not take reopens the card and says so', (t) => {

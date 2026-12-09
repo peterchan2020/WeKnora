@@ -3,8 +3,10 @@ import { readFileSync } from 'node:fs'
 import { test } from 'node:test'
 import vm from 'node:vm'
 import ts from 'typescript'
+import * as vue from 'vue'
 import { computed, ref } from 'vue'
 import { useDeferredTimelineCompletion } from '../../../composables/useChatScrollFollow'
+import { fixture } from '../../../test-utils/vueFixture.ts'
 import { foldProgressIntoThinking } from '../../../utils/agentTimelinePresentation'
 
 const source = readFileSync(new URL('./AgentStreamDisplay.vue', import.meta.url), 'utf8')
@@ -113,4 +115,71 @@ test('thinking resumes after child waiting and resolved approval', () => {
   answering.value = false
   done.value = true
   assert.equal(state.showAgentActivityIndicator.value, false)
+})
+
+test('a turn the learner stopped keeps its steps instead of taking the whole message down', (t) => {
+  const { evaluate } = fixture(t)
+  const part = (from: string, to: string) => source.slice(source.indexOf(from), source.indexOf(to))
+  const route = { type: 'tool_call', tool_name: 'mastery_design_path', tool_call_id: 'route-1', pending: false, success: true }
+  const code = [
+    "import { computed, ref } from 'vue'",
+    'const stream = ref<any[]>([])',
+    'const done = ref(true)',
+    'const props = { ragMode: false }',
+    'const eventStream = computed(() => stream.value)',
+    'const isConversationDone = computed(() => done.value)',
+    'const isSegmentDone = computed(() => done.value)',
+    'const timelineCompleted = isConversationDone',
+    'const hasCollaborationTasks = ref(false)',
+    "const hasAnswerStarted = computed(() => eventStream.value.some((e: any) => e.type === 'answer' && !e.superseded && e.content?.trim()))",
+    "const finalContent = computed(() => hasAnswerStarted.value ? { type: 'answer' } : null)",
+    'const hiddenThinkingEventIds = computed(() => new Set<string>())',
+    'const hideApprovalFromTimeline = () => false',
+    'const buildFullEventList = (events: any[]) => events',
+    "const isMasteryRouteEvent = (event: any) => event?.tool_name === 'mastery_design_path'",
+    part('const shouldShowCollapsedSteps =', '// Once the steps collapse'),
+    part('const displayEvents =', 'const isPageLinkEvent ='),
+    part('const pinnedAnswerEvent =', 'const pinnedPageLinks ='),
+    part('const foregroundRouteEvents =', 'const showMasteryRouteInStep ='),
+    part('const intermediateEvents = computed', '// Keep reasoning in the same compact timeline'),
+    part('const intermediateStepsCount =', '// Number of reasoning rounds'),
+    'export { stream, done, displayEvents, shouldShowCollapsedSteps, intermediateEvents, intermediateStepsCount, pinnedAnswerEvent, keptRouteEvents }',
+  ].join('\n')
+  const state = evaluate(code, { vue })
+
+  const stopped = [
+    { type: 'thinking', event_id: 'think-1', content: '先判一下这一题' },
+    { type: 'tool_call', tool_name: 'mastery_grade', tool_call_id: 'grade-1', pending: false, success: true },
+    { type: 'agent_complete' },
+    { type: 'stop', reason: 'user_requested' },
+  ]
+  state.stream.value = stopped
+  // The template reads this first; it must not be asked while it is being worked out.
+  assert.deepEqual(Array.from(state.displayEvents.value), [])
+  assert.equal(state.intermediateStepsCount.value, 2)
+  assert.equal(state.shouldShowCollapsedSteps.value, true)
+  assert.equal(state.pinnedAnswerEvent.value, null)
+  assert.deepEqual(Array.from(state.keptRouteEvents.value), [])
+
+  state.stream.value = [...stopped, { type: 'answer', content: '判完了', done: true }]
+  assert.equal(state.pinnedAnswerEvent.value.content, '判完了')
+  assert.deepEqual(Array.from(state.keptRouteEvents.value), [])
+  assert.deepEqual(Array.from(state.displayEvents.value, (e: any) => e.type), ['answer'])
+
+  state.stream.value = [route, { type: 'agent_complete' }, { type: 'stop', reason: 'user_requested' }]
+  assert.equal(state.pinnedAnswerEvent.value, null)
+  // With no answer to sit under, the route is what the turn had to show: it leaves the steps.
+  // The stream wraps its events in reactive proxies, so the route is matched by its call id.
+  const isRoute = (event: any) => event.tool_call_id === route.tool_call_id
+  assert.equal(state.keptRouteEvents.value.length, 1)
+  assert.ok(state.keptRouteEvents.value.every(isRoute))
+  assert.ok(!state.intermediateEvents.value.some(isRoute))
+  assert.equal(state.intermediateStepsCount.value, 0)
+  assert.ok(state.displayEvents.value.some(isRoute))
+
+  state.stream.value = [route, { type: 'thinking', event_id: 'think-2', content: '设计路线' }]
+  state.done.value = false
+  assert.equal(state.pinnedAnswerEvent.value, null)
+  assert.deepEqual(Array.from(state.keptRouteEvents.value), [])
+  assert.deepEqual(state.intermediateEvents.value.map((e: any) => e.type), ['tool_call', 'thinking'])
 })

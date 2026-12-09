@@ -267,6 +267,15 @@
                   <MasteryQuestionCard v-if="showMasteryQuestionInStep(event)" :question="masteryQuestionOf(event)" />
                   <MasteryGradeCard v-if="masteryGradeOf(event)" :grade="masteryGradeOf(event)" />
                   <MasteryStatusCard v-if="masteryStatusOf(event)" :status="masteryStatusOf(event)" />
+                  <div v-if="event.pending && event.tool_name === 'mastery_design_path'"
+                    class="search-results-summary-fixed mastery-route-wait">
+                    <div class="results-summary-text">{{ t('agentStream.mastery.route.designing') }}</div>
+                  </div>
+                  <template v-if="showMasteryRouteInStep(event)">
+                    <MasteryRouteCard v-if="masteryRouteOf(event)" :card="masteryRouteOf(event)" :request="userQuery" />
+                    <MasteryRouteNotice v-if="masteryRouteFailureOf(event)" :failure="masteryRouteFailureOf(event)"
+                      :request="userQuery" />
+                  </template>
                   <div v-if="isPageReadEvent(event)" class="search-results-summary-fixed">
                     <div class="results-summary-text">{{ t('agentStream.pageAccess.viewed', { location: event.tool_data.location }) }}</div>
                   </div>
@@ -514,13 +523,18 @@
                 </div>
               </div>
               <div v-if="event === pinnedAnswerEvent
-                && (pinnedPageLinks.length > 0 || pinnedPageEdits.length > 0 || pinnedMasteryQuestions.length > 0)"
+                && (pinnedPageLinks.length > 0 || pinnedPageEdits.length > 0 || pinnedMasteryQuestions.length > 0 || pinnedRouteEvents.length > 0)"
                 class="answer-page-links">
                 <OpenPageCard v-for="link in pinnedPageLinks" :key="link.tool_call_id" :link="link.tool_data" />
                 <PageEditCard v-for="edit in pinnedPageEdits" :key="edit.tool_call_id" :fill="edit.tool_data"
                   :tool-call-id="edit.tool_call_id" />
                 <MasteryQuestionCard v-for="(question, index) in pinnedMasteryQuestions" :key="`${question.questionId}-${index}`"
                   :question="question" />
+                <template v-for="(kept, index) in pinnedRouteEvents" :key="kept.tool_call_id || index">
+                  <MasteryRouteCard v-if="masteryRouteOf(kept)" :card="masteryRouteOf(kept)" :request="userQuery" />
+                  <MasteryRouteNotice v-if="masteryRouteFailureOf(kept)" :failure="masteryRouteFailureOf(kept)"
+                    :request="userQuery" />
+                </template>
               </div>
               <div v-if="answerFullyRendered && event.done && event.content && event.content.trim()"
                 class="answer-toolbar" :class="{ 'answer-toolbar--persistent': hasArtifacts || artifactsCollecting }">
@@ -685,6 +699,15 @@
                 <MasteryQuestionCard v-if="showMasteryQuestionInStep(event)" :question="masteryQuestionOf(event)" />
                 <MasteryGradeCard v-if="masteryGradeOf(event)" :grade="masteryGradeOf(event)" />
                 <MasteryStatusCard v-if="masteryStatusOf(event)" :status="masteryStatusOf(event)" />
+                <div v-if="event.pending && event.tool_name === 'mastery_design_path'"
+                  class="search-results-summary-fixed mastery-route-wait">
+                  <div class="results-summary-text">{{ t('agentStream.mastery.route.designing') }}</div>
+                </div>
+                <template v-if="showMasteryRouteInStep(event)">
+                  <MasteryRouteCard v-if="masteryRouteOf(event)" :card="masteryRouteOf(event)" :request="userQuery" />
+                  <MasteryRouteNotice v-if="masteryRouteFailureOf(event)" :failure="masteryRouteFailureOf(event)"
+                    :request="userQuery" />
+                </template>
                 <div v-if="isPageReadEvent(event)" class="search-results-summary-fixed">
                   <div class="results-summary-text">{{ t('agentStream.pageAccess.viewed', { location: event.tool_data.location }) }}</div>
                 </div>
@@ -818,7 +841,9 @@ import PageEditCard from './PageEditCard.vue';
 import MasteryQuestionCard from './MasteryQuestionCard.vue';
 import MasteryGradeCard from './MasteryGradeCard.vue';
 import MasteryStatusCard from './MasteryStatusCard.vue';
-import { readMasteryGrade, readMasteryQuestion, readMasteryStatus } from '@/utils/masteryCards';
+import MasteryRouteCard from './MasteryRouteCard.vue';
+import MasteryRouteNotice from './MasteryRouteNotice.vue';
+import { masteryCardHostKey, masteryRouteCardOf, masteryRoutesOf, readMasteryGrade, readMasteryQuestion, readMasteryRouteFailure, readMasteryStatus } from '@/utils/masteryCards';
 import { isAssistantPageLink } from '@/utils/assistantPageLink';
 import AskUserCard from './AskUserCard.vue';
 import SecureFormCard from './SecureFormCard.vue';
@@ -986,12 +1011,15 @@ const TOOL_NAME_KEYS: Record<string, string> = {
   fill_page: 'agentStream.tools.fillPage',
   search_weknora_docs: 'agentStream.tools.searchWeKnoraDocs',
   read_weknora_doc: 'agentStream.tools.readWeKnoraDoc',
+  mastery_design_path: 'agentEditor.tools.masteryDesignPath',
+  mastery_confirm_path: 'agentEditor.tools.masteryConfirmPath',
   mastery_status: 'agentEditor.tools.masteryStatus',
   mastery_quiz: 'agentEditor.tools.masteryQuiz',
   mastery_grade: 'agentEditor.tools.masteryGrade',
   mastery_assess: 'agentEditor.tools.masteryAssess',
   mastery_skip_question: 'agentEditor.tools.masterySkipQuestion',
   mastery_defer_objective: 'agentEditor.tools.masteryDeferObjective',
+  mastery_repair_question: 'agentEditor.tools.masteryRepairQuestion',
 };
 
 const getLocalizedToolName = (toolName?: string | null): string => {
@@ -2377,6 +2405,8 @@ const intermediateEvents = computed(() => {
     // branch for this type and would otherwise emit an empty node.
     if (e.type === 'user_message_injected') return false;
     if (e.type === 'thinking' && e.event_id && hidden.has(e.event_id)) return false;
+    // A route kept in view when its turn produced no answer is not a step.
+    if (isRouteEventShown(e, keptRouteEvents.value)) return false;
     return true;
   });
 });
@@ -2468,7 +2498,14 @@ const isPageLinkEvent = (event: any): boolean =>
 // they are what the user acts on next.
 const pinnedAnswerEvent = computed(() => {
   if (!isConversationDone.value) return null;
-  const events = displayEvents.value;
+  // The last answer is read off the stream, not off displayEvents. The steps
+  // ask displayEvents whether to fold, and whether a route leaves the steps
+  // asks this. Read the other way round, displayEvents is asked while it is
+  // still being worked out, and a turn that ended without an answer — one the
+  // learner stopped — takes its whole message down with it.
+  const stream = eventStream.value;
+  if (!stream || !Array.isArray(stream)) return null;
+  const events = buildFullEventList(stream);
   for (let i = events.length - 1; i >= 0; i--) {
     if (events[i]?.type === 'answer') return events[i];
   }
@@ -2503,8 +2540,18 @@ const showPageEditInStep = (event: any): boolean =>
 const masteryQuestionOf = (event: any): any => readMasteryQuestion(event);
 const masteryGradeOf = (event: any): any => readMasteryGrade(event);
 const masteryStatusOf = (event: any): any => readMasteryStatus(event);
+
+// A route is read across the conversation, not the message: which design it
+// is, whether a later one replaced it, and whether the learner started it.
+const masteryHost = inject(masteryCardHostKey, undefined);
+const masteryRouteOf = (event: any): any => masteryRouteCardOf(masteryRoutesOf(masteryHost), event);
+// A route that could not be designed or started carries no card of its own
+// making, so it is read off the failure itself.
+const masteryRouteFailureOf = (event: any): any => readMasteryRouteFailure(event);
+const isMasteryRouteEvent = (event: any): boolean =>
+  Boolean(masteryRouteOf(event) || masteryRouteFailureOf(event));
 const isMasteryCardEvent = (event: any): boolean =>
-  Boolean(masteryQuestionOf(event) || masteryGradeOf(event) || masteryStatusOf(event));
+  Boolean(masteryQuestionOf(event) || masteryGradeOf(event) || masteryStatusOf(event)) || isMasteryRouteEvent(event);
 
 // A posed question is what the learner acts on next, so once the steps fold
 // away it moves under the final answer with the page buttons.
@@ -2515,6 +2562,26 @@ const pinnedMasteryQuestions = computed(() => {
 
 const showMasteryQuestionInStep = (event: any): boolean =>
   Boolean(masteryQuestionOf(event)) && pinnedMasteryQuestions.value.length === 0;
+
+// A route on the learner's card — or the word that none could be made — is
+// what its turn was for. Once the turn is done the newest of them leaves the
+// steps, which fold away: under the final answer when there is one, and kept
+// in view when there is not, rather than closing over the only thing the
+// turn produced.
+const foregroundRouteEvents = computed(() => {
+  if (!isConversationDone.value) return [];
+  const routes = eventStream.value.filter(isMasteryRouteEvent);
+  return routes.length ? [routes[routes.length - 1]] : [];
+});
+const pinnedRouteEvents = computed(() => (pinnedAnswerEvent.value ? foregroundRouteEvents.value : []));
+const keptRouteEvents = computed(() => (pinnedAnswerEvent.value ? [] : foregroundRouteEvents.value));
+// The timeline hands a tool row a fresh object when it tucks reasoning into
+// it, so a row is matched to the call it shows rather than to itself.
+const isRouteEventShown = (event: any, shown: any[]): boolean =>
+  isMasteryRouteEvent(event) && shown.some((kept: any) =>
+    kept === event || (!!kept?.tool_call_id && kept.tool_call_id === event?.tool_call_id));
+const showMasteryRouteInStep = (event: any): boolean =>
+  isMasteryRouteEvent(event) && pinnedRouteEvents.value.length === 0;
 
 const isPageReadEvent = (event: any): boolean =>
   event?.type === 'tool_call' && (event.tool_name === 'read_page' || event.tool_name === 'select_tab') &&
@@ -2539,7 +2606,13 @@ const getEventKey = (event: any, index: number): string => {
   return `event-${index}-${event.type || 'unknown'}`;
 };
 
-const timelineEvents = computed(() => attachReasoningToTools(displayEvents.value, canAttachReasoning));
+const timelineEvents = computed(() => {
+  const shown = attachReasoningToTools(displayEvents.value, canAttachReasoning);
+  // A route with no answer to sit under stays in view after whatever the turn
+  // shows, rather than inside the folded steps: it is all the turn had to show.
+  const kept = keptRouteEvents.value;
+  return kept.length ? [...shown.filter((event: any) => !isRouteEventShown(event, kept)), ...kept] : shown;
+});
 
 // Long runs keep only their latest steps in view; anything still waiting on
 // the agent or the user stays out of the fold.
@@ -3284,6 +3357,9 @@ const getToolTitle = (event: any): string => {
   const catalogTitle = getCatalogToolTitle(t, event)
   if (catalogTitle) return catalogTitle
   if (event.pending) {
+    if (event.tool_name === 'mastery_design_path') {
+      return t('agentStream.mastery.route.designingTitle');
+    }
     if (event.tool_name === 'image_analysis') {
       return t('agentStream.toolStatus.imageAnalyzing');
     }
@@ -3446,6 +3522,9 @@ const skillScriptCommandLabel = (event: any): string => {
 const getToolDescription = (event: any): string => {
   if (event.tool_name === 'local_browser') return browserToolTitle(t, event);
   if (event.pending) {
+    if (event.tool_name === 'mastery_design_path') {
+      return t('agentStream.mastery.route.designingTitle');
+    }
     if (event.tool_name === 'image_analysis') {
       return t('agentStream.toolStatus.imageAnalyzing');
     }
@@ -3793,9 +3872,21 @@ const handleAddToKnowledge = (answerEvent: any) => {
       margin-top: 0;
     }
 
-    :deep(.mastery-card) {
+    :deep(.mastery-card),
+    :deep(.mastery-route),
+    :deep(.mastery-notice) {
       margin-top: 0;
     }
+  }
+}
+
+// A route being designed is a long call: the row says what it is doing and
+// how long it may take, where other rows have a result to show.
+.tool-event .mastery-route-wait {
+  padding-top: 4px;
+
+  .results-summary-text {
+    color: var(--td-text-color-secondary);
   }
 }
 
@@ -4104,6 +4195,12 @@ const handleAddToKnowledge = (answerEvent: any) => {
   padding: 0 2px;
   color: var(--td-text-color-placeholder);
   flex-shrink: 0;
+  // An inline SVG rests on the text baseline and leaves a descender gap under
+  // it; centring that box rode the chevron about 2px above its label.
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  line-height: 0;
 }
 
 .action-details {

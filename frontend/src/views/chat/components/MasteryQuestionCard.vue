@@ -38,6 +38,7 @@
         </button>
       </span>
     </div>
+    <div v-else-if="voided" class="mastery-card__meta" role="status">{{ t('agentStream.mastery.voidedNote') }}</div>
     <div v-else-if="skipped" class="mastery-card__meta" role="status">{{ t('agentStream.mastery.skippedNote') }}</div>
     <div v-else-if="stale" class="mastery-card__meta" role="status">{{ t('agentStream.mastery.staleNote') }}</div>
   </div>
@@ -69,16 +70,18 @@ const rulings = computed(() => masteryRulingsOf(host))
 const busy = computed(() => host?.busy.value === true)
 const grade = computed(() => rulings.value.grades.get(props.question.questionId) ?? null)
 const skipped = computed(() => rulings.value.skipped.has(props.question.questionId))
+// Voided by a repair: the question is closed, and nothing ruled on it counts.
+const voided = computed(() => rulings.value.voided.has(props.question.questionId))
 const rejection = computed(() => rulings.value.rejections.get(props.question.questionId) ?? null)
 // The question was completed before this card's reply reached the engine, so
 // there is nothing left on it to send.
 const stale = computed(() => rejection.value?.reason === 'stale_card')
 // The running turn is this card's answer on its way to the gate.
 const checking = computed(() => busy.value && host?.pending.value?.questionId === props.question.questionId)
-// A settled card is one the engine has closed: ruled on finally, skipped, or
-// completed elsewhere. A ruling that is not final hands the card back.
+// A settled card is one the engine has closed: ruled on finally, skipped,
+// voided, or completed elsewhere. A ruling that is not final hands the card back.
 const settled = computed(() =>
-  skipped.value || stale.value || (grade.value !== null && grade.value.result.final))
+  voided.value || skipped.value || stale.value || (grade.value !== null && grade.value.result.final))
 const locked = computed(() => settled.value || busy.value || !host)
 const ungraded = computed(() => grade.value?.result.result === 'ungraded')
 

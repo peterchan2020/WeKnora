@@ -88,6 +88,9 @@ type Compactor struct {
 	chatModel chat.Chat
 	estimator *agenttoken.Estimator
 	settings  Settings
+	// learnerMemory makes the summary a tutor's memory of the learner in
+	// place of the log of a task (see SetLearnerMemory).
+	learnerMemory bool
 }
 
 // New builds a compactor. It returns nil when compaction cannot run, so the
@@ -97,6 +100,16 @@ func New(chatModel chat.Chat, estimator *agenttoken.Estimator, settings Settings
 		return nil
 	}
 	return &Compactor{chatModel: chatModel, estimator: estimator, settings: settings.Normalize()}
+}
+
+// SetLearnerMemory chooses what a summary keeps. On, the summary is memory of
+// the learner for the tutor of a later turn — misconceptions, answers, what
+// worked and what did not — in place of the task log a working agent needs:
+// its goal, its progress and its next steps.
+func (c *Compactor) SetLearnerMemory(on bool) {
+	if c != nil {
+		c.learnerMemory = on
+	}
 }
 
 // Settings returns the normalized settings, including the derived threshold.
@@ -156,13 +169,10 @@ func (c *Compactor) summarizeHistory(ctx context.Context, p *Preparation) (strin
 	if len(p.MessagesToSummarize) == 0 {
 		return p.PreviousSummary, false
 	}
-	instructions := initialSummarizationInstructions
-	if p.PreviousSummary != "" {
-		instructions = updateSummarizationInstructions
-	}
 	budget := c.settings.summaryBudget()
 	text, err := c.summarize(
-		ctx, p.MessagesToSummarize, p.OmittedHistory, p.PreviousSummary, instructions, budget,
+		ctx, p.MessagesToSummarize, p.OmittedHistory, p.PreviousSummary,
+		c.historyInstructions(p.PreviousSummary != ""), budget,
 	)
 	if err != nil {
 		if ctx.Err() != nil {
@@ -171,6 +181,21 @@ func (c *Compactor) summarizeHistory(ctx context.Context, p *Preparation) (strin
 		return c.fallbackSummary(p.PreviousSummary, p.MessagesToSummarize, budget), true
 	}
 	return text, false
+}
+
+// historyInstructions is what the summarizer is asked for: the learner's
+// memory on a tutoring run, the log of a task otherwise.
+func (c *Compactor) historyInstructions(updating bool) string {
+	if c.learnerMemory {
+		if updating {
+			return updateLearnerMemoryInstructions
+		}
+		return initialLearnerMemoryInstructions
+	}
+	if updating {
+		return updateSummarizationInstructions
+	}
+	return initialSummarizationInstructions
 }
 
 // appendTurnPrefix adds the summary of a split turn's discarded head, so the

@@ -91,11 +91,14 @@ type recordingEngine struct {
 	interfaces.AgentEngine
 	turn    *types.MasteryTurnOpening
 	closing types.MasteryClosing
+	lesson  types.MasteryLesson
 }
 
 func (e *recordingEngine) SetMasteryTurn(turn *types.MasteryTurnOpening) { e.turn = turn }
 
 func (e *recordingEngine) SetMasteryClosing(closing types.MasteryClosing) { e.closing = closing }
+
+func (e *recordingEngine) SetMasteryLesson(lesson types.MasteryLesson) { e.lesson = lesson }
 
 // fakeMasteryCloser is the mastery service as far as a turn's closing goes.
 type fakeMasteryCloser struct {
@@ -154,6 +157,69 @@ func TestOpenMasteryTurnHandsTheEngineTheClosing(t *testing.T) {
 	require.NotNil(t, engine.turn)
 	require.Equal(t, mastery.StatusUnavailableNotice, engine.turn.Unavailable)
 	require.Nil(t, engine.closing, "a turn that read no route when it opened closes on none")
+}
+
+// fakeMasteryLessonRecorder is the mastery service as far as a turn's lesson
+// goes: it records what the turn reported.
+type fakeMasteryLessonRecorder struct {
+	*fakeMasteryOpener
+	calls               int
+	kpID, session, turn string
+	taught              []bool
+}
+
+func (f *fakeMasteryLessonRecorder) RecordLesson(_ context.Context, _ uint64, kpID, sessionID, turnID string,
+	taught bool,
+) error {
+	f.calls++
+	f.kpID, f.session, f.turn = kpID, sessionID, turnID
+	f.taught = append(f.taught, taught)
+	return nil
+}
+
+// The engine is told how the turn reports its lesson: the mastery service
+// records what became of the objective the turn opened on as the one to
+// teach, told by the engine whether the reply was a lesson — with the session
+// and the turn it was. A turn that read no route when it opened reports
+// nothing.
+func TestOpenMasteryTurnHandsTheEngineTheLesson(t *testing.T) {
+	recorder := &fakeMasteryLessonRecorder{fakeMasteryOpener: &fakeMasteryOpener{
+		opening: &types.MasteryTurnOpening{Snapshot: "status", TeachOnly: "kp-overview"},
+	}}
+	svc := &agentService{masteryService: recorder}
+	engine := &recordingEngine{}
+
+	svc.openMasteryTurn(tagTargetContext(), engine, tutorConfig(tools.ToolMasteryQuiz),
+		"session-1", "msg-1", nil, event.NewEventBus())
+	require.NotNil(t, engine.lesson)
+	require.Zero(t, recorder.calls, "nothing is recorded before the tutor is asked")
+
+	require.NoError(t, engine.lesson(tagTargetContext(), true))
+	require.NoError(t, engine.lesson(tagTargetContext(), false))
+	require.Equal(t, "kp-overview", recorder.kpID)
+	require.Equal(t, "session-1", recorder.session)
+	require.Equal(t, "msg-1", recorder.turn, "a turn is the assistant message it writes")
+	require.Equal(t, []bool{true, false}, recorder.taught, "each report reaches the service as it was made")
+
+	// A turn on no path has no lesson to report: whatever the engine says of
+	// it reaches nothing. A turn whose route could not be read is handed no
+	// way to report at all — nothing was read, so nothing is recorded.
+	unbound := &fakeMasteryLessonRecorder{fakeMasteryOpener: &fakeMasteryOpener{opening: nil}}
+	svc.masteryService = unbound
+	engine = &recordingEngine{}
+	svc.openMasteryTurn(tagTargetContext(), engine, tutorConfig(tools.ToolMasteryQuiz),
+		"session-1", "msg-2", nil, event.NewEventBus())
+	require.NotNil(t, engine.lesson)
+	require.NoError(t, engine.lesson(tagTargetContext(), true))
+	require.Zero(t, unbound.calls)
+
+	unread := &fakeMasteryLessonRecorder{fakeMasteryOpener: &fakeMasteryOpener{err: errors.New("the store is down")}}
+	svc.masteryService = unread
+	engine = &recordingEngine{}
+	svc.openMasteryTurn(tagTargetContext(), engine, tutorConfig(tools.ToolMasteryQuiz),
+		"session-1", "msg-3", nil, event.NewEventBus())
+	require.Nil(t, engine.lesson)
+	require.Zero(t, unread.calls)
 }
 
 func tutorConfig(allowed ...string) *types.AgentConfig {

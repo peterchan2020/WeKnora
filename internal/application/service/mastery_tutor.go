@@ -126,14 +126,14 @@ func (s *masteryService) Repair(ctx context.Context, tenantID uint64, pathID str
 }
 
 // Skip is mastery_skip_question: the open question is abandoned without an
-// attempt or mastery credit.
+// attempt or mastery credit, and its objective is left for later.
 func (s *masteryService) Skip(ctx context.Context, tenantID uint64, pathID string,
 ) (*mastery.ToolOutcome, error) {
 	refused, err := s.refuseDraft(ctx, tenantID, pathID, tools.ToolMasterySkipQuestion)
 	if refused != nil || err != nil {
 		return refused, err
 	}
-	return mastery.SkipTool(s.store(ctx, tenantID, pathID))
+	return mastery.SkipSettingAsideTool(s.store(ctx, tenantID, pathID))
 }
 
 // Defer is mastery_defer_objective: an objective is left for later, without
@@ -204,30 +204,71 @@ func (s *masteryService) OpenTurn(ctx context.Context, tenantID uint64, sessionI
 	if err != nil {
 		return nil, err
 	}
-	// Which objectives a question has to wait for the tutor to teach, as the
-	// rulings above left the route.
-	opening.TeachFirst, err = s.teachBeforeQuestion(ctx, tenantID, pathID)
-	if err != nil {
-		return nil, err
-	}
 	if opening.Seed == "" {
 		opening.Seed = mastery.OpeningSeed(stale, skipped, grade)
+	}
+	// Which objectives a question has to wait for the tutor to teach, as the
+	// rulings above left the route — and which objective this turn is only to
+	// teach, when the one it opens on asks for nothing else. A turn that was
+	// asked something of a route's card is not teaching it: a route awaiting
+	// confirmation teaches nothing, and the one just started is read like any
+	// other.
+	opening.TeachFirst, opening.TeachOnly, err = s.openingFacts(ctx, tenantID, pathID, opening.Seed)
+	if err != nil {
+		return nil, err
 	}
 	return opening, nil
 }
 
-// teachBeforeQuestion is the route's objectives a question has to wait for the
-// tutor to teach (see mastery.TeachBeforeQuestion); none on a route that
+// openingFacts is what the turn's gate and its lesson are told by the route as
+// the turn opens: the objectives a question has to wait for the tutor to teach
+// (see mastery.TeachBeforeQuestion), and the objective the turn is only to
+// teach — the next one, when it asks for no question and the seed does not
+// have the tutor doing something else. Nothing of either on a route that
 // cannot be read, where a question refused would be a question refused blind.
-func (s *masteryService) teachBeforeQuestion(ctx context.Context, tenantID uint64, pathID string,
-) (map[string]string, error) {
+func (s *masteryService) openingFacts(ctx context.Context, tenantID uint64, pathID, seed string,
+) (map[string]string, string, error) {
 	progress, err := s.LoadState(ctx, tenantID, pathID)
 	if err != nil {
 		logger.Warnf(ctx, "[Mastery] the route could not be read for what waits to be taught, path %s: %v",
 			pathID, err)
-		return nil, nil
+		return nil, "", nil
 	}
-	return mastery.TeachBeforeQuestion(progress), nil
+	teachOnly := ""
+	if seed == "" || seed == mastery.ConfirmSeed {
+		if next := mastery.NextObjective(progress, s.now(), ""); next.Action == "teach" &&
+			next.Requirement == mastery.RequirementFamiliar {
+			teachOnly = next.KnowledgePointID
+		}
+	}
+	return mastery.TeachBeforeQuestion(progress), teachOnly, nil
+}
+
+// RecordLesson keeps that the objective was taught, when the turn reported a
+// lesson: the gate of an objective that asks only for familiarity (see
+// mastery.RecordTaught). Nothing is kept for an objective that is not one of
+// those — an examined one is opened by its answers, not by a lesson — nor for
+// one already recorded.
+func (s *masteryService) RecordLesson(ctx context.Context, tenantID uint64, kpID, sessionID, turnID string,
+	taught bool,
+) error {
+	if !taught || kpID == "" {
+		return nil
+	}
+	binding, err := s.paths.GetSessionBinding(ctx, tenantID, sessionID)
+	if err != nil || binding == nil {
+		return err
+	}
+	return s.paths.Mutate(ctx, tenantID, binding.PathID, func(tx interfaces.MasteryPathTx) error {
+		progress := tx.Progress()
+		kp, _, _ := mastery.FindKnowledgePoint(progress, kpID)
+		if kp == nil || kp.Requirement() != mastery.RequirementFamiliar || mastery.IsTaught(progress, kpID) {
+			return nil
+		}
+		mastery.RecordTaught(progress, kpID, sessionID, turnID, tx.Now())
+		tx.Touch()
+		return nil
+	})
 }
 
 // CloseTurn is what a turn on a mastery path closes with. The tutor reads the

@@ -273,6 +273,9 @@ func masteryPathView(path *types.MasteryPath, progress *mastery.LearningProgress
 				ID: point.ID, Name: point.Name, Type: string(point.Type),
 				Prerequisites: append([]string(nil), point.PrerequisiteIDs...),
 			}
+			if requirement := point.Requirement(); requirement != mastery.RequirementMaster {
+				objective.Requirement = string(requirement)
+			}
 			if point.Page != nil {
 				objective.Page = &types.MasteryObjectivePage{
 					Slug: point.Page.Slug, Title: point.Page.Title, Idea: point.Page.Idea,

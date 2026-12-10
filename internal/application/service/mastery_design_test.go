@@ -366,7 +366,10 @@ func TestMasteryServiceDraftIsNotStudied(t *testing.T) {
 	require.Equal(t, "Read the notes and tell the definitions apart", route[0]["objective"])
 	points, ok := route[0]["knowledge_points"].([]map[string]any)
 	require.True(t, ok)
-	require.Equal(t, []map[string]any{{"name": "Definitions", "type": "memory"}}, points[:1])
+	// The design said no requirement of its objectives: each asks for the
+	// default, and the route it is shown on the card says so.
+	require.Equal(t, []map[string]any{{"name": "Definitions", "requirement": "understand", "type": "memory"}},
+		points[:1])
 	require.NotContains(t, status, "map", "nothing has been studied, so there is no map")
 	require.NotContains(t, status, "learning_stages")
 

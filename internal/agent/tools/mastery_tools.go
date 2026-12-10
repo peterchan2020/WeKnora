@@ -59,6 +59,9 @@ const masteryQuizDescription = "Pose a practice question for any objective type:
 	"wait for a reply, so call it last. Teach before you quiz: on an objective the learner has not " +
 	"been taught yet, or has just missed, a question is posed only from a reply that explains it " +
 	"first — the explanation written in this same reply, before the call — and is sent back otherwise. " +
+	"Not on an objective whose `requirement` is `familiar` or `none`: no question is asked on those " +
+	"— teach the first and go on — and never in the prose of a reply, which shows the learner a " +
+	"stem with nothing to answer on. " +
 	"The answer arrives as the next message: sent from the " +
 	"card, the engine grades it as that turn begins; written as an ordinary message, you grade " +
 	"it with mastery_grade. CONCEPT / DESIGN cards are practice only: their qualitative gate " +
@@ -86,7 +89,9 @@ const masteryAssessDescription = "Assess a CONCEPT or DESIGN objective after the
 
 const masterySkipDescription = "Abandon the currently open mastery question without grading " +
 	"it. This keeps every attempt and mastery level already earned, " +
-	"but gives no credit for the abandoned question. Use it only " +
+	"but gives no credit for the abandoned question. The objective the question was on is " +
+	"set aside with it: go on to the next objective mastery_status.next names, and do not " +
+	"pose another question on the skipped objective right away. Use it only " +
 	"when the learner explicitly asks to skip this question or the " +
 	"question is unrecoverably stuck; if mastery_status reports an " +
 	"answered interaction, retry mastery_grade first."

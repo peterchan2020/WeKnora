@@ -3267,6 +3267,8 @@ func (e *installAgentEngine) SetMasteryTurn(*types.MasteryTurnOpening) {}
 
 func (e *installAgentEngine) SetMasteryClosing(types.MasteryClosing) {}
 
+func (e *installAgentEngine) SetMasteryLesson(types.MasteryLesson) {}
+
 func (e *installAgentEngine) Resume(context.Context, string, string, []chat.Message,
 	[]byte, *types.AgentPrompt,
 ) (*types.AgentState, error) {

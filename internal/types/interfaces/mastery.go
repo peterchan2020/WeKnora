@@ -200,6 +200,13 @@ type MasteryService interface {
 	// openedWhole is whether the route was whole as the turn opened.
 	CloseTurn(ctx context.Context, tenantID uint64, sessionID, turnID string, openedWhole bool,
 	) (*types.AgentStep, error)
+	// RecordLesson keeps that the objective was taught, by the turn that
+	// opened on it as the one to teach and ended in a lesson — the only record
+	// an objective that asks for nothing but teaching has (see
+	// types.MasteryTurnOpening.TeachOnly). Nothing is kept for an objective
+	// that is examined, one already recorded, or a turn that taught nothing;
+	// kpID empty records nothing.
+	RecordLesson(ctx context.Context, tenantID uint64, kpID, sessionID, turnID string, taught bool) error
 	// HoldTurnPath takes the turn's lease on the path its session is bound to,
 	// for as long as the turn runs: a second conversation's turn on the same
 	// path is refused with an error wrapping the service's ErrMasteryPathBusy

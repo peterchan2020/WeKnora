@@ -126,6 +126,20 @@ const quizUndeliveredSynthesis = "<runtime_event>\n" +
 	"card, say what went wrong if the tool errors show it, and that they can ask " +
 	"again.\"}\n</runtime_event>"
 
+// A question the tutor wrote in the body of its reply is not on a card, and
+// only a card can show its options and take the answer. A round that never
+// selected mastery_quiz, and stopped on a stem in prose, is sent back with
+// this said — once, as a tutor that will not use the card is let to answer.
+const proseQuestionNotice = "<runtime_event>\n" +
+	"{\"source\":\"runtime\",\"type\":\"question_in_prose\",\"message\":\"Your reply " +
+	"asks the learner a choice question in its own text, and no question card was " +
+	"posted: what they see is a stem with nothing under it to answer. A question " +
+	"reaches the learner only through mastery_quiz. If this is a question on an " +
+	"objective, call mastery_quiz now with its question, options and " +
+	"expected_answer, and write nothing that asks it in prose; if the objective " +
+	"asks only to be taught, take the question out and finish your reply without " +
+	"it.\"}\n</runtime_event>"
+
 func toolExecutionTimeout(toolName string, arguments ...string) time.Duration {
 	if toolName == "local_browser" && len(arguments) > 0 {
 		var input struct {

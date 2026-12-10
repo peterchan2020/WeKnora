@@ -112,6 +112,9 @@ type AgentEngine struct {
 	// masteryClosing reads the status of the path a turn is on as the turn
 	// leaves it, when the turn has a word to add on it; see SetMasteryClosing.
 	masteryClosing types.MasteryClosing
+	// masteryLesson reports, as a turn that opened on an objective only to be
+	// taught ends, whether its reply taught it; see SetMasteryLesson.
+	masteryLesson types.MasteryLesson
 }
 
 // maxSteerOverruns caps loop-end injects past MaxIterations. One extra round
@@ -189,6 +192,14 @@ func (e *AgentEngine) SetMasteryTurn(turn *types.MasteryTurnOpening) {
 // only of a turn that touched the path; nil clears it.
 func (e *AgentEngine) SetMasteryClosing(closing types.MasteryClosing) {
 	e.masteryClosing = closing
+}
+
+// SetMasteryLesson records how a turn on a mastery path reports its lesson:
+// asked once the tutor is done, and only of a turn that opened on an
+// objective nothing but teaching records (see MasteryTurnOpening.TeachOnly);
+// nil clears it.
+func (e *AgentEngine) SetMasteryLesson(lesson types.MasteryLesson) {
+	e.masteryLesson = lesson
 }
 
 // SetPageContext records the WeKnora page the user has open for this turn;
@@ -566,6 +577,56 @@ func (e *AgentEngine) recordClosingStatus(ctx context.Context, state *types.Agen
 	e.publishRuling(ctx, state, sessionID, *step)
 }
 
+// recordMasteryLesson reports the turn's lesson to the path, before the
+// status is read as the turn leaves it. Only a turn that opened on an
+// objective nothing but teaching records is asked (see
+// MasteryTurnOpening.TeachOnly), and whether it taught is lessonGiven's.
+func (e *AgentEngine) recordMasteryLesson(ctx context.Context, state *types.AgentState) {
+	if e.masteryLesson == nil || e.masteryTurn == nil || e.masteryTurn.TeachOnly == "" {
+		return
+	}
+	taught := e.lessonGiven(state)
+	if err := e.masteryLesson(ctx, taught); err != nil {
+		logger.Warnf(ctx, "[Mastery] the lesson on objective %s could not be recorded, session %s: %v",
+			e.masteryTurn.TeachOnly, e.sessionID, err)
+	}
+}
+
+// lessonGiven reports a turn that taught the objective it opened on. The turn
+// ended whole with an explanation standing as its answer — a turn cut short,
+// or one that answered something else in a line, taught nothing — it did not
+// move the route on from that objective, and the learner asked for the lesson
+// rather than for something else (see mastery.ContinuesLesson): a long reply
+// to "看一下学习进度" is a progress report, not a lesson. The route's own card
+// asks for the turn that starts it in its own words, which are the learner's
+// "go on".
+func (e *AgentEngine) lessonGiven(state *types.AgentState) bool {
+	if !state.IsComplete || lessonSetAside(state.RoundSteps) {
+		return false
+	}
+	if !mastery.Teaches(agenttools.StripThinkBlocks(state.FinalAnswer)) {
+		return false
+	}
+	return e.masteryTurn.Seed == mastery.ConfirmSeed || mastery.ContinuesLesson(e.turnQuery())
+}
+
+// lessonSetAside reports a turn that ran one of the tutor's tools that moves
+// the route on from the objective it opened on: a question declined, an
+// objective deferred, the route designed again. What the tutor taught after
+// that was the next objective, and is not the lesson this turn opened for.
+func lessonSetAside(steps types.AgentSteps) bool {
+	for _, step := range steps {
+		for _, call := range step.ToolCalls {
+			switch call.Name {
+			case agenttools.ToolMasterySkipQuestion, agenttools.ToolMasteryDeferObjective,
+				agenttools.ToolMasteryDesignPath:
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // touchedMasteryPath reports a turn that ran one of the tutor's tools on the
 // path other than the one that only reads it: the tutor's own call, or the
 // engine's ruling on a card. It is the service's rule for which run holds a
@@ -796,6 +857,27 @@ func (g *loopGuards) noteMasteryDelivery(calls []types.ToolCall) {
 // prose: the learner answers the card, and there is none to answer.
 func (g *loopGuards) quizUndelivered() bool {
 	return g.quizRequested && !g.cardPosted
+}
+
+// questionOwed is the notice a finishing round is sent back with when the
+// turn leaves the learner without a question it led them to expect, or "" when
+// it leaves none. Two ways lead there, and both end in a learner reading an
+// answer with nothing to answer on: the turn selected mastery_quiz and no card
+// reached them, or — having selected nothing — the reply asks its question in
+// prose (see mastery.PosesQuestionInProse). A card that was posted this turn
+// settles either.
+func (e *AgentEngine) questionOwed(response *types.ChatResponse, guards *loopGuards) string {
+	if guards.cardPosted {
+		return ""
+	}
+	if guards.quizUndelivered() {
+		return quizUndeliveredNotice
+	}
+	if e.masteryTurn != nil &&
+		mastery.PosesQuestionInProse(agenttools.StripThinkBlocks(response.Content)) {
+		return proseQuestionNotice
+	}
+	return ""
 }
 
 // callsMasteryCard reports whether a reply asks for a mastery card.
@@ -1495,22 +1577,24 @@ func (e *AgentEngine) runReActIteration(
 			e.closeAnswerStream(ctx, sessionID, verdict.answerID, verdict.truncated)
 			return iterOutcomeBreak, nil
 		}
-		// The turn selected a mastery_quiz and no question card reached the
-		// learner, and now the model has stopped to answer in prose. A question
-		// is delivered by its card or not at all, so the round is sent back
-		// with that said plainly — once. A quiz the path cannot take is refused
-		// for good, and the tutor's account of why is then its answer. What it
-		// wrote stays on the record as progress, not as a final answer.
-		if guards.quizUndelivered() && !guards.quizDeliveryUrged && len(response.ToolCalls) == 0 &&
-			!verdict.truncated && response.FinishReason != "content_filter" &&
+		// The turn leaves the learner with a question to answer and no card to
+		// answer on: it selected a mastery_quiz that posted none, or it asked
+		// the question in the prose of its reply. A question is delivered by
+		// its card or not at all, so the round is sent back with that said
+		// plainly — once. A quiz the path cannot take is refused for good, and
+		// the tutor's account of why is then its answer. What it wrote stays
+		// on the record as progress, not as a final answer.
+		if owed := e.questionOwed(response, guards); owed != "" && !guards.quizDeliveryUrged &&
+			len(response.ToolCalls) == 0 && !verdict.truncated &&
+			response.FinishReason != "content_filter" &&
 			e.withinIterationBudget(state.CurrentRound+1) {
 			guards.quizDeliveryUrged = true
-			logger.Warnf(ctx, "[Agent][Round-%d] mastery_quiz was called but no question card was "+
-				"posted; sending the round back", round)
+			logger.Warnf(ctx, "[Agent][Round-%d] a question was not put on a card; "+
+				"sending the round back", round)
 			e.publishProgress(ctx, state, response, &step, sessionID)
 			state.RoundSteps = append(state.RoundSteps, step)
 			*messagesPtr = e.appendToolResults(*messagesPtr, step)
-			guards.pendingRuntimeNotice = quizUndeliveredNotice
+			guards.pendingRuntimeNotice = owed
 			return iterOutcomeNext, nil
 		}
 		// Loop-end inject: a user message queued while this finishing round

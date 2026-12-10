@@ -245,13 +245,15 @@ func TestMasteryServiceDraftPathBuildsItsOutline(t *testing.T) {
 	require.Equal(t, types.MasteryModuleView{
 		ID: "path-1_m0", Name: "Vectors", Order: 0,
 		Objective: "Read a vector space and name a basis",
+		// The design classified none of its objectives: each asks to be
+		// understood, the default, and the route's card says so.
 		KnowledgePoints: []types.MasteryObjectiveView{
-			{ID: "path-1_m0_kp0", Name: "Basis", Type: "memory"},
-			{ID: "path-1_m0_kp1", Name: "Dimension", Type: "concept"},
+			{ID: "path-1_m0_kp0", Name: "Basis", Type: "memory", Requirement: "understand"},
+			{ID: "path-1_m0_kp1", Name: "Dimension", Type: "concept", Requirement: "understand"},
 		},
 	}, view.Modules[0])
 	require.Equal(t, []types.MasteryObjectiveView{
-		{ID: "path-1_m2_kp0", Name: "Continuity", Type: "concept"},
+		{ID: "path-1_m2_kp0", Name: "Continuity", Type: "concept", Requirement: "understand"},
 	}, view.Modules[2].KnowledgePoints)
 
 	// The aggregate holds the route the view shows, and opens on its first module.

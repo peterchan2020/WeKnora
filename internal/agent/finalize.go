@@ -288,8 +288,10 @@ func (e *AgentEngine) handleMaxIterations(
 func (e *AgentEngine) emitCompletionEvent(
 	ctx context.Context, state *types.AgentState, sessionID, messageID string, startTime time.Time,
 ) {
-	// The status the turn leaves the route on is the turn's last word on it,
-	// and travels with the record.
+	// The lesson a turn that opened on an objective only to be taught gave
+	// is recorded first; the status the turn leaves the route on — its last
+	// word on it — is read after it, and travels with the record.
+	e.recordMasteryLesson(ctx, state)
 	e.recordClosingStatus(ctx, state, sessionID)
 	steps := state.RoundSteps
 	if state.SuspendedStep != nil {

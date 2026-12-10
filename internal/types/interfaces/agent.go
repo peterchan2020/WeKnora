@@ -66,6 +66,12 @@ type AgentEngine interface {
 	// that touched the path. nil clears it. Must be called before Execute.
 	SetMasteryClosing(closing types.MasteryClosing)
 
+	// SetMasteryLesson records how a turn on a mastery path reports its
+	// lesson (see types.MasteryLesson), asked once the tutor is done and only
+	// of a turn that opened on an objective nothing but teaching records.
+	// nil clears it. Must be called before Execute.
+	SetMasteryLesson(lesson types.MasteryLesson)
+
 	// Resume continues a suspended run from its saved snapshot, delivering
 	// the answered prompt to the call it was blocked on. Use instead of
 	// Execute; EnableSuspension still applies.

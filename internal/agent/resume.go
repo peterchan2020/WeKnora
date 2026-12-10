@@ -196,7 +196,9 @@ func (e *AgentEngine) finishPendingRound(
 	}
 
 	round := iteration + 1
-	e.beginRound(step, calls)
+	// The round's reply called a tool that asked the learner something, so
+	// its text was a preamble rather than teaching.
+	e.beginRound(step, calls, false)
 	defer e.endRound()
 	for i, done := range step.ToolCalls {
 		e.recordCall(i, done)

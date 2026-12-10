@@ -56,7 +56,10 @@ const masteryQuizDescription = "Pose a practice question for any objective type:
 	"CONCEPT, or DESIGN. This one call registers the expected answer with the engine for exact or " +
 	"semantic grading (you never re-state the answer later) AND puts the question in front of the " +
 	"learner on its own answer card — do not call ask_user for it. THE TURN ENDS HERE: it does not " +
-	"wait for a reply, so call it last. The answer arrives as the next message: sent from the " +
+	"wait for a reply, so call it last. Teach before you quiz: on an objective the learner has not " +
+	"been taught yet, or has just missed, a question is posed only from a reply that explains it " +
+	"first — the explanation written in this same reply, before the call — and is sent back otherwise. " +
+	"The answer arrives as the next message: sent from the " +
 	"card, the engine grades it as that turn begins; written as an ordinary message, you grade " +
 	"it with mastery_grade. CONCEPT / DESIGN cards are practice only: their qualitative gate " +
 	"still requires the learner's own explanation assessed through mastery_assess; quiz " +

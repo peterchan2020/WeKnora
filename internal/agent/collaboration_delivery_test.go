@@ -148,7 +148,7 @@ func TestCollaborationPromptSnapshotPreservesDeliveryOrder(t *testing.T) {
 	owned.Seen = 2
 	initial.recordSteerMessage("steer", "NEW_USER_GUIDANCE")
 	initial.beginRound(types.AgentStep{Thought: "APPROVAL_ROUND", UserMessagesBefore: []string{"steer"}},
-		[]types.LLMToolCall{{ID: "approved", Function: types.FunctionCall{Name: "approved_action", Arguments: `{}`}}})
+		[]types.LLMToolCall{{ID: "approved", Function: types.FunctionCall{Name: "approved_action", Arguments: `{}`}}}, false)
 	snap, err := initial.snapshot(0)
 	require.NoError(t, err)
 	data, err := json.Marshal(snap)

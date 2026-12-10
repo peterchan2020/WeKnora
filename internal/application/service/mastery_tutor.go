@@ -168,6 +168,13 @@ func (s *masteryService) OpenTurn(ctx context.Context, tenantID uint64, sessionI
 		return nil, err
 	}
 	opening := &types.MasteryTurnOpening{}
+	if binding != nil {
+		// Where the route stood before anything in this turn touched it. The
+		// rulings below are the turn's own work — the answer graded as the
+		// turn opens may be the one that masters the route — so the turn is
+		// not read as having opened on what they left.
+		opening.Complete = s.routeWhole(ctx, tenantID, binding.PathID)
+	}
 	if submitted := action.Normalize(); submitted != nil {
 		opening.Steps, opening.Seed = s.actOnRoute(ctx, tenantID, sessionID, turnID, binding, submitted, models)
 	}
@@ -191,7 +198,15 @@ func (s *masteryService) OpenTurn(ctx context.Context, tenantID uint64, sessionI
 		skipped = dropped
 		opening.Steps = append(opening.Steps, steps...)
 	}
+	// The tutor's snapshot comes after the rulings, so it already shows the
+	// attempt; which route it describes is not what the turn opened on.
 	opening.Snapshot, err = s.snapshot(ctx, tenantID, pathID, sessionID)
+	if err != nil {
+		return nil, err
+	}
+	// Which objectives a question has to wait for the tutor to teach, as the
+	// rulings above left the route.
+	opening.TeachFirst, err = s.teachBeforeQuestion(ctx, tenantID, pathID)
 	if err != nil {
 		return nil, err
 	}
@@ -199,6 +214,54 @@ func (s *masteryService) OpenTurn(ctx context.Context, tenantID uint64, sessionI
 		opening.Seed = mastery.OpeningSeed(stale, skipped, grade)
 	}
 	return opening, nil
+}
+
+// teachBeforeQuestion is the route's objectives a question has to wait for the
+// tutor to teach (see mastery.TeachBeforeQuestion); none on a route that
+// cannot be read, where a question refused would be a question refused blind.
+func (s *masteryService) teachBeforeQuestion(ctx context.Context, tenantID uint64, pathID string,
+) (map[string]string, error) {
+	progress, err := s.LoadState(ctx, tenantID, pathID)
+	if err != nil {
+		logger.Warnf(ctx, "[Mastery] the route could not be read for what waits to be taught, path %s: %v",
+			pathID, err)
+		return nil, nil
+	}
+	return mastery.TeachBeforeQuestion(progress), nil
+}
+
+// CloseTurn is what a turn on a mastery path closes with. The tutor reads the
+// route's status as the turn opens and works on from there, so nothing else
+// would tell the learner's conversation where the turn left the route — and
+// the turn that masters its last objective is the one that finishes it. The
+// status is read again as the turn leaves it, as the tutor's own call reads
+// it, and comes back as that call's result when the route is whole where it
+// opened not whole, or the other way round. While the route stands as it did
+// there is nothing to say that the conversation has not been shown. A draft
+// is never whole: nothing on it has been studied.
+func (s *masteryService) CloseTurn(ctx context.Context, tenantID uint64, sessionID, turnID string,
+	openedWhole bool,
+) (*types.AgentStep, error) {
+	binding, err := s.paths.GetSessionBinding(ctx, tenantID, sessionID)
+	if err != nil || binding == nil {
+		return nil, err
+	}
+	outcome, err := s.Status(ctx, tenantID, binding.PathID, mastery.StatusOptions{
+		Now: s.now(), SessionID: sessionID,
+	})
+	if err != nil {
+		return nil, err
+	}
+	payload, _ := outcome.Metadata["mastery_status"].(map[string]any)
+	if !outcome.Success || routeIsWhole(payload) == openedWhole {
+		return nil, nil
+	}
+	step := rulingStep(types.MasteryToolCallIDPrefix+"status-"+turnID, tools.ToolMasteryStatus,
+		mastery.ToolArgs{}, &types.ToolResult{
+			Success: true, Output: outcome.Content,
+			Data: tools.MasteryToolData(tools.ToolMasteryStatus, outcome.Metadata),
+		})
+	return &step, nil
 }
 
 // masteryRouteCallID is the call a turn's route action is published under: one
@@ -418,9 +481,10 @@ func rejectedAs(steps types.AgentSteps, reason string) bool {
 	return detail["reason"] == reason
 }
 
-// rulingStep is one ruling as the turn keeps it: a tool result under the
-// engine's own call id, so it is published like any other and left out of
-// what the model is handed back as its own calls.
+// rulingStep is one of the engine's own records as the turn keeps it — a
+// ruling on the learner's card, or the status it read once the tutor was
+// done: a tool result under the engine's own call id, so it is published like
+// any other and left out of what the model is handed back as its own calls.
 func rulingStep(callID, tool string, args mastery.ToolArgs, result *types.ToolResult) types.AgentStep {
 	shown := map[string]any{}
 	for key, value := range args {
@@ -452,6 +516,32 @@ func (s *masteryService) snapshot(ctx context.Context, tenantID uint64, pathID, 
 		return "", err
 	}
 	return mastery.SnapshotHeader + strings.TrimSuffix(text.String(), "\n"), nil
+}
+
+// routeWhole is whether the route of a path is whole, as its map counts it,
+// read without the working brief a turn's tutor reads. A route that cannot be
+// read is taken as not whole: the turn then closes with the status if it
+// leaves one that is, which says no more than is true.
+func (s *masteryService) routeWhole(ctx context.Context, tenantID uint64, pathID string) bool {
+	progress, err := s.LoadState(ctx, tenantID, pathID)
+	if err != nil {
+		logger.Warnf(ctx, "[Mastery] the route could not be read as a turn opened, path %s: %v", pathID, err)
+		return false
+	}
+	return mapIsWhole(mastery.MapSummary(progress, s.now()))
+}
+
+// routeIsWhole says whether every objective of the route a status payload
+// describes is mastered, as the route's map counts it. A payload with no map
+// — a route still a draft, or one with nothing to practise — is not whole.
+func routeIsWhole(payload map[string]any) bool {
+	overview, _ := payload["map"].(map[string]any)
+	return mapIsWhole(overview)
+}
+
+// mapIsWhole says whether a route's map counts every objective mastered.
+func mapIsWhole(overview map[string]any) bool {
+	return overview["complete"] == true
 }
 
 // question is the path's question of that id, nil when there is none.

@@ -327,7 +327,11 @@ func TestMasteryTutorShipsWithItsPrompt(t *testing.T) {
 			// Maths go between dollar delimiters (DeepTutor's shared math_latex
 			// rule), and a lesson the learner names is the lesson worked in.
 			"Always write maths as LaTeX between dollar delimiters", "$$...$$ displayed",
-			"When the learner names a lesson to revisit", "review one lesson silently turn into teaching a different one",
+			"When the learner names a lesson", "let a request for one lesson silently turn into another",
+			// A route is taught before it is quizzed; a learner who asks to be
+			// taught gets the lesson, not a third question over an unexplained gap.
+			"- **`teach`** (untouched, teach-first route)", "The learner asks to be taught",
+			"the engine sends back a question posed with no explanation",
 			// What a design left out or could not read is the tutor's to tell,
 			// and material unread when the route was designed is never taught from.
 			"`design_notes`", "`must_cover`", "Cover these files too", "never pretend to have read it",
@@ -342,7 +346,8 @@ func TestMasteryTutorShipsWithItsPrompt(t *testing.T) {
 			"语言课程要守住它的目标语言", "绝不能换成回复语言里的同类内容",
 			"那段摘要是对学习者的记忆", "不是来源证据",
 			"数学一律用 LaTeX 写在美元定界符里", "不要把公式放进反引号",
-			"学习者点名要复习某一课时", "把「复习这一课」悄悄变成教另一课",
+			"学习者点名某一课", "把他点的这一课悄悄换成另一课",
+			"- **`teach`（未触碰，先教后考）**", "学习者要你讲、要你教、要你带着读", "没有讲解的出题会被引擎退回",
 			"`design_notes`", "`must_cover`", "把这些文件也覆盖", "不要假装读过它",
 			"就用 `mastery_repair_question` 修复", "不要把这次假阴性留作证据", "申诉本身不是掌握证明",
 		},
@@ -350,7 +355,7 @@ func TestMasteryTutorShipsWithItsPrompt(t *testing.T) {
 	mounted := []string{
 		"mastery_status", "mastery_quiz", "mastery_grade", "mastery_assess",
 		"mastery_skip_question", "mastery_defer_objective", "mastery_repair_question",
-		"answer_pending", "probe", "practice", "assess", "review", "complete",
+		"answer_pending", "probe", "teach", "practice", "assess", "review", "complete",
 		// The language rule is read off the path's name or goal, both of which
 		// the status snapshot carries.
 		"path_name",

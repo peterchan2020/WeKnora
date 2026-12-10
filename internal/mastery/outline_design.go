@@ -173,6 +173,14 @@ type DesignedOutline struct {
 	// Unavailable is the material that could not be read for the design, as
 	// the materials named it.
 	Unavailable []OutlineUnavailable
+	// Name is what a model called the route, as it named its modules; empty
+	// where the learner named it or no model was asked.
+	Name string
+	// Learning is the route as it was cut from a knowledge base's learning
+	// graph, and Pages the pages it was cut from. Both nil for a route a model
+	// designed from a skeleton.
+	Learning *LearningPlan
+	Pages    map[string]*LearningPage
 }
 
 // DesignOutline has the model design a route and keeps only one that
@@ -495,6 +503,10 @@ func outlinePrompts(request OutlineRequest, withThemes bool) (system, user strin
 	}
 	if len(materials.Documents) > 0 {
 		system += pickText(outlineDocumentsZH, outlineDocumentsEN, request.Language)
+		// Only the learner's words say whether the material is what they want
+		// to be taken through, so the case is put to the model rather than
+		// decided here.
+		system += pickText(outlineGuidedZH, outlineGuidedEN, request.Language)
 	}
 	if len(materials.Excerpts) > 0 {
 		system += pickText(outlineExcerptsZH, outlineExcerptsEN, request.Language)
@@ -849,6 +861,18 @@ const outlineDocumentsZH = `
 
 const outlineExcerptsZH = `
 "excerpts" 是学习者绑定的材料里与学习目的地相关的段落：它们说明这个目标在这些材料里讲的是什么，而不是材料的目录。
+`
+
+// A goal that asks to be taken through the bound material — translated and
+// read paragraph by paragraph — came back as a route on how to translate and
+// how to take notes: the architect is told to design abilities, and read the
+// learner's phrasing as the ability. The material itself was never walked.
+const outlineGuidedZH = `
+学习者要你带着他学的是这份材料本身时——比如帮他翻译并逐段学习这本书、带他读这篇论文、按章节讲解这份文档——路线就沿着材料自身的顺序走：模块对应材料的章或部分，按原文的先后排列；每个目标对应该部分实际讲到的一件事。不要把他说话的方式（翻译、做笔记、逐段精读）做成要攻克的目标：翻译和讲解是导师替他做的事，不是他要学会的科目。
+`
+
+const outlineGuidedEN = `
+When the learner asks to be taken through this material itself — to have it translated for them and read paragraph by paragraph or chapter by chapter — the route follows the material's own order: one module per chapter or part, in the order the material has them, and each objective one thing that part actually says. Do not make objectives out of the way they phrased the ask (translating, note-taking, close reading): the tutor translates and explains for them; that is not the subject they are learning.
 `
 
 const outlineUserZH = `为下面的主题设计精通路线。

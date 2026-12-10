@@ -44,6 +44,9 @@ type masteryService struct {
 	// pages of a knowledge base, and the documents it holds.
 	wikiPages interfaces.WikiPageService
 	knowledge interfaces.KnowledgeService
+	// learning is the learning graph of a knowledge base's wiki: the route a
+	// wiki teaches is cut from it, page by page.
+	learning interfaces.WikiLearningGraphService
 	// now is the engine's clock, in seconds; a test pins it.
 	now   func() float64
 	wall  func() time.Time
@@ -61,11 +64,11 @@ type masteryService struct {
 func NewMasteryService(paths interfaces.MasteryPathRepository,
 	sessions interfaces.SessionRepository, models interfaces.ModelService,
 	knowledgeBases interfaces.KnowledgeBaseService, wikiPages interfaces.WikiPageService,
-	knowledge interfaces.KnowledgeService,
+	knowledge interfaces.KnowledgeService, learning interfaces.WikiLearningGraphService,
 ) interfaces.MasteryService {
 	return &masteryService{
 		paths: paths, sessions: sessions, models: models, knowledgeBases: knowledgeBases,
-		wikiPages: wikiPages, knowledge: knowledge,
+		wikiPages: wikiPages, knowledge: knowledge, learning: learning,
 		now:   func() float64 { return float64(time.Now().UnixNano()) / 1e9 },
 		wall:  time.Now,
 		newID: uuid.NewString,
@@ -126,6 +129,10 @@ func (s *masteryService) createPath(ctx context.Context, tenantID uint64, userID
 	id := newID()
 	progress := mastery.NewLearningProgress(id, s.now())
 	progress.Name = name
+	// A route is taught before it is quizzed, unless the learner asked to be
+	// tested: nobody is asked how they want to be taught, so it is read off
+	// their goal.
+	progress.SetTeachingStrategyFrom(goal)
 	description := ""
 	if outline != nil {
 		// The path opens on the first of its modules, as a route installed
@@ -133,6 +140,9 @@ func (s *masteryService) createPath(ctx context.Context, tenantID uint64, userID
 		mastery.ReplaceModules(progress, outline.Modules)
 		progress.CurrentModuleID, progress.CurrentKpIndex = outline.Modules[0].ID, 0
 		description = outline.Description
+		// On a route cut from a learning graph an objective's prerequisites
+		// are its gates; the engine reads them off the objectives themselves.
+		progress.PrerequisiteGating = outline.Learning != nil
 	}
 	state, err := json.Marshal(progress)
 	if err != nil {

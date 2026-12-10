@@ -109,6 +109,9 @@ type AgentEngine struct {
 	// path's status as the turn reads it, and the rulings the engine made on
 	// the learner's card before the model was asked anything.
 	masteryTurn *types.MasteryTurnOpening
+	// masteryClosing reads the status of the path a turn is on as the turn
+	// leaves it, when the turn has a word to add on it; see SetMasteryClosing.
+	masteryClosing types.MasteryClosing
 }
 
 // maxSteerOverruns caps loop-end injects past MaxIterations. One extra round
@@ -179,6 +182,13 @@ func (e *AgentEngine) SetQuestionOrigin(origin *QuestionOriginInfo) {
 // learner's card before the model was asked anything; nil clears it.
 func (e *AgentEngine) SetMasteryTurn(turn *types.MasteryTurnOpening) {
 	e.masteryTurn = turn
+}
+
+// SetMasteryClosing records how a turn on a mastery path closes: the reader of
+// the route's status as the turn leaves it, asked once the tutor is done and
+// only of a turn that touched the path; nil clears it.
+func (e *AgentEngine) SetMasteryClosing(closing types.MasteryClosing) {
+	e.masteryClosing = closing
 }
 
 // SetPageContext records the WeKnora page the user has open for this turn;
@@ -522,32 +532,80 @@ func (e *AgentEngine) Execute(
 
 // recordOpeningRulings puts the rulings the engine made before this turn
 // started on the turn's record, and publishes them as the tool results they
-// are: the card the learner answered shows its verdict at once, and again
-// after a reload, since the record is what persists. They are not the model's
-// calls — nothing here hands them to the model, whose briefing states the
-// ruling instead — and no round of the loop counts them as work it did.
+// are.
 func (e *AgentEngine) recordOpeningRulings(ctx context.Context, state *types.AgentState, sessionID string) {
 	if e.masteryTurn == nil {
 		return
 	}
 	for _, step := range e.masteryTurn.Steps {
-		state.RoundSteps = append(state.RoundSteps, step)
+		e.publishRuling(ctx, state, sessionID, step)
+	}
+}
+
+// recordClosingStatus keeps the route's status with the turn that finished
+// the route, or reopened it, and publishes it as the status tool's result —
+// after everything the tutor said, as the turn's last word on the route. Only
+// a turn that touched the path can have left it other than it opened, so only
+// such a turn is asked. Whatever goes wrong reading the status leaves the
+// turn as the tutor made it.
+func (e *AgentEngine) recordClosingStatus(ctx context.Context, state *types.AgentState, sessionID string) {
+	if e.masteryClosing == nil || !touchedMasteryPath(state.RoundSteps) {
+		return
+	}
+	step, err := e.masteryClosing(ctx, e.masteryTurn != nil && e.masteryTurn.Complete)
+	if err != nil {
+		logger.Warnf(ctx, "[Mastery] the route's status could not be read as the turn ended, session %s: %v",
+			sessionID, err)
+		return
+	}
+	if step == nil {
+		return
+	}
+	// It comes after the tutor's last round, and is kept there.
+	step.Iteration = state.CurrentRound
+	e.publishRuling(ctx, state, sessionID, *step)
+}
+
+// touchedMasteryPath reports a turn that ran one of the tutor's tools on the
+// path other than the one that only reads it: the tutor's own call, or the
+// engine's ruling on a card. It is the service's rule for which run holds a
+// path (see masteryReachesAPath), read off what the turn did.
+func touchedMasteryPath(steps types.AgentSteps) bool {
+	for _, step := range steps {
 		for _, call := range step.ToolCalls {
-			e.eventBus.Emit(ctx, event.Event{
-				ID:        call.ID + "-tool-hint",
-				Type:      event.EventAgentToolCall,
-				SessionID: sessionID,
-				Data: event.AgentToolCallData{
-					ToolCallID: call.ID,
-					ToolName:   call.ExecutionName(),
-					Arguments: agenttools.SanitizeToolCallArgsForClient(
-						call.ExecutionName(), call.ExecutionArgs()),
-					Iteration: step.Iteration,
-					Hint:      formatToolHint(call.ExecutionName(), call.ExecutionArgs()),
-				},
-			})
-			e.emitToolOutcome(ctx, call, step.Iteration, sessionID)
+			if call.Name != agenttools.ToolMasteryStatus && agenttools.IsMasteryTool(call.Name) {
+				return true
+			}
 		}
+	}
+	return false
+}
+
+// publishRuling puts one of the engine's own records on the turn's, and
+// publishes it as the tool result it is: the card the learner answered shows
+// its verdict at once, and again after a reload, since the record is what
+// persists. It is not the model's call — nothing here hands it to the model,
+// whose briefing states the ruling instead — and no round of the loop counts
+// it as work it did.
+func (e *AgentEngine) publishRuling(ctx context.Context, state *types.AgentState, sessionID string,
+	step types.AgentStep,
+) {
+	state.RoundSteps = append(state.RoundSteps, step)
+	for _, call := range step.ToolCalls {
+		e.eventBus.Emit(ctx, event.Event{
+			ID:        call.ID + "-tool-hint",
+			Type:      event.EventAgentToolCall,
+			SessionID: sessionID,
+			Data: event.AgentToolCallData{
+				ToolCallID: call.ID,
+				ToolName:   call.ExecutionName(),
+				Arguments: agenttools.SanitizeToolCallArgsForClient(
+					call.ExecutionName(), call.ExecutionArgs()),
+				Iteration: step.Iteration,
+				Hint:      formatToolHint(call.ExecutionName(), call.ExecutionArgs()),
+			},
+		})
+		e.emitToolOutcome(ctx, call, step.Iteration, sessionID)
 	}
 }
 
@@ -722,7 +780,9 @@ func (g *loopGuards) resetFailedToolCallStreak() {
 // model selected, and a card of its that reached the learner.
 func (g *loopGuards) noteMasteryDelivery(calls []types.ToolCall) {
 	for _, call := range calls {
-		if agenttools.IsMasteryQuizTool(call.Name) {
+		// A call put back for teaching selected no question: the tutor owes
+		// no card and may end its turn with the explanation alone.
+		if agenttools.IsMasteryQuizTool(call.Name) && !agenttools.IsTeachFirstRefusal(call.Result) {
 			g.quizRequested = true
 		}
 	}
@@ -1643,7 +1703,7 @@ func (e *AgentEngine) runRoundTools(
 	step *types.AgentStep,
 	sessionID, assistantMessageID string,
 ) bool {
-	e.beginRound(*step, response.ToolCalls)
+	e.beginRound(*step, response.ToolCalls, replyTeaches(response))
 	suspended := e.executeToolCalls(ctx, response, step, state.CurrentRound, sessionID, assistantMessageID)
 	e.endRound()
 	step.BackgroundSeenIDs = e.takeBackgroundSeen()

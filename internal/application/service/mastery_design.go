@@ -140,33 +140,47 @@ func (s *masteryService) DesignPath(ctx context.Context, tenantID uint64, userID
 	if name != "" {
 		topic = name
 	}
-	outline := s.groundMaterials(ctx, tenantID, materials, goal)
-	if len(outline.Documents) == 0 && len(outline.Themes) == 0 && len(outline.Excerpts) == 0 {
-		// Material was bound, and nothing of it could be read.
-		return nil, interfaces.ErrMasterySourcesUnreadable
-	}
-	designRequest := mastery.OutlineRequest{
-		Name: topic, Goal: goal, Language: types.LanguageFromContextOrDefault(ctx),
-		Materials: outline, MustCover: types.MasteryCoverDocuments(request.MustCover),
-		Ask: outlineAsk(model, request.Models),
-	}
-	if revise {
-		designRequest.Revision = &mastery.OutlineRevision{
-			Request: instructions, Route: s.routeBrief(ctx, tenantID, current.ID),
-		}
-	}
-	design, err := mastery.DesignOutline(ctx, pathID, designRequest)
+	// A knowledge base whose wiki has a learning graph has its route cut from
+	// the graph; whatever else is bound, or a graph not there to cut from,
+	// has the route designed from a skeleton as before.
+	design, learningGraph, err := s.designFromLearning(ctx, model, request.Models, pathID, goal, instructions, materials)
 	if err != nil {
-		// The tutor is told only that no route came of it; what the model said
-		// or failed with is kept here, as nothing else records it.
-		logger.Warnf(ctx, "[Mastery] no route could be designed, session %s, model %s: %v",
-			sessionID, model.GetModelID(), err)
-		return nil, fmt.Errorf("%w: %w", interfaces.ErrMasteryOutlineUnavailable, err)
+		return nil, err
+	}
+	if design != nil {
+		// The route was named with its modules, unless the learner named it.
+		if name == "" && design.Name != "" {
+			name = design.Name
+		}
+	} else {
+		outline := s.groundMaterials(ctx, tenantID, materials, goal)
+		if len(outline.Documents) == 0 && len(outline.Themes) == 0 && len(outline.Excerpts) == 0 {
+			// Material was bound, and nothing of it could be read.
+			return nil, interfaces.ErrMasterySourcesUnreadable
+		}
+		designRequest := mastery.OutlineRequest{
+			Name: topic, Goal: goal, Language: types.LanguageFromContextOrDefault(ctx),
+			Materials: outline, MustCover: types.MasteryCoverDocuments(request.MustCover),
+			Ask: outlineAsk(model, request.Models),
+		}
+		if revise {
+			designRequest.Revision = &mastery.OutlineRevision{
+				Request: instructions, Route: s.routeBrief(ctx, tenantID, current.ID),
+			}
+		}
+		design, err = mastery.DesignOutline(ctx, pathID, designRequest)
+		if err != nil {
+			// The tutor is told only that no route came of it; what the model said
+			// or failed with is kept here, as nothing else records it.
+			logger.Warnf(ctx, "[Mastery] no route could be designed, session %s, model %s: %v",
+				sessionID, model.GetModelID(), err)
+			return nil, fmt.Errorf("%w: %w", interfaces.ErrMasteryOutlineUnavailable, err)
+		}
 	}
 
 	var path *types.MasteryPath
 	if inPlace {
-		path, err = s.replaceOutline(ctx, tenantID, current.ID, goal, materials, design)
+		path, err = s.replaceOutline(ctx, tenantID, current.ID, goal, instructions, materials, design)
 	} else {
 		path, err = s.createPath(ctx, tenantID, userID, materials, name, goal, design,
 			func() string { return pathID })
@@ -186,7 +200,83 @@ func (s *masteryService) DesignPath(ctx context.Context, tenantID uint64, userID
 			return nil, err
 		}
 	}
-	return s.pathDesign(ctx, tenantID, userID, path, design)
+	return s.pathDesign(ctx, tenantID, userID, path, design, learningGraph)
+}
+
+// designFromLearning cuts the route from the learning graph of the knowledge
+// base the turn bound: when the turn bound one base and nothing else, and its
+// wiki has pages to learn. The design is nil — with no error — when the route
+// is to be designed from a skeleton instead: other material is bound, the wiki
+// holds no page to learn, or no route came off the graph. learningGraph says
+// how the graph bore on the route, for its card: stale when the route was cut
+// from a graph built before the pages changed, and pending when no graph had
+// been built in time — one is built in the background — so the design is nil.
+func (s *masteryService) designFromLearning(ctx context.Context, model chat.Chat, models types.MasteryModels,
+	pathID, goal, instructions string, materials *designMaterials,
+) (design *mastery.DesignedOutline, learningGraph string, err error) {
+	if s.learning == nil || len(materials.Bases) != 1 || len(materials.Sources) != 1 {
+		return nil, "", nil
+	}
+	base := materials.Bases[0]
+	graph, current, err := s.learning.Graph(ctx, base.ID)
+	if err != nil {
+		logger.Warnf(ctx, "[Mastery] the learning graph of knowledge base %s could not be read, so the route "+
+			"will be designed from its skeleton: %v", base.ID, err)
+		return nil, "", nil
+	}
+	if graph == nil {
+		return nil, "", nil
+	}
+	if !current {
+		graph, err = s.learning.Ensure(ctx, base.ID, model, masteryLearningWait)
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil, "", ctx.Err()
+			}
+			logger.Warnf(ctx, "[Mastery] the learning graph of knowledge base %s is not up to date — %v", base.ID, err)
+			if graph == nil {
+				// Nothing was built yet: the skeleton designs this route, and the
+				// graph is built in the background for the next.
+				return nil, types.MasteryLearningGraphPending, nil
+			}
+			// Built before the pages changed: that graph designs the route, and
+			// is brought up to date in the background.
+			learningGraph = types.MasteryLearningGraphStale
+		}
+	}
+	candidates, _ := s.learning.Candidates(ctx, base.ID, goal, graph, masteryLearningCandidates)
+	ask := learningAsk(model, models)
+	plan, err := mastery.PlanGraphRoute(ctx, mastery.GraphPlanRequest{
+		PathID: pathID, Goal: goal, Request: instructions,
+		Language: types.LanguageFromContextOrDefault(ctx), Graph: graph, Candidates: candidates,
+		AskTargets: ask, AskNaming: ask,
+	})
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, "", ctx.Err()
+		}
+		logger.Warnf(ctx, "[Mastery] no route could be cut from the learning graph of knowledge base %s, "+
+			"model %s: %v", base.ID, model.GetModelID(), err)
+		return nil, "", nil
+	}
+	pages := map[string]*mastery.LearningPage{}
+	for _, page := range graph.Teachable() {
+		pages[page.Slug] = page
+	}
+	return &mastery.DesignedOutline{
+		Modules: plan.Modules, Name: plan.Name, Description: plan.Description, Replies: plan.Replies,
+		Learning: plan.Plan, Pages: pages,
+	}, learningGraph, nil
+}
+
+// learningAsk is how the two replies a route cut from a learning graph needs
+// are asked of the model that designs routes.
+func learningAsk(model chat.Chat, models types.MasteryModels) func(context.Context, string) (string, error) {
+	call := models.OutlineCall(masteryOutlineCall)
+	return func(ctx context.Context, prompt string) (string, error) {
+		return completeJSON(ctx, model, masteryOutlinePurpose, call,
+			[]chat.Message{{Role: "user", Content: prompt}})
+	}
 }
 
 // ConfirmPath makes the route the session is on studiable: the draft the
@@ -700,8 +790,10 @@ func (s *masteryService) groundMaterials(ctx context.Context, tenantID uint64,
 
 // replaceOutline installs a new route on a draft: the one revision of an
 // outline the tutor's session can ask for. Nothing was studied on the path,
-// so nothing of the previous route is kept.
-func (s *masteryService) replaceOutline(ctx context.Context, tenantID uint64, pathID, goal string,
+// so nothing of the previous route is kept. request is what the learner asked
+// to have changed, read together with the goal for how they now want to be
+// taught.
+func (s *masteryService) replaceOutline(ctx context.Context, tenantID uint64, pathID, goal, request string,
 	materials *designMaterials, design *mastery.DesignedOutline,
 ) (*types.MasteryPath, error) {
 	objectives := 0
@@ -716,6 +808,8 @@ func (s *masteryService) replaceOutline(ctx context.Context, tenantID uint64, pa
 		// installed on a path that had none does.
 		mastery.ReplaceModules(tx.Progress(), design.Modules)
 		tx.Progress().CurrentModuleID, tx.Progress().CurrentKpIndex = design.Modules[0].ID, 0
+		tx.Progress().PrerequisiteGating = design.Learning != nil
+		tx.Progress().SetTeachingStrategyFrom(goal + "\n" + request)
 		path := tx.Path()
 		path.Goal, path.Description = goal, design.Description
 		path.SetSources(materials.Sources)
@@ -744,9 +838,10 @@ func (s *masteryService) routeBrief(ctx context.Context, tenantID uint64, pathID
 }
 
 // pathDesign is a designed path as its card reads it: the path with its
-// outline, and what the design could not place or read.
+// outline, what the design could not place or read, and how the knowledge
+// base's learning graph stood when the route was designed.
 func (s *masteryService) pathDesign(ctx context.Context, tenantID uint64, userID string,
-	path *types.MasteryPath, design *mastery.DesignedOutline,
+	path *types.MasteryPath, design *mastery.DesignedOutline, learningGraph string,
 ) (*types.MasteryPathDesign, error) {
 	view, err := s.DescribePath(ctx, tenantID, userID, path.ID)
 	if err != nil {
@@ -769,8 +864,45 @@ func (s *masteryService) pathDesign(ctx context.Context, tenantID uint64, userID
 	return &types.MasteryPathDesign{
 		MasteryPathView: view, UnplacedThemes: unplaced,
 		DiscardedModules: discarded, Coverage: masteryCoverage(design.Coverage),
-		UnavailableSources: unavailable,
+		UnavailableSources: unavailable, Learning: masteryLearning(design),
+		LearningGraph: learningGraph,
 	}, nil
+}
+
+// masteryLearning is a route's learning graph as its card reads it: nil for a
+// route designed from a skeleton.
+func masteryLearning(design *mastery.DesignedOutline) *types.MasteryLearningRoute {
+	plan := design.Learning
+	if plan == nil {
+		return nil
+	}
+	page := func(slug string) types.MasteryPageRef {
+		return types.MasteryPageRef{Slug: slug, Title: planTitle(design.Pages, slug)}
+	}
+	route := &types.MasteryLearningRoute{
+		Targets: []types.MasteryPageRef{}, Layers: plan.Layers,
+		Relations: []types.MasteryPageRelation{}, Omitted: []types.MasteryPageRef{},
+	}
+	for _, slug := range plan.Targets {
+		route.Targets = append(route.Targets, page(slug))
+	}
+	for _, relation := range plan.Relations {
+		route.Relations = append(route.Relations, types.MasteryPageRelation{
+			Source: relation.Source, Target: relation.Target, Rationale: relation.Rationale,
+		})
+	}
+	for _, slug := range plan.Omitted {
+		route.Omitted = append(route.Omitted, page(slug))
+	}
+	return route
+}
+
+// planTitle is a page's title as a route's card names it.
+func planTitle(pages map[string]*mastery.LearningPage, slug string) string {
+	if page := pages[slug]; page != nil && page.Title != "" {
+		return page.Title
+	}
+	return slug
 }
 
 // masteryCoverage is a design's coverage as its card reads it: nil when the

@@ -288,6 +288,9 @@ func (e *AgentEngine) handleMaxIterations(
 func (e *AgentEngine) emitCompletionEvent(
 	ctx context.Context, state *types.AgentState, sessionID, messageID string, startTime time.Time,
 ) {
+	// The status the turn leaves the route on is the turn's last word on it,
+	// and travels with the record.
+	e.recordClosingStatus(ctx, state, sessionID)
 	steps := state.RoundSteps
 	if state.SuspendedStep != nil {
 		steps = append(append([]types.AgentStep(nil), steps...), *state.SuspendedStep)

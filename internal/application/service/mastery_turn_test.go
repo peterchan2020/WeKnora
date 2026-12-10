@@ -89,10 +89,72 @@ func (f *fakeMasteryOpener) OpenTurn(_ context.Context, _ uint64, sessionID, tur
 // recordingEngine keeps what the service handed the engine.
 type recordingEngine struct {
 	interfaces.AgentEngine
-	turn *types.MasteryTurnOpening
+	turn    *types.MasteryTurnOpening
+	closing types.MasteryClosing
 }
 
 func (e *recordingEngine) SetMasteryTurn(turn *types.MasteryTurnOpening) { e.turn = turn }
+
+func (e *recordingEngine) SetMasteryClosing(closing types.MasteryClosing) { e.closing = closing }
+
+// fakeMasteryCloser is the mastery service as far as a turn's closing goes.
+type fakeMasteryCloser struct {
+	*fakeMasteryOpener
+	calls       int
+	openedWhole bool
+	session     string
+	turn        string
+}
+
+func (f *fakeMasteryCloser) CloseTurn(_ context.Context, _ uint64, sessionID, turnID string,
+	openedWhole bool,
+) (*types.AgentStep, error) {
+	f.calls++
+	f.openedWhole, f.session, f.turn = openedWhole, sessionID, turnID
+	return nil, nil
+}
+
+// The engine is told how the turn closes: the mastery service reads the
+// route's status for this session and turn once the tutor is done, told by
+// the engine whether the route was whole as the turn opened. A turn whose
+// route could not be read when it opened is given no closing: nothing was
+// read then, so nothing is compared now.
+func TestOpenMasteryTurnHandsTheEngineTheClosing(t *testing.T) {
+	opening := &types.MasteryTurnOpening{Snapshot: "status", Complete: true}
+	closer := &fakeMasteryCloser{fakeMasteryOpener: &fakeMasteryOpener{opening: opening}}
+	svc := &agentService{masteryService: closer}
+	engine := &recordingEngine{}
+
+	svc.openMasteryTurn(tagTargetContext(), engine, tutorConfig(tools.ToolMasteryQuiz),
+		"session-1", "msg-1", nil, event.NewEventBus())
+
+	require.Same(t, opening, engine.turn)
+	require.NotNil(t, engine.closing)
+	_, err := engine.closing(tagTargetContext(), true)
+	require.NoError(t, err)
+	require.Equal(t, 1, closer.calls)
+	require.Equal(t, "session-1", closer.session)
+	require.Equal(t, "msg-1", closer.turn)
+	require.True(t, closer.openedWhole, "what the turn opened on is the engine's to say")
+
+	// A chat on no path has a closing too: a route may come to be in the turn.
+	closer.opening = nil
+	engine = &recordingEngine{}
+	svc.openMasteryTurn(tagTargetContext(), engine, tutorConfig(tools.ToolMasteryQuiz),
+		"session-1", "msg-2", nil, event.NewEventBus())
+	require.Nil(t, engine.turn)
+	require.NotNil(t, engine.closing)
+
+	svc.masteryService = &fakeMasteryCloser{
+		fakeMasteryOpener: &fakeMasteryOpener{err: errors.New("the store is down")},
+	}
+	engine = &recordingEngine{}
+	svc.openMasteryTurn(tagTargetContext(), engine, tutorConfig(tools.ToolMasteryQuiz),
+		"session-1", "msg-3", nil, event.NewEventBus())
+	require.NotNil(t, engine.turn)
+	require.Equal(t, mastery.StatusUnavailableNotice, engine.turn.Unavailable)
+	require.Nil(t, engine.closing, "a turn that read no route when it opened closes on none")
+}
 
 func tutorConfig(allowed ...string) *types.AgentConfig {
 	return &types.AgentConfig{AllowedTools: allowed}

@@ -3265,6 +3265,8 @@ func (e *installAgentEngine) SetRunMode(types.RunMode) {}
 
 func (e *installAgentEngine) SetMasteryTurn(*types.MasteryTurnOpening) {}
 
+func (e *installAgentEngine) SetMasteryClosing(types.MasteryClosing) {}
+
 func (e *installAgentEngine) Resume(context.Context, string, string, []chat.Message,
 	[]byte, *types.AgentPrompt,
 ) (*types.AgentState, error) {

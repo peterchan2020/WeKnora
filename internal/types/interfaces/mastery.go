@@ -189,6 +189,17 @@ type MasteryService interface {
 		answer *types.MasteryCardAnswer, skip *types.MasteryCardSkip, models types.MasteryModels,
 		action *types.MasteryPathAction,
 	) (*types.MasteryTurnOpening, error)
+	// CloseTurn is what a turn on a mastery path closes with. A turn that
+	// leaves the route whole — every objective mastered — where it opened on
+	// one that was not, or the other way round, is the turn the learner
+	// finished the route or reopened it: the path's status is read as the
+	// turn leaves it and returned as the status tool's result, to keep with
+	// the turn and publish like the opening's rulings, so the route's card
+	// says so at once and again after a reload. nil when the route stands as
+	// it did, when the session is on no path, and for a route still a draft.
+	// openedWhole is whether the route was whole as the turn opened.
+	CloseTurn(ctx context.Context, tenantID uint64, sessionID, turnID string, openedWhole bool,
+	) (*types.AgentStep, error)
 	// HoldTurnPath takes the turn's lease on the path its session is bound to,
 	// for as long as the turn runs: a second conversation's turn on the same
 	// path is refused with an error wrapping the service's ErrMasteryPathBusy

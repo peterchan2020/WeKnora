@@ -8,6 +8,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -31,6 +32,9 @@ type fakeMasteryChat struct {
 	replies  []string
 	requests []masteryJudgeRequest
 	fail     error
+	// down are the calls, by their number from zero, that fail as if the model
+	// could not be reached; they are kept with the rest.
+	down map[int]bool
 }
 
 func (f *fakeMasteryChat) Chat(_ context.Context, messages []chat.Message, opts *chat.ChatOptions,
@@ -39,10 +43,14 @@ func (f *fakeMasteryChat) Chat(_ context.Context, messages []chat.Message, opts 
 		return nil, f.fail
 	}
 	f.requests = append(f.requests, masteryJudgeRequest{messages: messages, options: opts})
-	if len(f.requests) > len(f.replies) {
+	call := len(f.requests) - 1
+	if f.down[call] {
+		return nil, errors.New("connection reset")
+	}
+	if call >= len(f.replies) {
 		return nil, errors.New("the scripted judge ran out of replies")
 	}
-	return &types.ChatResponse{Content: f.replies[len(f.requests)-1]}, nil
+	return &types.ChatResponse{Content: f.replies[call]}, nil
 }
 
 func (f *fakeMasteryChat) ChatStream(context.Context, []chat.Message, *chat.ChatOptions,
@@ -453,7 +461,9 @@ func TestMasteryServiceRepairVoidsWithoutAModel(t *testing.T) {
 	require.Equal(t, "void", repaired["action"])
 	require.Equal(t, "q-carry", repaired["question_id"])
 	require.Equal(t, nil, repaired["is_correct"])
-	require.Equal(t, "probe", repaired["next"].(map[string]any)["action"],
+	// Back to untouched, on a route designed from a goal that asked to be
+	// taught: it is taught first now.
+	require.Equal(t, "teach", repaired["next"].(map[string]any)["action"],
 		"the objective is back to untouched")
 	require.Zero(t, f.models.listed, "the model is not even looked for")
 
@@ -857,6 +867,196 @@ func TestMasteryOpenTurnRefusesWhatItCannotRule(t *testing.T) {
 	require.NoError(t, err)
 	payloadOf(t, outcome, "mastery_grade")
 	require.Equal(t, "because columns overflow", askedItem(t, f.models.chat.requests[0])["answer"])
+}
+
+// ── what a turn closes with ──────────────────────────────────────────────────
+
+// masterFacts clears the memory objective's gate the way the tutor's own calls
+// do: three questions, each answered right.
+func (f *judgeFixture) masterFacts() {
+	f.t.Helper()
+	for i := 1; i <= 3; i++ {
+		id := fmt.Sprintf("q-sum-%d", i)
+		f.pose(&mastery.PendingQuestion{
+			QuestionID: id, KnowledgePointID: "kp_mem", ModuleID: "m1",
+			Prompt: "What is 2 + 2?", QuestionType: "short", ExpectedAnswer: "4",
+		})
+		outcome, err := f.grade(id, "4", fmt.Sprintf("t%d", i), "")
+		require.NoError(f.t, err)
+		payloadOf(f.t, outcome, "mastery_grade")
+	}
+}
+
+// routeWhole is whether every objective of the fixture's route is mastered, as
+// the route's map counts it.
+func (f *judgeFixture) routeWhole() bool {
+	f.t.Helper()
+	outcome, err := f.service.Status(f.ctx, 7, f.path().ID, mastery.StatusOptions{
+		Now: f.service.Now(), SessionID: "s1",
+	})
+	require.NoError(f.t, err)
+	status := payloadOf(f.t, outcome, "mastery_status")
+	overview, ok := status["map"].(map[string]any)
+	require.True(f.t, ok, "an active route has a map: %v", status)
+	return overview["complete"] == true
+}
+
+// statusMap is the route's map as a published status carries it.
+func statusMap(t *testing.T, step *types.AgentStep) map[string]any {
+	t.Helper()
+	require.NotNil(t, step)
+	require.Len(t, step.ToolCalls, 1)
+	data := step.ToolCalls[0].Result.Data
+	status, ok := data["mastery_status"].(map[string]any)
+	require.True(t, ok, "a status payload: %v", data)
+	overview, ok := status["map"].(map[string]any)
+	require.True(t, ok, "the whole map, as the learner's card reads it: %v", status)
+	return overview
+}
+
+// The tutor reads the route's status as a turn opens, so nothing else would
+// tell the conversation where the turn left the route. The turn that masters
+// the last objective is the one that finishes the route: it closes with the
+// status read again, as the tutor's own call would show it.
+func TestMasteryCloseTurnSaysWhenTheTurnFinishesTheRoute(t *testing.T) {
+	f := newJudgeFixture(t)
+	f.bind("s1")
+
+	opening, err := f.service.OpenTurn(f.ctx, 7, "s1", "turn-1", nil, nil, types.MasteryModels{}, nil)
+	require.NoError(t, err)
+	require.False(t, opening.Complete, "nothing is mastered")
+
+	// A turn that leaves the route as it opened has nothing to say of it.
+	f.masterFacts()
+	step, err := f.service.CloseTurn(f.ctx, 7, "s1", "turn-1", false)
+	require.NoError(t, err)
+	require.Nil(t, step, "one objective still stands between the learner and the end")
+
+	// The last objective's explanation is accepted: the route is whole.
+	f.models.chat.replies = []string{
+		masteryVerdictReply(`{"question_id":"kp_con","result":"correct","confidence":0.95,` +
+			`"feedback":"Sound.","reference_answer":"An idea is an abstract concept."}`),
+	}
+	_, err = f.assess("kp_con", "an idea is an abstract concept", "t4")
+	require.NoError(t, err)
+	require.True(t, f.routeWhole())
+
+	step, err = f.service.CloseTurn(f.ctx, 7, "s1", "turn-2", false)
+	require.NoError(t, err)
+	call := step.ToolCalls[0]
+	// The engine's own record, never the tutor's call: kept and published
+	// under that id, in the shape the tutor's status call publishes.
+	require.Equal(t, "mastery-status-turn-2", call.ID)
+	require.True(t, types.IsMasteryToolCallID(call.ID))
+	require.Equal(t, "mastery_status", call.Name)
+	require.Empty(t, call.Args)
+	require.True(t, call.Result.Success)
+	require.Equal(t, mastery.DisplayTypeMasteryStatus, call.Result.Data["display_type"])
+	overview := statusMap(t, step)
+	require.Equal(t, true, overview["complete"])
+	var counts struct{ Mastered, Total int }
+	encoded, err := json.Marshal(overview["counts"])
+	require.NoError(t, err)
+	require.NoError(t, json.Unmarshal(encoded, &counts))
+	require.Equal(t, struct{ Mastered, Total int }{2, 2}, counts)
+	// Its text is the payload as JSON, as any tool result's is.
+	var shown map[string]any
+	require.NoError(t, json.Unmarshal([]byte(call.Result.Output), &shown))
+	published, ok := shown["map"].(map[string]any)
+	require.True(t, ok)
+	require.Equal(t, true, published["complete"])
+
+	// The next turn opens on a route that is whole, and one that leaves it so
+	// says nothing more: the route stands as the conversation last saw it.
+	opening, err = f.service.OpenTurn(f.ctx, 7, "s1", "turn-3", nil, nil, types.MasteryModels{}, nil)
+	require.NoError(t, err)
+	require.True(t, opening.Complete)
+	step, err = f.service.CloseTurn(f.ctx, 7, "s1", "turn-3", true)
+	require.NoError(t, err)
+	require.Nil(t, step)
+
+	// A route that stops being whole is said the same way — a review that
+	// fails drops an objective below its gate — so the conversation is not
+	// left calling a route finished.
+	require.NoError(t, f.service.Mutate(f.ctx, 7, f.path().ID, func(tx interfaces.MasteryPathTx) error {
+		delete(tx.Progress().QualitativeMastery, "kp_con")
+		tx.Touch()
+		return nil
+	}))
+	require.False(t, f.routeWhole())
+	step, err = f.service.CloseTurn(f.ctx, 7, "s1", "turn-4", true)
+	require.NoError(t, err)
+	call = step.ToolCalls[0]
+	require.Equal(t, "mastery-status-turn-4", call.ID)
+	require.Equal(t, false, statusMap(t, step)["complete"])
+
+	// A chat on no path closes with nothing.
+	step, err = f.service.CloseTurn(f.ctx, 7, "session-ordinary", "turn-5", false)
+	require.NoError(t, err)
+	require.Nil(t, step)
+}
+
+// The answer that masters the last objective is graded as its turn opens, so
+// by the time the tutor starts the route is whole. That is still the turn
+// that finished the route: it opens on where the route stood before anything
+// in it touched the route, and closes with the status.
+func TestMasteryOpenTurnOpensOnTheRouteBeforeItsOwnRuling(t *testing.T) {
+	f := newJudgeFixture(t)
+	f.bind("s1")
+	// A route of the one memory objective, two of the three answers its gate
+	// asks for already given.
+	require.NoError(t, f.service.Mutate(f.ctx, 7, f.path().ID, func(tx interfaces.MasteryPathTx) error {
+		tx.Progress().Modules[0].KnowledgePoints = tx.Progress().Modules[0].KnowledgePoints[:1]
+		delete(tx.Progress().KnowledgeTypes, "kp_con")
+		tx.Touch()
+		return nil
+	}))
+	for i := 1; i <= 2; i++ {
+		id := fmt.Sprintf("q-sum-%d", i)
+		f.pose(&mastery.PendingQuestion{
+			QuestionID: id, KnowledgePointID: "kp_mem", ModuleID: "m1",
+			Prompt: "What is 2 + 2?", QuestionType: "short", ExpectedAnswer: "4",
+		})
+		outcome, err := f.grade(id, "4", fmt.Sprintf("t%d", i), "")
+		require.NoError(t, err)
+		payloadOf(t, outcome, "mastery_grade")
+	}
+	require.False(t, f.routeWhole())
+
+	// The third answer is given on the card.
+	f.pose(&mastery.PendingQuestion{
+		QuestionID: "q-sum-3", KnowledgePointID: "kp_mem", ModuleID: "m1",
+		Prompt: "What is 2 + 2?", QuestionType: "short", ExpectedAnswer: "4",
+	})
+	opening, err := f.service.OpenTurn(f.ctx, 7, "s1", "turn-3",
+		&types.MasteryCardAnswer{QuestionID: "q-sum-3", Text: "4"}, nil, types.MasteryModels{}, nil)
+	require.NoError(t, err)
+	require.True(t, theRuling(t, opening).Result.Success)
+	require.True(t, f.routeWhole(), "the ruling mastered the last objective")
+	// The tutor's snapshot says so — and is not what the turn opened on.
+	require.Contains(t, opening.Snapshot, `"mastered":1`)
+	require.False(t, opening.Complete, "the turn opened before its ruling, on a route not whole")
+
+	step, err := f.service.CloseTurn(f.ctx, 7, "s1", "turn-3", opening.Complete)
+	require.NoError(t, err)
+	require.Equal(t, "mastery-status-turn-3", step.ToolCalls[0].ID)
+	require.Equal(t, true, statusMap(t, step)["complete"])
+}
+
+// A route still on the learner's card was never studied: it is not whole, and
+// a turn on it closes with nothing.
+func TestMasteryCloseTurnSaysNothingOfADraft(t *testing.T) {
+	f := &judgeFixture{masteryServiceFixture: newMasteryServiceFixture(t), ctx: context.Background()}
+	f.create(f.ctx, "learner", "", "Diagonalise a matrix")
+	f.bind("s1")
+
+	opening, err := f.service.OpenTurn(f.ctx, 7, "s1", "turn-1", nil, nil, types.MasteryModels{}, nil)
+	require.NoError(t, err)
+	require.False(t, opening.Complete, "nothing on a draft has been studied")
+
+	step, err := f.service.CloseTurn(f.ctx, 7, "s1", "turn-1", false)
+	require.NoError(t, err)
+	require.Nil(t, step)
 }
 
 // ── what a quiz call may carry ──────────────────────────────────────────────

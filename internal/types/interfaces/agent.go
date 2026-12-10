@@ -60,6 +60,12 @@ type AgentEngine interface {
 	// Must be called before Execute.
 	SetMasteryTurn(turn *types.MasteryTurnOpening)
 
+	// SetMasteryClosing records how a turn on a mastery path closes: the
+	// reader of the route's status as the turn leaves it (see
+	// types.MasteryClosing), asked once the tutor is done and only of a turn
+	// that touched the path. nil clears it. Must be called before Execute.
+	SetMasteryClosing(closing types.MasteryClosing)
+
 	// Resume continues a suspended run from its saved snapshot, delivering
 	// the answered prompt to the call it was blocked on. Use instead of
 	// Execute; EnableSuspension still applies.

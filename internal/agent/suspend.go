@@ -136,6 +136,9 @@ type turnProgress struct {
 	// the answer ends with a notice. See assessment_notice.go.
 	assessmentSelection int
 	assessmentNotice    string
+	// quizTeachRefused is whether the turn already put a mastery_quiz call
+	// back for teaching. See teach_gate.go.
+	quizTeachRefused bool
 	// round is the round executing tools, nil between rounds.
 	round *roundProgress
 }
@@ -144,6 +147,9 @@ type roundProgress struct {
 	step  types.AgentStep
 	calls []types.LLMToolCall
 	done  map[int]types.ToolCall
+	// teaches is whether the round's reply teaches: its text will stand as
+	// the answer beside the cards it puts up.
+	teaches bool
 }
 
 // EnableSuspension lets prompts raised by this run suspend it instead of
@@ -185,10 +191,10 @@ func (e *AgentEngine) recordSteerMessage(id, content string) {
 	e.progress.userMessages[id] = content
 }
 
-func (e *AgentEngine) beginRound(step types.AgentStep, calls []types.LLMToolCall) {
+func (e *AgentEngine) beginRound(step types.AgentStep, calls []types.LLMToolCall, teaches bool) {
 	e.progress.mu.Lock()
 	defer e.progress.mu.Unlock()
-	e.progress.round = &roundProgress{step: step, calls: calls, done: make(map[int]types.ToolCall)}
+	e.progress.round = &roundProgress{step: step, calls: calls, done: make(map[int]types.ToolCall), teaches: teaches}
 }
 
 func (e *AgentEngine) endRound() {

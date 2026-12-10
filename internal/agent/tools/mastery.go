@@ -18,6 +18,7 @@ import (
 	"strings"
 
 	"github.com/Tencent/WeKnora/internal/mastery"
+	"github.com/Tencent/WeKnora/internal/types"
 )
 
 // The tutor's tools on a mastery path. mastery_design_path puts a route on
@@ -99,6 +100,23 @@ func IsMasteryQuizTool(name string) bool {
 // one whose outcome the turn keeps: its notices ride on the turn's answer.
 func IsMasteryAssessTool(name string) bool {
 	return strings.EqualFold(name, ToolMasteryAssess)
+}
+
+// TeachFirstKey is where a mastery_quiz call's refusal waits in its result:
+// the engine held the question back because the objective had to be taught
+// first, and nothing the reply said teaches it.
+const TeachFirstKey = "mastery_teach_first"
+
+// IsTeachFirstRefusal reports whether a mastery_quiz call's result is the
+// engine holding its question back for teaching. Such a call posed nothing
+// and selected nothing: the tutor is free to end its turn with the explanation
+// alone, rather than owing the card a question.
+func IsTeachFirstRefusal(result *types.ToolResult) bool {
+	if result == nil || result.Success {
+		return false
+	}
+	_, held := result.Data[TeachFirstKey]
+	return held
 }
 
 // masteryVisibleCallArgs lists what a learner sees of a mastery_quiz call: the

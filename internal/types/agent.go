@@ -488,10 +488,11 @@ func IsPipelineToolCallID(id string) bool {
 }
 
 // MasteryToolCallIDPrefix marks a persisted tool call the engine made on a
-// mastery path before the tutor was asked anything — the ruling on the answer
-// or the skip the learner submitted on their card. It is published and kept
-// so the card shows the verdict at once and again after a reload; history
-// replay skips it for the same reason it skips the pipeline's.
+// mastery path rather than the tutor — the ruling on the answer or the skip
+// the learner submitted on their card, made before the tutor was asked
+// anything, or the status it read once the tutor was done. It is published
+// and kept so the card shows the verdict at once and again after a reload;
+// history replay skips it for the same reason it skips the pipeline's.
 const MasteryToolCallIDPrefix = "mastery-"
 
 // IsMasteryToolCallID reports whether a tool call was the engine's own ruling
@@ -517,6 +518,11 @@ type MasteryTurnOpening struct {
 	Snapshot string
 	// Seed states the rulings as fact, and what is left for the tutor to do.
 	Seed string
+	// TeachFirst holds, by objective id, the objectives a question has to
+	// wait for the tutor to teach, each with why. The engine reads it before a
+	// mastery_quiz call runs and tells the model by the refusal; the tutor is
+	// never handed the map. nil when no objective waits.
+	TeachFirst map[string]string
 	// Steps are those rulings as tool results, published when the turn starts
 	// and kept with it. The model never issued them.
 	Steps AgentSteps
@@ -525,7 +531,19 @@ type MasteryTurnOpening struct {
 	// on, for this turn alone. Nothing of it is kept — the next turn reads
 	// the path again.
 	Unavailable string
+	// Complete says every objective of the route was mastered as the turn
+	// opened: the route was whole. What the turn leaves the route is read
+	// against this, once the tutor is done (see MasteryService.CloseTurn).
+	Complete bool
 }
+
+// MasteryClosing reads the status of the route a turn is on as the turn
+// leaves it: the step to keep with the turn and publish as the status tool's
+// result, or nil when the turn has nothing to say of the route that the
+// learner has not been shown. openedWhole is whether every objective of the
+// route was mastered as the turn opened. An error never sinks the turn — the
+// tutor's answer stands — so it is logged and nothing is published.
+type MasteryClosing func(ctx context.Context, openedWhole bool) (*AgentStep, error)
 
 // TurnOpening is a mastery turn's opening as it is kept with the turn: what a
 // later turn replays of it, where DeepTutor's tutor keeps every earlier

@@ -555,6 +555,19 @@ func (e *AgentEngine) runToolCallAnswered(
 		}
 	}
 
+	// A question on an objective that has to be taught first, in a reply that
+	// teaches nothing, is put back rather than posed (see teach_gate.go).
+	if refusal := e.quizTeachRefusal(tc.Function.Name, args); refusal != nil {
+		logger.Infof(ctx, "%s Held back: the objective is taught before a question on it", toolTag)
+		return types.ToolCall{
+			ID:               tc.ID,
+			Name:             tc.Function.Name,
+			Args:             args,
+			ProviderMetadata: tc.ProviderMetadata,
+			Result:           refusal,
+		}
+	}
+
 	// Keep the provider-visible proxy call intact; resolve a separate target
 	// identity for live events, persisted presentation and tracing.
 	var target *types.ToolCallTarget

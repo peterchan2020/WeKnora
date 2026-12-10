@@ -77,6 +77,13 @@ func (s *agentService) openMasteryTurn(ctx context.Context, engine interfaces.Ag
 	if opening != nil {
 		engine.SetMasteryTurn(opening)
 	}
+	// The turn that leaves the route whole, or no longer whole, says so
+	// itself once the tutor is done: the tutor is not asked, and nothing else
+	// would tell the conversation where the turn left the route. Only a turn
+	// that read the route when it opened knows what it stood at then.
+	engine.SetMasteryClosing(func(ctx context.Context, openedWhole bool) (*types.AgentStep, error) {
+		return s.masteryService.CloseTurn(ctx, tenantID, sessionID, messageID, openedWhole)
+	})
 }
 
 // masteryToolsAllowed reports a run that can pose and grade mastery questions.

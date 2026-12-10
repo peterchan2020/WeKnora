@@ -8,6 +8,7 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -106,6 +107,223 @@ func TestExecuteRecordsAndPublishesTheOpeningRuling(t *testing.T) {
 	for _, message := range sent {
 		require.NotEqual(t, "tool", message.Role, "the ruling is not a tool result the model asked for")
 		require.Empty(t, message.ToolCalls, "the ruling is not a tool call the model made")
+	}
+}
+
+// closingStatus is the record of a route's status as a turn leaves it whole.
+func closingStatus() types.AgentStep {
+	return types.AgentStep{ToolCalls: []types.ToolCall{{
+		ID:   types.MasteryToolCallIDPrefix + "status-msg-1",
+		Name: "mastery_status",
+		Result: &types.ToolResult{
+			Success: true,
+			Output:  `{"status":"active","map":{"complete":true}}`,
+			Data:    map[string]any{"mastery_status": map[string]any{"status": "active"}},
+		},
+	}}}
+}
+
+// tutorCalling is a tutor that calls one tool, then says final.
+func tutorCalling(tool, final string) *mockChat {
+	return &mockChat{responses: []mockResponse{
+		{chunks: []types.StreamResponse{{
+			ResponseType: types.ResponseTypeAnswer,
+			ToolCalls: []types.LLMToolCall{{ID: "call-1", Type: "function",
+				Function: types.FunctionCall{Name: tool, Arguments: `{}`}}},
+			Done: true, FinishReason: "tool_calls",
+		}}},
+		{chunks: []types.StreamResponse{{
+			ResponseType: types.ResponseTypeAnswer, Content: final, Done: true, FinishReason: "stop",
+		}}},
+	}}
+}
+
+// registerMasteryTestTool offers the named mastery tool as a call that succeeds.
+func registerMasteryTestTool(t *testing.T, engine *AgentEngine, name string) {
+	t.Helper()
+	engine.toolRegistry.RegisterTool(&orderedTestTool{
+		BaseTool: agenttools.NewBaseTool(name, "", json.RawMessage(`{"type":"object"}`)),
+		run:      func(context.Context) *types.ToolResult { return &types.ToolResult{Success: true} },
+	})
+}
+
+// The turn that finishes the route closes with the route's status: read once
+// the tutor is done, kept with the turn after everything the tutor said, and
+// published as the status tool's result — the engine's own record, never a
+// call the model made.
+func TestExecuteClosesWithTheRoutesStatus(t *testing.T) {
+	model := tutorCalling("mastery_assess", "Every objective is yours now.")
+	engine := newTestEngine(t, model)
+	engine.toolRegistry = agenttools.NewToolRegistry()
+	registerMasteryTestTool(t, engine, "mastery_assess")
+	var timeline []string
+	for _, kind := range []event.EventType{event.EventAgentToolCall, event.EventAgentToolResult, event.EventAgentComplete} {
+		engine.eventBus.On(kind, func(_ context.Context, evt event.Event) error {
+			timeline = append(timeline, string(evt.Type)+":"+toolNameOf(evt))
+			return nil
+		})
+	}
+	var asked []bool
+	engine.SetMasteryTurn(&types.MasteryTurnOpening{
+		Snapshot: "[Current-turn mastery_status snapshot]\n" + `{"path_id":"path-1"}`,
+	})
+	engine.SetMasteryClosing(func(_ context.Context, openedWhole bool) (*types.AgentStep, error) {
+		asked = append(asked, openedWhole)
+		step := closingStatus()
+		return &step, nil
+	})
+
+	state, err := engine.Execute(context.Background(), "sess-1", "msg-1", "an idea is an abstract concept",
+		emptyMessages())
+	require.NoError(t, err)
+	require.Equal(t, []bool{false}, asked, "asked once, once the tutor was done")
+
+	// Published after everything the tutor said — its call, then its answer —
+	// and before the turn says it is complete.
+	require.Equal(t, []string{
+		string(event.EventAgentToolCall) + ":mastery_assess",
+		string(event.EventAgentToolResult) + ":mastery_assess",
+		string(event.EventAgentToolCall) + ":mastery_status",
+		string(event.EventAgentToolResult) + ":mastery_status",
+		string(event.EventAgentComplete) + ":",
+	}, timeline)
+
+	// On the turn's record, last, with the tutor's last round; not counted as
+	// the model's work; and kept as it is through storage sanitizing, so a
+	// reload shows it again.
+	require.Len(t, state.RoundSteps, 3, "the tutor's call, its reply, then the status")
+	closing := state.RoundSteps[2]
+	require.Equal(t, state.RoundSteps[1].Iteration, closing.Iteration, "kept with the tutor's last round")
+	call := closing.ToolCalls[0]
+	require.Equal(t, types.MasteryToolCallIDPrefix+"status-msg-1", call.ID)
+	require.Equal(t, 1, countTotalToolCalls(state.RoundSteps), "the tutor's call alone is its work")
+	require.True(t, isOpeningRuling(closing), "the engine's record, as its rulings are")
+	stored := agenttools.SanitizeAgentStepsForStorage(state.RoundSteps)
+	require.Len(t, stored[2].ToolCalls, 1)
+	require.True(t, stored[2].ToolCalls[0].Result.Success)
+
+	// The model was never handed it: not while the turn ran, and not as a
+	// call of its own — the one it made is still its own.
+	require.Len(t, model.calls, 2)
+	for _, sent := range model.calls {
+		for _, message := range sent {
+			require.NotEqual(t, "mastery_status", message.Name, "not a tool result the model asked for")
+			for _, made := range message.ToolCalls {
+				require.NotEqual(t, "mastery_status", made.Function.Name, "not a tool call the model made")
+			}
+		}
+	}
+}
+
+func toolNameOf(evt event.Event) string {
+	switch data := evt.Data.(type) {
+	case event.AgentToolCallData:
+		return data.ToolName
+	case event.AgentToolResultData:
+		return data.ToolName
+	}
+	return ""
+}
+
+// Only a turn that touched the route can have left it other than it opened:
+// one that only speaks, or only reads the route's status, is not asked at
+// the turn's end. One whose card was graded before the tutor was asked
+// anything did touch it — the last answer may be given on the card.
+func TestExecuteAsksTheClosingOfATurnThatTouchedTheRoute(t *testing.T) {
+	speaks := func(final string) *mockChat {
+		return &mockChat{responses: []mockResponse{{chunks: []types.StreamResponse{
+			{ResponseType: types.ResponseTypeAnswer, Content: final, Done: true, FinishReason: "stop"},
+		}}}}
+	}
+	for _, tc := range []struct {
+		name   string
+		model  *mockChat
+		tool   string
+		ruling types.AgentSteps
+		whole  bool
+		asked  bool
+		// steps is what the turn keeps: the tutor's own work, and no status.
+		steps int
+	}{
+		{name: "a turn that only speaks", model: speaks("Well done."), steps: 1},
+		{name: "a turn that only reads the route", model: tutorCalling("mastery_status", "You are on Facts."),
+			tool: "mastery_status", steps: 2},
+		{name: "a turn whose card was graded as it opened", model: speaks("Right."),
+			ruling: openingRuling(), asked: true, steps: 2},
+		{name: "a turn that reopened a whole route", model: speaks("Let us look at it again."),
+			ruling: openingRuling(), whole: true, asked: true, steps: 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			engine := newTestEngine(t, tc.model)
+			engine.toolRegistry = agenttools.NewToolRegistry()
+			if tc.tool != "" {
+				registerMasteryTestTool(t, engine, tc.tool)
+			}
+			var asked []bool
+			engine.SetMasteryTurn(&types.MasteryTurnOpening{
+				Snapshot: "[Current-turn mastery_status snapshot]\n" + `{"path_id":"path-1"}`,
+				Steps:    tc.ruling, Complete: tc.whole,
+			})
+			engine.SetMasteryClosing(func(_ context.Context, openedWhole bool) (*types.AgentStep, error) {
+				asked = append(asked, openedWhole)
+				return nil, nil
+			})
+
+			state, err := engine.Execute(context.Background(), "sess-1", "msg-1", "hi", emptyMessages())
+			require.NoError(t, err)
+			require.Len(t, state.RoundSteps, tc.steps, "nothing was added to what the tutor did")
+			if tc.asked {
+				require.Equal(t, []bool{tc.whole}, asked, "told whether the route was whole as the turn opened")
+			} else {
+				require.Empty(t, asked)
+			}
+		})
+	}
+}
+
+// A closing that fails, or has nothing to say, leaves the turn as the tutor
+// made it; so does a turn that touched a route with no closing to read.
+func TestExecuteClosingNeverSinksTheTurn(t *testing.T) {
+	step := closingStatus()
+	for _, tc := range []struct {
+		name    string
+		closing types.MasteryClosing
+		steps   int
+	}{
+		{name: "no closing to read", closing: nil, steps: 2},
+		{name: "the status could not be read", closing: func(context.Context, bool) (*types.AgentStep, error) {
+			return nil, errors.New("the store is down")
+		}, steps: 2},
+		{name: "nothing to say of the route", closing: func(context.Context, bool) (*types.AgentStep, error) {
+			return nil, nil
+		}, steps: 2},
+		{name: "something to say", closing: func(context.Context, bool) (*types.AgentStep, error) {
+			return &step, nil
+		}, steps: 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			engine := newTestEngine(t, tutorCalling("mastery_assess", "Done."))
+			engine.toolRegistry = agenttools.NewToolRegistry()
+			registerMasteryTestTool(t, engine, "mastery_assess")
+			var results []string
+			engine.eventBus.On(event.EventAgentToolResult, func(_ context.Context, evt event.Event) error {
+				results = append(results, evt.Data.(event.AgentToolResultData).ToolName)
+				return nil
+			})
+			if tc.closing != nil {
+				engine.SetMasteryClosing(tc.closing)
+			}
+
+			state, err := engine.Execute(context.Background(), "sess-1", "msg-1", "why", emptyMessages())
+			require.NoError(t, err)
+			require.Equal(t, "Done.", state.FinalAnswer)
+			require.Len(t, state.RoundSteps, tc.steps)
+			if tc.steps == 3 {
+				require.Equal(t, []string{"mastery_assess", "mastery_status"}, results)
+			} else {
+				require.Equal(t, []string{"mastery_assess"}, results)
+			}
+		})
 	}
 }
 

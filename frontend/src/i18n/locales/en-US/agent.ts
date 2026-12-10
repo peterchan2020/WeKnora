@@ -1320,8 +1320,8 @@ export default {
       mastered: 'Mastered',
       qualitativeGate: 'Cleared by your own explanation',
       path: 'Mastery path',
-      progress: '{mastered}/{total} mastered',
-      complete: 'Every objective is mastered',
+      progress: '{mastered}/{total} done',
+      complete: 'Every objective is done',
       next: 'Next',
       action: {
         answer_pending: 'Waiting for your answer',
@@ -1339,6 +1339,22 @@ export default {
         concept: 'Concepts',
         procedure: 'Procedures',
         design: 'Design'
+      },
+      requirements: {
+        title: 'What is asked',
+        master: 'Master',
+        understand: 'Understand',
+        familiar: 'Familiar',
+        none: 'Not required',
+        hints: {
+          master: 'You can do or explain it on your own; a few right answers in a row clear it',
+          understand: 'You can make sense of it and tell right from wrong; one right answer clears it',
+          familiar: 'Being taught is enough; no question is asked',
+          none: 'The goal does not need it: neither taught nor examined'
+        },
+        understood: 'Understood',
+        taught: 'Familiar',
+        notCounted: '{count} objectives are not required, and are not counted'
       },
       route: {
         tag: 'Mastery path',

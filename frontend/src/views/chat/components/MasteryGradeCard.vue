@@ -25,7 +25,7 @@
         {{ percent(grade.mastery) }}%<span class="mastery-grade__threshold"> / {{ percent(grade.threshold) }}%</span>
       </span>
       <span v-else class="mastery-grade__numbers">{{ t('agentStream.mastery.qualitativeGate') }}</span>
-      <span v-if="grade.mastered" class="mastery-grade__tag">{{ t('agentStream.mastery.mastered') }}</span>
+      <span v-if="cleared" class="mastery-grade__tag">{{ cleared }}</span>
     </div>
   </div>
 </template>
@@ -34,7 +34,7 @@
 import { computed } from 'vue'
 import { useI18n } from 'vue-i18n'
 import ChatTimelineIcon from '@/components/ChatTimelineIcon.vue'
-import { type MasteryGrade, type MasteryQuestion } from '@/utils/masteryCards'
+import { type MasteryGrade, type MasteryQuestion, type MasteryRequirement } from '@/utils/masteryCards'
 import { renderMasteryText } from '@/utils/masteryText'
 
 const props = withDefaults(defineProps<{
@@ -104,6 +104,19 @@ const metered = computed(() => props.grade.gate === 'quantitative' && props.grad
 const standing = computed(() => metered.value || props.grade.gate === 'qualitative')
 const objectiveName = computed(() =>
   props.question?.objectiveName || (standing.value ? t('agentStream.mastery.mastery') : ''))
+
+// A cleared objective is named by what cleared it. Where the route asked for
+// less than mastery, that is one right answer or the lesson itself.
+const CLEARED_KEYS: Record<MasteryRequirement, string | undefined> = {
+  understand: 'agentStream.mastery.requirements.understood',
+  familiar: 'agentStream.mastery.requirements.taught',
+  none: undefined,
+}
+const cleared = computed(() => {
+  if (!props.grade.mastered) return ''
+  const requirement = props.grade.requirement
+  return t((requirement && CLEARED_KEYS[requirement]) || 'agentStream.mastery.mastered')
+})
 </script>
 
 <style lang="less" scoped>

@@ -1367,8 +1367,8 @@ export default {
       mastered: '已掌握',
       qualitativeGate: '需要你用自己的講解來驗收',
       path: '精通之路',
-      progress: '已掌握 {mastered}/{total}',
-      complete: '全部目標已掌握',
+      progress: '已完成 {mastered}/{total}',
+      complete: '全部目標已完成',
       next: '下一步',
       action: {
         answer_pending: '等你回答',
@@ -1386,6 +1386,22 @@ export default {
         concept: '概念',
         procedure: '操作',
         design: '設計'
+      },
+      requirements: {
+        title: '掌握要求',
+        master: '掌握',
+        understand: '理解',
+        familiar: '了解',
+        none: '不要求',
+        hints: {
+          master: '要能獨立做出來或講清楚，連對幾題才算過',
+          understand: '弄懂、能分辨對錯即可，答對一題就算過',
+          familiar: '聽過講解即可，不出題',
+          none: '這個學習目標用不上，不講也不考'
+        },
+        understood: '已理解',
+        taught: '已了解',
+        notCounted: '另有 {count} 個目標不要求，不計入進度'
       },
       route: {
         tag: '精通之路',

@@ -1320,8 +1320,8 @@ export default {
       mastered: '習得済み',
       qualitativeGate: '自分の言葉での説明で判定されます',
       path: '習熟パス',
-      progress: '習得 {mastered}/{total}',
-      complete: 'すべての目標を習得しました',
+      progress: '完了 {mastered}/{total}',
+      complete: 'すべての目標が完了しました',
       next: '次へ',
       action: {
         answer_pending: '回答待ち',
@@ -1339,6 +1339,22 @@ export default {
         concept: '概念',
         procedure: '手順',
         design: '設計'
+      },
+      requirements: {
+        title: '到達レベル',
+        master: '習得',
+        understand: '理解',
+        familiar: '概要',
+        none: '対象外',
+        hints: {
+          master: '自力でできる・説明できることが求められます。連続で正解してはじめて合格です',
+          understand: '内容を理解し、正誤を判断できれば十分です。1問正解で合格です',
+          familiar: '説明を聞くだけで十分です。問題は出ません',
+          none: 'この学習目標には不要な内容です。説明も問題もありません'
+        },
+        understood: '理解済み',
+        taught: '説明済み',
+        notCounted: '対象外の目標が {count} 件あります。進捗には含まれません'
       },
       route: {
         tag: '習熟パス',

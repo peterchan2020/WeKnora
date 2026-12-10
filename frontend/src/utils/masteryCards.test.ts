@@ -427,6 +427,41 @@ test('a status says which page the next objective teaches, and when the learner 
   assert.equal('page' in (plain?.next ?? {}), false)
 })
 
+test('what an objective asks is read where it is not mastery, and nothing is said of one to master', () => {
+  const classified = parseMasteryRoute(route({
+    modules: [{
+      id: 'path-1_m0', name: 'Vectors', order: 1, objective: 'Read a vector space',
+      knowledge_points: [
+        { id: 'path-1_m0_kp0', name: 'Basis', type: 'memory' },
+        { id: 'path-1_m0_kp1', name: 'Norms', type: 'concept', requirement: 'understand' },
+        { id: 'path-1_m0_kp2', name: 'How the book is organised', type: 'memory', requirement: 'familiar' },
+        { id: 'path-1_m0_kp3', name: 'Acknowledgements', type: 'memory', requirement: 'none' },
+        { id: 'path-1_m0_kp4', name: 'Limits', type: 'memory', requirement: 'whenever' },
+      ],
+    }],
+  }))
+  assert.deepEqual(classified?.modules[0].knowledgePoints.map((point) => point.requirement ?? 'master'),
+    ['master', 'understand', 'familiar', 'none', 'master'],
+    'an objective to master carries no key, and one that says nothing known is read as one')
+  assert.equal('requirement' in (classified?.modules[0].knowledgePoints[0] ?? {}), false)
+
+  const status = parseMasteryStatus({
+    status: 'active', path_id: 'path-1',
+    next: { action: 'teach', module_name: 'Overview', knowledge_point_name: 'How the book is organised', requirement: 'familiar' },
+    map: { counts: { mastered: 3, learning: 1, new: 4, total: 8, not_required: 2 } },
+  })
+  assert.equal(status?.next.requirement, 'familiar')
+  assert.equal(status?.counts.notRequired, 2)
+  // A route that requires all of its objectives says nothing of the rest.
+  const all = parseMasteryStatus({ status: 'active', next: { action: 'probe' }, map: { counts: { mastered: 1, total: 4 } } })
+  assert.equal('requirement' in (all?.next ?? {}), false)
+  assert.equal('notRequired' in (all?.counts ?? {}), false)
+
+  const cleared = parseMasteryGrade(gradePayload({ mastery: 1, threshold: 0.5, mastered: true, requirement: 'understand' }))
+  assert.equal(cleared?.requirement, 'understand')
+  assert.equal('requirement' in (parseMasteryGrade(gradePayload()) ?? {}), false)
+})
+
 test('a cover the engine could not do is read off the call, as the learner\'s request', () => {
   assert.deepEqual(
     readMasteryRouteFailure(failed('action_failed', { action: 'cover', must_cover: ['Lecture 2'], path_id: 'path-1' })),

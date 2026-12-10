@@ -123,3 +123,15 @@ test('the question card hides the answer rows it marks itself', (t) => {
   const card = mount(t, { grade: grade(), question, showAnswers: false })
   assert.equal(card.learnerAnswer, 'B. Any spanning set', 'the text is still resolved for the template')
 })
+
+test('a cleared objective is named by what cleared it', (t) => {
+  const right = { is_correct: true, learner_answer: 'A', learner_body: 'A linearly independent spanning set' }
+  const mastered = mount(t, { grade: grade({ is_correct: true, mastery: 0.9, mastered: true }, right) })
+  assert.equal(mastered.cleared, 'agentStream.mastery.mastered')
+  const understood = mount(t, {
+    grade: grade({ is_correct: true, mastery: 1, threshold: 0.5, mastered: true, requirement: 'understand' }, right),
+  })
+  assert.equal(understood.cleared, 'agentStream.mastery.requirements.understood')
+  assert.equal(understood.metered, true, 'the meter still shows, read against the lower gate')
+  assert.equal(mount(t, { grade: grade() }).cleared, '', 'an objective not yet cleared wears no tag')
+})

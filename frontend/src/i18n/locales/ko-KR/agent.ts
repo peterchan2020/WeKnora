@@ -1367,8 +1367,8 @@ export default {
       mastered: '마스터함',
       qualitativeGate: '내 말로 한 설명으로 통과합니다',
       path: '마스터리 경로',
-      progress: '{total}개 중 {mastered}개 마스터',
-      complete: '모든 목표를 마스터했습니다',
+      progress: '{total}개 중 {mastered}개 완료',
+      complete: '모든 목표를 완료했습니다',
       next: '다음',
       action: {
         answer_pending: '답변 기다리는 중',
@@ -1386,6 +1386,22 @@ export default {
         concept: '개념',
         procedure: '절차',
         design: '설계'
+      },
+      requirements: {
+        title: '요구 수준',
+        master: '마스터',
+        understand: '이해',
+        familiar: '개요',
+        none: '해당 없음',
+        hints: {
+          master: '스스로 해내거나 설명할 수 있어야 하며, 연속으로 맞혀야 통과합니다',
+          understand: '내용을 이해하고 옳고 그름을 가릴 수 있으면 충분하며, 한 번 맞혀도 통과합니다',
+          familiar: '설명을 들으면 충분하며 문제는 내지 않습니다',
+          none: '이 학습 목표에는 필요 없는 내용으로, 설명도 평가도 하지 않습니다'
+        },
+        understood: '이해 완료',
+        taught: '개요 확인',
+        notCounted: '해당 없음 목표 {count}개는 진도에 포함되지 않습니다'
       },
       route: {
         tag: '숙달 경로',

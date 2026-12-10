@@ -107,6 +107,15 @@ export interface MasteryGradeResult {
   independent?: boolean
 }
 
+/**
+ * What a route asks of the learner for one objective, where it is not mastery.
+ * "understand" is cleared by one right answer and "familiar" by being taught;
+ * "none" asks nothing of them. An objective to master carries no key — nor does
+ * one on a route designed before objectives were classified, where all of them
+ * are to master.
+ */
+export type MasteryRequirement = 'understand' | 'familiar' | 'none'
+
 /** One ruling on a card: the verdict, and where the objective stands after it. */
 export interface MasteryGrade {
   result: MasteryGradeResult
@@ -116,6 +125,9 @@ export interface MasteryGrade {
   /** "quantitative" or "qualitative": which gate the mastery is read against. */
   gate: string
   mastered: boolean
+  /** What the objective asked, where it was not mastery: a cleared objective
+   * is named by what cleared it. */
+  requirement?: MasteryRequirement
 }
 
 export interface MasteryCounts {
@@ -123,6 +135,9 @@ export interface MasteryCounts {
   learning: number
   new: number
   total: number
+  /** How many objectives the route does not require; absent when none. They
+   * are in no other count: nothing is asked of the learner for them. */
+  notRequired?: number
 }
 
 export interface MasteryNext {
@@ -134,6 +149,8 @@ export interface MasteryNext {
   gate: string
   mastery: number
   threshold: number
+  /** What the objective asks, where it is not mastery. */
+  requirement?: MasteryRequirement
   reason: string
   pendingPrompt: string
   /** The wiki page the objective teaches, and the idea of it the objective is;
@@ -212,6 +229,8 @@ export interface MasteryRoutePoint {
   id: string
   name: string
   type: string
+  /** What the objective asks of the learner, where it is not mastery. */
+  requirement?: MasteryRequirement
   /** The wiki page the objective teaches, on a route cut from a learning graph. */
   page?: MasteryRoutePointPage
   /** The ids of the objectives this one needs first. */
@@ -426,6 +445,14 @@ function count(value: unknown): number {
   return typeof value === 'number' && Number.isFinite(value) ? value : 0
 }
 
+const REQUIREMENTS: ReadonlySet<string> = new Set(['understand', 'familiar', 'none'])
+
+/** The requirement an objective states, or undefined when it says none this
+ * reader knows — which is how an objective to master is said. */
+function requirementOf(value: unknown): MasteryRequirement | undefined {
+  return typeof value === 'string' && REQUIREMENTS.has(value) ? (value as MasteryRequirement) : undefined
+}
+
 /** A finished, successful call of `tool`, and the data it carried; null otherwise. */
 function settledCall(event: MasteryEventLike | null | undefined, tool: string): Record<string, unknown> | null {
   if (!event || event.type !== 'tool_call' || event.tool_name !== tool) return null
@@ -493,6 +520,7 @@ export function parseMasteryGrade(value: unknown): MasteryGrade | null {
   if (!raw) return null
   const result = parseMasteryVerdict(raw.result)
   if (!result) return null
+  const requirement = requirementOf(raw.requirement)
   return {
     result,
     knowledgePointId: text(raw.knowledge_point_id).trim(),
@@ -500,6 +528,7 @@ export function parseMasteryGrade(value: unknown): MasteryGrade | null {
     threshold: count(raw.threshold),
     gate: text(raw.gate),
     mastered: raw.mastered === true,
+    ...(requirement ? { requirement } : {}),
   }
 }
 
@@ -514,6 +543,8 @@ export function parseMasteryStatus(value: unknown): MasteryStatus | null {
   const page = parseRoutePointPage(next?.page)
   const aimed = asRecord(next?.unblocks)
   const unblocks = aimed && text(aimed.name).trim() ? { id: text(aimed.id).trim(), name: text(aimed.name).trim() } : null
+  const nextRequirement = requirementOf(next?.requirement)
+  const notRequired = count(counts?.not_required)
   return {
     status: raw.status === 'active' ? 'active' : 'empty',
     pathId: text(raw.path_id),
@@ -525,6 +556,7 @@ export function parseMasteryStatus(value: unknown): MasteryStatus | null {
       learning: count(counts?.learning),
       new: count(counts?.new),
       total: count(counts?.total),
+      ...(notRequired > 0 ? { notRequired } : {}),
     },
     complete: map?.complete === true,
     dueReviews: count(map?.due_reviews),
@@ -537,6 +569,7 @@ export function parseMasteryStatus(value: unknown): MasteryStatus | null {
       gate: text(next?.gate),
       mastery: count(next?.mastery),
       threshold: count(next?.threshold),
+      ...(nextRequirement ? { requirement: nextRequirement } : {}),
       reason: text(next?.reason),
       pendingPrompt: text(next?.pending_prompt),
       ...(page ? { page } : {}),
@@ -719,6 +752,7 @@ function parseRoutePoint(value: unknown): MasteryRoutePoint | null {
   const name = text(raw.name).trim()
   if (!name) return null
   const page = parseRoutePointPage(raw.page)
+  const requirement = requirementOf(raw.requirement)
   const prerequisites = (Array.isArray(raw.prerequisites) ? raw.prerequisites : [])
     .map((id) => text(id).trim())
     .filter(Boolean)
@@ -726,6 +760,7 @@ function parseRoutePoint(value: unknown): MasteryRoutePoint | null {
     id: text(raw.id).trim(),
     name,
     type: text(raw.type).trim(),
+    ...(requirement ? { requirement } : {}),
     ...(page ? { page } : {}),
     ...(prerequisites.length ? { prerequisites } : {}),
   }

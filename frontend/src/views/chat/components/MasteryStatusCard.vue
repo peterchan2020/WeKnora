@@ -19,6 +19,11 @@
     <div class="mastery-status__next">
       <span class="mastery-status__label">{{ t('agentStream.mastery.next') }}</span>
       <span class="mastery-status__step">{{ nextText }}</span>
+      <i v-if="nextRequirement" class="mastery-status__requirement" :class="`is-${status.next.requirement}`"
+        :title="t(`agentStream.mastery.requirements.hints.${status.next.requirement}`)">{{ nextRequirement }}</i>
+      <span v-if="status.counts.notRequired" class="mastery-card__meta">
+        {{ t('agentStream.mastery.requirements.notCounted', { count: status.counts.notRequired }) }}
+      </span>
       <span v-if="status.dueReviews > 0" class="mastery-card__meta">
         {{ t('agentStream.mastery.dueReviews', { count: status.dueReviews }) }}
       </span>
@@ -63,6 +68,13 @@ const nextText = computed(() => {
   const objective = [next.moduleName, next.knowledgePointName].filter(Boolean).join(' · ')
   if (!action) return objective
   return objective ? `${t(action)} · ${objective}` : t(action)
+})
+
+// What the next objective asks, where it is not mastery: the learner sees
+// that the step is one to be told about rather than worked until it is solid.
+const nextRequirement = computed(() => {
+  const requirement = props.status.next.requirement
+  return requirement ? t(`agentStream.mastery.requirements.${requirement}`) : ''
 })
 
 // A route may take a step back: the engine sends the learner to a prerequisite
@@ -137,6 +149,24 @@ const stepBack = computed(() => {
 
 .mastery-status__step {
   min-width: 0;
+}
+
+// What the next objective asks, where it is not mastery.
+.mastery-status__requirement {
+  flex-shrink: 0;
+  padding: 0 6px;
+  border: 1px solid var(--td-component-stroke);
+  border-radius: var(--td-radius-round);
+  color: var(--td-text-color-secondary);
+  font-size: var(--app-text-xs, 12px);
+  font-style: normal;
+  line-height: 18px;
+  white-space: nowrap;
+
+  &.is-none {
+    border-style: dashed;
+    color: var(--td-text-color-placeholder);
+  }
 }
 
 .mastery-status__step-back {

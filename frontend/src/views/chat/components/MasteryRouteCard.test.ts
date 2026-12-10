@@ -479,6 +479,58 @@ test('what became of the learning graph is said on the card, when it bore on the
   assert.equal(mount(t, cardOf(graphDesign())).graphNote, '', 'a graph up to date with the pages is not mentioned')
 })
 
+// A route that classifies its objectives, in the service's shape: the engine
+// writes an objective's requirement only where it is not mastery.
+const asking = (requirement?: string) => ({ id: 'path-1_m0_kp0', name: 'Basis', type: 'concept', ...(requirement ? { requirement } : {}) })
+const classified = (knowledgePoints: unknown[]) => ({
+  ...design(),
+  tool_data: {
+    display_type: 'mastery_route',
+    mastery_route: {
+      id: 'path-1', name: 'Linear algebra', goal: 'Diagonalise a matrix', description: '', status: 'draft',
+      sources: [], unplaced_themes: [], revision: 1,
+      modules: [{ id: 'path-1_m0', name: 'Vectors', order: 1, objective: 'Read a vector space', knowledge_points: knowledgePoints }],
+    },
+  },
+})
+
+test('a route that classifies its objectives says what each asks, and counts them', (t) => {
+  const points: any[] = [
+    asking(),
+    asking('understand'),
+    { ...asking('familiar'), id: 'path-1_m0_kp2', name: 'How the book is organised' },
+    { ...asking('none'), id: 'path-1_m0_kp3', name: 'Acknowledgements', type: 'memory' },
+  ]
+  const card = mount(t, cardOf(classified(points)))
+  const [core, understood, overview, leftOut] = card.route.modules[0].knowledgePoints
+  assert.equal(card.requirementLabel(understood.requirement), 'agentStream.mastery.requirements.understand')
+  // (The component runs in a context of its own, so its arrays are copied
+  // before they are compared.)
+  const tallyOf = (card: any) => Array.from(card.tally, (entry: any) => [entry.requirement, entry.count])
+  assert.equal(card.requirementLabel('master'), 'agentStream.mastery.requirements.master')
+  assert.deepEqual(tallyOf(card), [['master', 1], ['understand', 1], ['familiar', 1], ['none', 1]])
+  assert.equal(card.pointTip(overview), 'agentStream.mastery.requirements.hints.familiar',
+    'what an objective asks is said where the pointer rests')
+  assert.equal(card.pointTip(leftOut), 'agentStream.mastery.requirements.hints.none')
+  // A type is a gate only where the objective is examined: one only to be
+  // taught, or not required at all, is none however its type is read.
+  assert.equal(card.isGate(core), true)
+  assert.equal(card.isGate(understood), true)
+  assert.equal(card.isGate(overview), false)
+  assert.equal(card.isGate(leftOut), false)
+
+  // Only the requirements there are, are counted.
+  const twoLevels = mount(t, cardOf(classified([asking(), asking('understand'), asking('understand')])))
+  assert.deepEqual(tallyOf(twoLevels), [['master', 1], ['understand', 2]])
+
+  // A route designed before objectives were classified asks mastery of all of
+  // them, and has nothing to say of it.
+  const plain = mount(t, cardOf(design()))
+  assert.equal(plain.tally.length, 0)
+  assert.equal(plain.pointTip(plain.route.modules[0].knowledgePoints[1]), '')
+  assert.equal(plain.isGate(plain.route.modules[0].knowledgePoints[1]), true)
+})
+
 test('a route that stepped back to a prerequisite says which and why', (t) => {
   const back = statusWith({
     action: 'practice', module_name: 'Basis', knowledge_point_name: 'Basis idea',

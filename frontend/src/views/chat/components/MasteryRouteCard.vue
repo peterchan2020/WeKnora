@@ -58,6 +58,15 @@
         <span>{{ graphNote }}</span>
       </p>
 
+      <div v-if="tally.length" class="mastery-route__tally">
+        <span class="mastery-route__label">{{ t('agentStream.mastery.requirements.title') }}</span>
+        <span v-for="entry in tally" :key="entry.requirement" class="mastery-route__tally-entry"
+          :title="t(`agentStream.mastery.requirements.hints.${entry.requirement}`)">
+          <i class="mastery-route__requirement" :class="`is-${entry.requirement}`">{{ requirementLabel(entry.requirement) }}</i>
+          <span class="mastery-route__tally-count">{{ entry.count }}</span>
+        </span>
+      </div>
+
       <div class="mastery-route__body">
         <ol class="mastery-route__modules" :class="{ 'is-layered': layered }">
           <li v-for="entry in shownModules" :key="entry.module.id || entry.index" class="mastery-route__module">
@@ -78,13 +87,17 @@
             </div>
             <ul v-if="entry.module.knowledgePoints.length" class="mastery-route__points">
               <li v-for="(point, pointIndex) in entry.module.knowledgePoints" :key="point.id || pointIndex"
-                class="mastery-route__point" :class="{ 'is-gate': GATE_TYPES.has(point.type), 'is-linked': !!point.page && canOpen }"
+                class="mastery-route__point"
+                :class="{ 'is-gate': isGate(point), 'is-linked': !!point.page && canOpen, 'is-unrequired': point.requirement === 'none' }"
                 :title="pointTip(point)">
                 <a v-if="point.page && canOpen" href="#" @click.prevent="openPage(point.page.slug)">
                   <span>{{ point.name }}</span>
                 </a>
                 <span v-else>{{ point.name }}</span>
                 <i v-if="typeLabel(point.type)">{{ typeLabel(point.type) }}</i>
+                <i v-if="point.requirement" class="mastery-route__requirement" :class="`is-${point.requirement}`">
+                  {{ requirementLabel(point.requirement) }}
+                </i>
               </li>
             </ul>
           </li>
@@ -172,6 +185,7 @@ import { computed, inject, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
 import ChatTimelineIcon from '@/components/ChatTimelineIcon.vue'
 import {
+  type MasteryRequirement,
   type MasteryRouteCard,
   type MasteryRoutePoint,
   type MasteryRouteSource,
@@ -206,6 +220,8 @@ const TYPE_KEYS: Record<string, string> = {
 }
 // The types a knowledge point is examined on, rather than only recalled.
 const GATE_TYPES: ReadonlySet<string> = new Set(['concept', 'design'])
+// What a route asks of its objectives, in the order its card counts them.
+const TALLY_ORDER: ReadonlyArray<'master' | MasteryRequirement> = ['master', 'understand', 'familiar', 'none']
 const SOURCE_ICONS: Record<MasterySourceKind, string> = {
   knowledge_base: 'folder',
   knowledge: 'file',
@@ -229,6 +245,34 @@ const typeLabel = (type: string) => {
   const key = TYPE_KEYS[type]
   return key ? t(key) : ''
 }
+// What an objective asks of the learner. Only one that asks for less than
+// mastery says so on its chip: an objective with no requirement is one to
+// master.
+const requirementLabel = (requirement: 'master' | MasteryRequirement) =>
+  t(`agentStream.mastery.requirements.${requirement}`)
+const requirementHint = (requirement: MasteryRequirement) =>
+  t(`agentStream.mastery.requirements.hints.${requirement}`)
+// A type is examined where the objective is: one only to be taught, or not
+// required at all, is no gate however its type is read.
+const isGate = (point: MasteryRoutePoint) =>
+  GATE_TYPES.has(point.type) && point.requirement !== 'none' && point.requirement !== 'familiar'
+// What the route asks of its objectives, counted. Said of a route that
+// classifies them alone: one designed before that asks mastery of all of them,
+// and has nothing to tally.
+const tally = computed(() => {
+  const counts: Record<'master' | MasteryRequirement, number> = { master: 0, understand: 0, familiar: 0, none: 0 }
+  let classified = false
+  for (const module of route.value.modules) {
+    for (const point of module.knowledgePoints) {
+      classified ||= !!point.requirement
+      counts[point.requirement ?? 'master']++
+    }
+  }
+  if (!classified) return []
+  return TALLY_ORDER
+    .filter((requirement) => requirement === 'master' || counts[requirement] > 0)
+    .map((requirement) => ({ requirement, count: counts[requirement] }))
+})
 const sourceIcon = (kind: MasterySourceKind) => SOURCE_ICONS[kind] ?? 'file'
 // An upload was named by its file; a source recorded only by its id is named
 // by what it is.
@@ -336,13 +380,16 @@ const pageTip = (slug: string) => {
   }).trim()
 }
 
-// What an objective needs first, by the objectives the card names — and, when
-// it opens its page, that it does.
+// What an objective needs first, by the objectives the card names — what it
+// asks of the learner, and, when it opens its page, that it does.
 const pointTip = (point: MasteryRoutePoint) => {
   const names = new Map<string, string>()
   for (const module of route.value.modules) for (const other of module.knowledgePoints) names.set(other.id, other.name)
   const needs = (point.prerequisites ?? []).map((id) => names.get(id)).filter((name): name is string => !!name)
-  const said = [needs.length ? t('agentStream.mastery.route.prerequisites', { points: list(needs) }) : '']
+  const said = [
+    needs.length ? t('agentStream.mastery.route.prerequisites', { points: list(needs) }) : '',
+    point.requirement ? requirementHint(point.requirement) : '',
+  ]
   if (point.page && canOpen.value) said.push(t('agentStream.mastery.route.opensPage'))
   return said.filter(Boolean).join(' · ')
 }
@@ -521,6 +568,57 @@ const adjust = () => host?.refill?.(t('agentStream.mastery.route.adjustPrefix'))
   }
 }
 
+// What the route asks of its objectives, counted: the tags its points wear,
+// each with how many there are.
+.mastery-route__tally {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+  padding: 0 16px 12px;
+  color: var(--td-text-color-secondary);
+  font-size: var(--app-text-xs, 12px);
+  letter-spacing: 0.01em;
+}
+
+.mastery-route__tally-entry {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.mastery-route__tally-count {
+  color: var(--td-text-color-primary);
+  font-variant-numeric: tabular-nums;
+}
+
+// What an objective asks, where it is not mastery: a small outlined word
+// beside the objective's type. Mastery is said by weight alone.
+.mastery-route__requirement {
+  padding: 0 6px;
+  border: 1px solid var(--td-component-stroke);
+  border-radius: var(--td-radius-round);
+  background: var(--td-bg-color-container);
+  color: var(--td-text-color-secondary);
+  font-style: normal;
+  line-height: 16px;
+  white-space: nowrap;
+
+  &.is-master {
+    padding-left: 0;
+    border-color: transparent;
+    background: none;
+    color: var(--td-text-color-primary);
+    font-weight: 500;
+  }
+
+  &.is-none {
+    border-style: dashed;
+    border-color: var(--td-component-border);
+    color: var(--td-text-color-placeholder);
+  }
+}
+
 .mastery-route__body {
   padding: 12px 16px;
   border-top: 1px solid var(--td-component-stroke);
@@ -640,6 +738,26 @@ const adjust = () => host?.refill?.(t('agentStream.mastery.route.adjustPrefix'))
 
     i {
       color: var(--td-text-color-primary);
+    }
+
+    // What the objective asks is not its type: the tag keeps its own voice.
+    .mastery-route__requirement {
+      color: var(--td-text-color-secondary);
+    }
+  }
+
+  // An objective the route does not require is on it to be seen, not studied:
+  // it is dimmed, and named as left out on purpose.
+  &.is-unrequired {
+    border-style: dashed;
+    color: var(--td-text-color-placeholder);
+
+    a {
+      color: inherit;
+    }
+
+    i {
+      color: inherit;
     }
   }
 

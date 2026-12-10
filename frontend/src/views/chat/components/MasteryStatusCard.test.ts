@@ -79,3 +79,14 @@ test('a step back to a prerequisite says which objective it is for', (t) => {
     'nothing is stepped back for unless it is named')
   assert.equal(mount(t, status({ status: 'empty' }, { unblocks })).stepBack, '')
 })
+
+test('the next objective says what it asks where that is not mastery; what is not required is not counted', (t) => {
+  const counts = { mastered: 1, learning: 2, new: 5, total: 8, not_required: 4 }
+  const card = mount(t, status({ map: { counts, complete: false } }, { action: 'teach', requirement: 'familiar' }))
+  assert.equal(card.nextRequirement, 'agentStream.mastery.requirements.familiar')
+  assert.equal(card.nextText, 'agentStream.mastery.action.teach · Vectors · Basis', 'the step itself is as it was')
+  assert.equal(card.percent, 13, 'one of the eight the route requires, not of all twelve')
+  assert.equal(mount(t, status({}, { requirement: 'understand' })).nextRequirement, 'agentStream.mastery.requirements.understand')
+  assert.equal(mount(t, status()).nextRequirement, '', 'an objective to master says nothing')
+  assert.equal(mount(t, status({}, { action: 'complete' })).nextRequirement, '')
+})

@@ -188,6 +188,47 @@ func TestMasteryDesignPathTellsTheTutorWhatTheDesignLeftOut(t *testing.T) {
 	require.NotContains(t, result.Output, "design_notes")
 }
 
+// A route cut from a knowledge base's learning graph tells the tutor where it
+// came from, so it says so when it presents the route; what the graph left out,
+// and whether it stood behind the wiki's pages, is said beside that.
+func TestMasteryDesignPathTellsTheTutorWhereTheRouteCameFrom(t *testing.T) {
+	fake := newFakeMasteryService()
+	fake.design = &types.MasteryPathDesign{
+		MasteryPathView: designedRoute.MasteryPathView,
+		Learning: &types.MasteryLearningRoute{
+			Targets:   []types.MasteryPageRef{{Slug: "algebra/eigenvalues", Title: "Eigenvalues"}},
+			Omitted:   []types.MasteryPageRef{{Slug: "algebra/dimension", Title: "Dimension"}},
+			Relations: []types.MasteryPageRelation{},
+		},
+	}
+	result, err := designCall(fake, `{"goal":"Diagonalise a matrix"}`)
+	require.NoError(t, err)
+	for _, said := range []string{
+		"This route was cut from the knowledge base's learning graph: each objective is one idea of a wiki page, " +
+			"the card names the pages, and what a page needs first comes before it.",
+		"1 page(s) the goal needs first had no room in this route — the card lists them: do not teach them as " +
+			"though they were on it.",
+	} {
+		require.Contains(t, result.Output, said)
+	}
+	require.NotContains(t, result.Output, "brought up to date", "a graph up to date with the pages is not mentioned")
+	require.Contains(t, CompactToolOutputForHistory(ToolMasteryDesignPath, result), "cut from the knowledge base's "+
+		"learning graph")
+
+	// A graph built before the pages changed, and one still being built.
+	fake.design.Learning.Omitted = nil
+	for _, tc := range []struct{ state, said string }{
+		{types.MasteryLearningGraphStale, "it is being brought up to date in the background"},
+		{types.MasteryLearningGraphPending, "designed from the wiki's skeleton rather than cut from its pages"},
+	} {
+		fake.design.LearningGraph = tc.state
+		result, err = designCall(fake, `{"goal":"Diagonalise a matrix"}`)
+		require.NoError(t, err)
+		require.Contains(t, result.Output, tc.said, tc.state)
+		require.NotContains(t, result.Output, "had no room in this route")
+	}
+}
+
 // Confirming starts the route the session is on and hands the tutor the status
 // it carries on from, so it need not ask for it before the first objective.
 func TestMasteryConfirmPathStartsTheRouteAndCarriesOn(t *testing.T) {

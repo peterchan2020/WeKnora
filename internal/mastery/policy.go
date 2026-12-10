@@ -298,6 +298,12 @@ type NextStep struct {
 	PendingPrompt      string
 	PendingQuestion    *PublicPendingQuestion
 	SessionID          string
+	// Page is the wiki page the objective teaches, when it teaches one.
+	Page *PageRef
+	// UnblocksID and UnblocksName name the objective a step clears the way
+	// for: set only when the objective is next because it is a prerequisite of
+	// one that is not mastered.
+	UnblocksID, UnblocksName string
 }
 
 // ToDict renders the payload the tutor's tools and the dashboard consume.
@@ -306,7 +312,7 @@ func (n *NextStep) ToDict() map[string]any {
 	if n.PendingQuestion != nil {
 		pending = n.PendingQuestion.ToDict()
 	}
-	return map[string]any{
+	step := map[string]any{
 		"action":               n.Action,
 		"module_id":            n.ModuleID,
 		"module_name":          n.ModuleName,
@@ -323,6 +329,46 @@ func (n *NextStep) ToDict() map[string]any {
 		"pending_question":     pending,
 		"session_id":           n.SessionID,
 	}
+	if page := PageDict(n.Page); page != nil {
+		step["page"] = page
+	}
+	if n.UnblocksID != "" {
+		step["unblocks"] = map[string]any{"id": n.UnblocksID, "name": n.UnblocksName}
+	}
+	return step
+}
+
+// PageDict is a page reference as the step on it carries it, nil for none:
+// the page and the idea, what counts as having the idea, and the
+// misconceptions a question on it has to tell apart.
+func PageDict(page *PageRef) map[string]any {
+	shown := PageRefDict(page)
+	if shown == nil {
+		return nil
+	}
+	if page.Summary != "" {
+		shown["summary"] = page.Summary
+	}
+	if len(page.Misconceptions) > 0 {
+		shown["misconceptions"] = page.Misconceptions
+	}
+	return shown
+}
+
+// PageRefDict is a page reference as a map of objectives carries it — the page
+// and the idea alone, kept short as every objective is listed — nil for none.
+func PageRefDict(page *PageRef) map[string]any {
+	if page == nil {
+		return nil
+	}
+	shown := map[string]any{"slug": page.Slug}
+	if page.Title != "" {
+		shown["title"] = page.Title
+	}
+	if page.Idea != "" {
+		shown["idea"] = page.Idea
+	}
+	return shown
 }
 
 // FindKnowledgePoint returns (kp, module id, module name) for kpID.
@@ -422,40 +468,19 @@ func NextObjective(progress *LearningProgress, now float64, pendingSessionID str
 			if IsMastered(progress, kp) {
 				continue
 			}
-			status := ObjectiveStatus(progress, kp)
-			gate := GateKind(kp)
-			action := "practice"
-			reason := "Objective is below its mastery gate; keep working it until it clears."
-			if status == "new" {
-				if progress.LearnerProfile != nil &&
-					progress.LearnerProfile.TeachingStrategy == "teach_first" {
-					action = "teach"
-					reason = "Untouched objective — teach before assessing, as the learner requested."
-				} else {
-					action = "probe"
-					reason = "Untouched objective — probe first to let the learner test out."
-				}
-			} else if gate == "qualitative" {
-				action = "assess"
-			}
-			step := &NextStep{
-				Action:             action,
-				ModuleID:           module.ID,
-				ModuleName:         module.Name,
-				KnowledgePointID:   kp.ID,
-				KnowledgePointName: kp.Name,
-				KnowledgePointType: string(kp.Type),
-				Status:             status,
-				Gate:               gate,
-				Mastery:            DisplayMastery(progress, kp),
-				Threshold:          GateThreshold(kp.Type),
-				Reason:             reason,
-			}
+			step := objectiveStep(progress, module, kp)
 			if _, isDeferred := deferred[kp.ID]; isDeferred {
 				if deferredFallback == nil {
 					deferredFallback = step
 				}
 				continue
+			}
+			if progress.PrerequisiteGating {
+				// What this objective needs first is its gate: an objective
+				// reached ahead of its prerequisites is left for after them.
+				if first := prerequisiteStep(progress, kp, modules); first != nil {
+					return first
+				}
 			}
 			return step
 		}
@@ -467,6 +492,148 @@ func NextObjective(progress *LearningProgress, now float64, pendingSessionID str
 		Action: "complete",
 		Reason: "All objectives are mastered and no reviews are due.",
 	}
+}
+
+// objectiveStep is one objective as the next thing to work on: its action and
+// reason read off its state.
+func objectiveStep(progress *LearningProgress, module *LearningModule, kp *KnowledgePoint) *NextStep {
+	status := ObjectiveStatus(progress, kp)
+	gate := GateKind(kp)
+	action := "practice"
+	reason := "Objective is below its mastery gate; keep working it until it clears."
+	if status == "new" {
+		if progress.LearnerProfile != nil &&
+			progress.LearnerProfile.TeachingStrategy == "teach_first" {
+			action = "teach"
+			reason = "Untouched objective — teach before assessing, as the learner requested."
+		} else {
+			action = "probe"
+			reason = "Untouched objective — probe first to let the learner test out."
+		}
+	} else if gate == "qualitative" {
+		action = "assess"
+	}
+	return &NextStep{
+		Action:             action,
+		ModuleID:           module.ID,
+		ModuleName:         module.Name,
+		KnowledgePointID:   kp.ID,
+		KnowledgePointName: kp.Name,
+		KnowledgePointType: string(kp.Type),
+		Status:             status,
+		Gate:               gate,
+		Mastery:            DisplayMastery(progress, kp),
+		Threshold:          GateThreshold(kp.Type),
+		Reason:             reason,
+		Page:               kp.Page,
+	}
+}
+
+// prerequisiteStep is the objective to clear before kp, when prerequisites are
+// gates. It is the first, in route order, of everything kp needs that is not
+// mastered — or, once kp has been missed twice running, the first that is
+// mastered but no longer solid, as a route's order can bring the learner to an
+// objective that stands on ground gone soft under it. The step says what it
+// unblocks. Nil when each of them holds, or is one the learner chose to leave
+// for later.
+func prerequisiteStep(progress *LearningProgress, kp *KnowledgePoint, modules []*LearningModule) *NextStep {
+	needed := prerequisiteClosure(progress, kp)
+	repeating := missedTwiceRunning(progress, kp.ID)
+	for _, module := range modules {
+		for _, point := range module.KnowledgePoints {
+			if !needed[point.ID] {
+				continue
+			}
+			if _, isDeferred := progress.DeferredObjectives[point.ID]; isDeferred {
+				continue
+			}
+			mastered := IsMastered(progress, point)
+			if mastered && !(repeating && !solidMastery(progress, point)) {
+				continue
+			}
+			step := objectiveStep(progress, module, point)
+			step.UnblocksID, step.UnblocksName = kp.ID, kp.Name
+			if mastered {
+				step.Reason += " " + kp.Name + " has been missed twice running, and it stands on this: " +
+					"make it solid before going back to it."
+			} else {
+				step.Reason += " It comes first: " + kp.Name + " needs it, and is not mastered until it is."
+			}
+			return step
+		}
+	}
+	return nil
+}
+
+// prerequisiteClosure is every objective kp needs, directly or through
+// another of its prerequisites.
+func prerequisiteClosure(progress *LearningProgress, kp *KnowledgePoint) map[string]bool {
+	needed := map[string]bool{}
+	todo := append([]string{}, kp.PrerequisiteIDs...)
+	for len(todo) > 0 {
+		id := todo[len(todo)-1]
+		todo = todo[:len(todo)-1]
+		if needed[id] {
+			continue
+		}
+		needed[id] = true
+		if point, _, _ := FindKnowledgePoint(progress, id); point != nil {
+			todo = append(todo, point.PrerequisiteIDs...)
+		}
+	}
+	return needed
+}
+
+// solidMastery reports whether a mastered objective is still held firmly: a
+// qualitative one that has not been answered wrongly since it passed, a
+// quantitative one a clear margin above its gate, and whatever the learner
+// claimed for themselves, which no margin of the engine's may overrule.
+func solidMastery(progress *LearningProgress, kp *KnowledgePoint) bool {
+	if !IsMastered(progress, kp) {
+		return false
+	}
+	if SourceOfMastery(progress, kp) == "learner" {
+		return true
+	}
+	if qualitativeTypes[kp.Type] {
+		return !hasActiveError(progress, kp.ID)
+	}
+	return DisplayMastery(progress, kp) >= GateThreshold(kp.Type)+SolidMasteryMargin
+}
+
+// SolidMasteryMargin is how far above its gate a quantitative objective's
+// mastery has to be for the objective to count as solid.
+const SolidMasteryMargin = 0.05
+
+// hasActiveError reports an error record of kpID that a right answer has not
+// yet closed.
+func hasActiveError(progress *LearningProgress, kpID string) bool {
+	for _, record := range progress.ErrorRecords {
+		if record.KnowledgePointID == kpID && (record.Status == "active" || record.Status == "retrying") {
+			return true
+		}
+	}
+	return false
+}
+
+// missedTwiceRunning reports whether the last two answers on kpID were both
+// wrong: a slip is one answer, a gap shows twice.
+func missedTwiceRunning(progress *LearningProgress, kpID string) bool {
+	missed := 0
+	for index := len(progress.QuizAttempts) - 1; index >= 0; index-- {
+		attempt := progress.QuizAttempts[index]
+		if attempt.KnowledgePointID != kpID || attempt.Voided {
+			continue
+		}
+		if attempt.IsCorrect {
+			break
+		}
+		missed++
+		if missed == 2 {
+			return true
+		}
+	}
+	return false
 }
 
 // MapSummary is a compact, render-ready snapshot of the whole path for the
@@ -494,7 +661,7 @@ func MapSummary(progress *LearningProgress, now float64) map[string]any {
 				overrideNote = override.Note
 			}
 			_, isDeferred := progress.DeferredObjectives[kp.ID]
-			kpsOut = append(kpsOut, map[string]any{
+			point := map[string]any{
 				"id":               kp.ID,
 				"name":             kp.Name,
 				"type":             string(kp.Type),
@@ -505,7 +672,11 @@ func MapSummary(progress *LearningProgress, now float64) map[string]any {
 				"mastery_source":   SourceOfMastery(progress, kp),
 				"override_note":    overrideNote,
 				"deferred":         isDeferred,
-			})
+			}
+			if page := PageRefDict(kp.Page); page != nil {
+				point["page"] = page
+			}
+			kpsOut = append(kpsOut, point)
 		}
 		modulesOut = append(modulesOut, map[string]any{
 			"id":               module.ID,
@@ -643,7 +814,7 @@ func ObjectiveReport(progress *LearningProgress, kpID string, now float64) map[s
 			"created_at":       record.CreatedAt,
 		})
 	}
-	return map[string]any{
+	report := map[string]any{
 		"id":                kp.ID,
 		"name":              kp.Name,
 		"type":              string(kp.Type),
@@ -668,6 +839,10 @@ func ObjectiveReport(progress *LearningProgress, kpID string, now float64) map[s
 		"review":                    reviewReport(progress, kpID, state, dueAt, now),
 		"errors":                    errorsOut,
 	}
+	if page := PageRefDict(kp.Page); page != nil {
+		report["page"] = page
+	}
+	return report
 }
 
 // copyStrings copies a string slice, keeping it a JSON array: the upstream

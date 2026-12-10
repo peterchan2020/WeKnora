@@ -27,6 +27,9 @@ type WikiPageHandler struct {
 	lintService     *service.WikiLintService
 	auditService    interfaces.AuditLogService
 	memoryService   interfaces.MemoryService
+	// learningGraph builds and reads the learning graph a mastery route is
+	// cut from (wiki_learning_graph.go).
+	learningGraph interfaces.WikiLearningGraphService
 }
 
 // NewWikiPageHandler creates a new wiki page handler
@@ -37,6 +40,7 @@ func NewWikiPageHandler(
 	auditService interfaces.AuditLogService,
 	memoryService interfaces.MemoryService,
 	recoveryService *service.WikiRecoveryService,
+	learningGraph interfaces.WikiLearningGraphService,
 ) *WikiPageHandler {
 	return &WikiPageHandler{
 		wikiService:     wikiService,
@@ -45,6 +49,7 @@ func NewWikiPageHandler(
 		auditService:    auditService,
 		memoryService:   memoryService,
 		recoveryService: recoveryService,
+		learningGraph:   learningGraph,
 	}
 }
 

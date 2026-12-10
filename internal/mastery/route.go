@@ -148,13 +148,18 @@ func ConfirmPayload(pathID string, revision int64) map[string]any {
 
 // RouteModules is the route as it stands, module by module: each with its
 // objective and its objectives. What a revision of it is shown, and what a
-// draft's status carries so the tutor can speak of the route on the card.
+// draft's status carries so the tutor can speak of the route on its card. An
+// objective of a route cut from a learning graph names the wiki page it teaches.
 func RouteModules(progress *LearningProgress) []map[string]any {
 	modules := make([]map[string]any, 0, len(progress.Modules))
 	for _, module := range progress.Modules {
 		points := make([]map[string]any, 0, len(module.KnowledgePoints))
 		for _, knowledge := range module.KnowledgePoints {
-			points = append(points, map[string]any{"name": knowledge.Name, "type": string(knowledge.Type)})
+			point := map[string]any{"name": knowledge.Name, "type": string(knowledge.Type)}
+			if page := PageRefDict(knowledge.Page); page != nil {
+				point["page"] = page
+			}
+			points = append(points, point)
 		}
 		shown := map[string]any{"name": module.Name, "knowledge_points": points}
 		if module.Objective != "" {

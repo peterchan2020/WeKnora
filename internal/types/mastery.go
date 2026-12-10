@@ -479,11 +479,30 @@ type MasteryInteraction struct {
 // TableName pins the table to the migration's exact name.
 func (MasteryInteraction) TableName() string { return "mastery_interactions" }
 
+// MasteryObjectivePage is the wiki page an objective teaches, and the idea of
+// it the objective is.
+type MasteryObjectivePage struct {
+	Slug  string `json:"slug"`
+	Title string `json:"title,omitempty"`
+	Idea  string `json:"idea,omitempty"`
+}
+
 // MasteryObjectiveView is one objective of a path's outline.
 type MasteryObjectiveView struct {
 	ID   string `json:"id"`
 	Name string `json:"name"`
 	Type string `json:"type"`
+	// Page is the wiki page the objective teaches, on a route cut from a
+	// knowledge base's learning graph.
+	Page *MasteryObjectivePage `json:"page,omitempty"`
+	// Prerequisites are the ids of the objectives this one needs first.
+	Prerequisites []string `json:"prerequisites,omitempty"`
+}
+
+// MasteryPageRef names a wiki page a route was cut from.
+type MasteryPageRef struct {
+	Slug  string `json:"slug"`
+	Title string `json:"title"`
 }
 
 // MasteryModuleView is one module of a path's outline.
@@ -492,7 +511,12 @@ type MasteryModuleView struct {
 	Name      string `json:"name"`
 	Order     int    `json:"order"`
 	Objective string `json:"objective"`
-	// KnowledgePoints are the module's objectives, in the order they are met.
+	// Layer is how many generations of prerequisites stand before the module's
+	// pages, on a route cut from a learning graph.
+	Layer int `json:"layer,omitempty"`
+	// Pages are the wiki pages the module teaches, on a route cut from a
+	// learning graph.
+	Pages           []MasteryPageRef       `json:"pages,omitempty"`
 	KnowledgePoints []MasteryObjectiveView `json:"knowledge_points"`
 }
 
@@ -531,6 +555,50 @@ type MasteryPathDesign struct {
 	// UnavailableSources are the materials that could not be read for the
 	// design: the route is not built from what they hold.
 	UnavailableSources []MasterySource `json:"unavailable_sources"`
+	// Learning is how the route was cut from a knowledge base's learning
+	// graph: the pages it is for, the ground each page stands on and the
+	// relations between them. Nil for a route a model designed.
+	Learning *MasteryLearningRoute `json:"learning,omitempty"`
+	// LearningGraph says the knowledge base's learning graph was not up to
+	// date with its pages when the route was designed — empty when it was, or
+	// when the route does not come from a wiki: MasteryLearningGraphStale or
+	// MasteryLearningGraphPending.
+	LearningGraph string `json:"learning_graph,omitempty"`
+}
+
+// How a knowledge base's learning graph stood when a route was designed from
+// its wiki, when that bears on the route.
+const (
+	// MasteryLearningGraphStale: the route was cut from a graph built before
+	// the wiki's pages changed; the graph is brought up to date in the
+	// background.
+	MasteryLearningGraphStale = "stale"
+	// MasteryLearningGraphPending: no graph had been built yet, so the route
+	// was designed from the wiki's skeleton; the graph is being built in the
+	// background.
+	MasteryLearningGraphPending = "pending"
+)
+
+// MasteryLearningRoute is a route as it was cut from a learning graph.
+type MasteryLearningRoute struct {
+	// Targets are the pages the learner asked to learn.
+	Targets []MasteryPageRef `json:"targets"`
+	// Layers is, for each page on the route, how many generations of
+	// prerequisites stand before it.
+	Layers map[string]int `json:"layers"`
+	// Relations are the requires edges between the route's pages, each with
+	// the reason it was held to. A relation reads source needs target first.
+	Relations []MasteryPageRelation `json:"relations"`
+	// Omitted are pages the targets need first that the route had no room for,
+	// weakest first.
+	Omitted []MasteryPageRef `json:"omitted"`
+}
+
+// MasteryPageRelation is one requires edge of a route, between wiki pages.
+type MasteryPageRelation struct {
+	Source    string `json:"source"`
+	Target    string `json:"target"`
+	Rationale string `json:"rationale,omitempty"`
 }
 
 // MasteryDiscardedModule is one region of a designed route that could not be

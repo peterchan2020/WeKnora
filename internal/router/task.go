@@ -46,6 +46,7 @@ type AsynqTaskParams struct {
 	KnowledgeAutoTag     interfaces.TaskHandler `name:"knowledgeAutoTag"`
 	KnowledgeBaseProfile interfaces.TaskHandler `name:"knowledgeBaseProfile"`
 	WikiIngest           interfaces.TaskHandler `name:"wikiIngest"`
+	WikiLearningGraph    interfaces.WikiLearningGraphService
 	TemporaryDocument    interfaces.TemporaryDocumentService
 	MemoryService        interfaces.MemoryService
 	DeadLetterRepo       interfaces.TaskDeadLetterRepository
@@ -316,7 +317,10 @@ func RunAsynqServer(params AsynqTaskParams) *asynq.ServeMux {
 	// Both route to the same dispatch (WikiIngest.Handle switches on task type)
 	// and both land on QueueWiki, so the dedicated wiki pool serves them.
 	mux.HandleFunc(types.TypeWikiIngest, params.WikiIngest.Handle)
-	mux.HandleFunc(types.TypeWikiFinalize, params.WikiIngest.Handle)
+	mux.Handle(types.TypeWikiFinalize, finalizeThenLearn(params))
+	// The learning graph of the wiki follows the finalize pass, on the same
+	// pool: its model calls are the wiki's own kind of work.
+	mux.HandleFunc(types.TypeWikiLearningGraph, params.WikiLearningGraph.Handle)
 
 	// Register long-term memory distillation handler
 	mux.HandleFunc(types.TypeMemoryExtract, params.MemoryService.Handle)
@@ -337,6 +341,20 @@ func RunAsynqServer(params AsynqTaskParams) *asynq.ServeMux {
 	runPool("shared-pool", params.SharedServer)
 	runPool("wiki-pool", params.WikiServer)
 	return mux
+}
+
+// finalizeThenLearn is the wiki finalize handler followed by what it makes
+// ready: a wiki that finished converging is a learning graph to bring up to
+// date with it, scheduled once per knowledge base.
+func finalizeThenLearn(params AsynqTaskParams) asynq.Handler {
+	return asynq.HandlerFunc(func(ctx context.Context, t *asynq.Task) error {
+		payload := t.Payload()
+		if err := params.WikiIngest.Handle(ctx, t); err != nil {
+			return err
+		}
+		params.WikiLearningGraph.FollowFinalize(ctx, payload)
+		return nil
+	})
 }
 
 // deadLetterKnowledgePayload extracts only the field we need from any

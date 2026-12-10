@@ -218,6 +218,9 @@ type KnowledgePoint struct {
 	TopicSourceIDs []string `json:"topic_source_ids"`
 	// RequiredVisualTasks lists required image-based task kinds.
 	RequiredVisualTasks []string `json:"required_visual_tasks"`
+	// Page is the wiki page the objective teaches, and the idea of it the
+	// objective is. Nil on an outline designed without a learning graph.
+	Page *PageRef `json:"page,omitempty"`
 }
 
 // LearningModule groups knowledge points into one teaching block.
@@ -228,7 +231,11 @@ type LearningModule struct {
 	PassThreshold float64 `json:"pass_threshold"`
 	// Objective states what this module is *for*, in one sentence. Empty on
 	// outlines built before the field existed; readers fall back to Name.
-	Objective       string            `json:"objective"`
+	Objective string `json:"objective"`
+	// Layer is how many generations of prerequisites stand before the module's
+	// pages, on a route cut from a learning graph: 0 for a module that needs
+	// nothing first, and on every route designed without one.
+	Layer           int               `json:"layer,omitempty"`
 	KnowledgePoints []*KnowledgePoint `json:"knowledge_points"`
 }
 
@@ -942,9 +949,14 @@ type LearningProgress struct {
 	FeynmanExplanations map[string]string `json:"feynman_explanations"`
 	StageFailureCounts  map[string]int    `json:"stage_failure_counts"`
 	StageFailureNotes   map[string]string `json:"stage_failure_notes"`
-	Version             int               `json:"version"`
-	CreatedAt           float64           `json:"created_at"`
-	UpdatedAt           float64           `json:"updated_at"`
+	// PrerequisiteGating makes an objective's prerequisites its gates: one
+	// whose prerequisites are not all mastered is not next — the first of them
+	// is, saying what it unblocks. Off on a path the order alone orders, where
+	// it would read the same and change nothing.
+	PrerequisiteGating bool    `json:"prerequisite_gating,omitempty"`
+	Version            int     `json:"version"`
+	CreatedAt          float64 `json:"created_at"`
+	UpdatedAt          float64 `json:"updated_at"`
 }
 
 // NewLearningProgress builds an aggregate with the upstream defaults; now

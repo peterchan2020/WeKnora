@@ -8,6 +8,7 @@ import (
 	"context"
 	"encoding/json"
 	"strings"
+	"time"
 
 	"github.com/Tencent/WeKnora/internal/logger"
 	"github.com/Tencent/WeKnora/internal/mastery"
@@ -30,6 +31,13 @@ const (
 	// goal, and are not an answer to it.
 	masteryOutlinePassages  = 16
 	masteryOutlineThreshold = 0.2
+	// masteryLearningWait is how long a design waits for a knowledge base's
+	// learning graph to be brought up to date before the route is designed
+	// from the skeleton instead: bounded by the design's own timeout.
+	masteryLearningWait = 100 * time.Second
+	// masteryLearningCandidates is how many pages the wiki's search is asked
+	// for on a goal.
+	masteryLearningCandidates = 20
 )
 
 // masteryOutlineCall is how a route is asked of its model as shipped: what an
@@ -255,12 +263,27 @@ func masteryPathView(path *types.MasteryPath, progress *mastery.LearningProgress
 	for _, module := range progress.Modules {
 		shown := types.MasteryModuleView{
 			ID: module.ID, Name: module.Name, Order: module.Order, Objective: module.Objective,
-			KnowledgePoints: []types.MasteryObjectiveView{},
+			Layer: module.Layer, KnowledgePoints: []types.MasteryObjectiveView{},
 		}
+		seen := map[string]bool{}
 		for _, point := range module.KnowledgePoints {
-			shown.KnowledgePoints = append(shown.KnowledgePoints, types.MasteryObjectiveView{
+			// As it was before objectives had pages: nothing is added to an
+			// objective that needs none first.
+			objective := types.MasteryObjectiveView{
 				ID: point.ID, Name: point.Name, Type: string(point.Type),
-			})
+				Prerequisites: append([]string(nil), point.PrerequisiteIDs...),
+			}
+			if point.Page != nil {
+				objective.Page = &types.MasteryObjectivePage{
+					Slug: point.Page.Slug, Title: point.Page.Title, Idea: point.Page.Idea,
+				}
+				if !seen[point.Page.Slug] {
+					seen[point.Page.Slug] = true
+					shown.Pages = append(shown.Pages,
+						types.MasteryPageRef{Slug: point.Page.Slug, Title: point.Page.Title})
+				}
+			}
+			shown.KnowledgePoints = append(shown.KnowledgePoints, objective)
 		}
 		view.Modules = append(view.Modules, shown)
 	}

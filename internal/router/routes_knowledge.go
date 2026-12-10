@@ -388,6 +388,11 @@ func RegisterWikiPageRoutes(r *gin.RouterGroup, wikiHandler *handler.WikiPageHan
 		wikiRead.GET("/graph", g.Viewer(), g.KBAccessRead("kb_id"), wikiHandler.GetGraph)
 		wikiRead.GET("/stats", g.Viewer(), g.KBAccessRead("kb_id"), wikiHandler.GetStats)
 
+		// The learning graph a mastery route is cut from
+		wikiRead.GET("/learning-graph", g.Viewer(), g.KBAccessRead("kb_id"), wikiHandler.GetLearningGraph)
+		wiki.POST("/learning-graph/rebuild", g.OwnedWikiKBOrAdmin(), g.KBAccessWrite("kb_id"),
+			wikiHandler.RebuildLearningGraph)
+
 		// Search and maintenance
 		wikiRead.GET("/search", g.Viewer(), g.KBAccessRead("kb_id"), wikiHandler.SearchPages)
 		wiki.POST("/rebuild-links", g.OwnedWikiKBOrAdmin(), g.KBAccessWrite("kb_id"), wikiHandler.RebuildLinks)

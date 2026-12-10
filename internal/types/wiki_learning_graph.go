@@ -1,0 +1,136 @@
+package types
+
+import (
+	"time"
+)
+
+// The statuses a knowledge base's learning graph is kept in.
+const (
+	// WikiLearningGraphBuilding is a graph a build is making.
+	WikiLearningGraphBuilding = "building"
+	// WikiLearningGraphReady is a graph built from the pages as they stand.
+	WikiLearningGraphReady = "ready"
+	// WikiLearningGraphFailed is a graph a build gave up on; Error says why.
+	WikiLearningGraphFailed = "failed"
+)
+
+// WikiPageRelation is one labelled edge between two pages of a knowledge
+// base's wiki. A relation reads source → target: a "requires" relation says
+// source cannot be learned before target is. An edge — the two pages and the
+// kind of relation — is one row, whoever held it to.
+type WikiPageRelation struct {
+	ID              string  `json:"id" gorm:"type:varchar(36);primaryKey"`
+	TenantID        uint64  `json:"tenant_id" gorm:"index"`
+	KnowledgeBaseID string  `json:"knowledge_base_id" gorm:"type:varchar(36);uniqueIndex:idx_wiki_page_relations_edge"`
+	SourceSlug      string  `json:"source_slug" gorm:"type:varchar(255);uniqueIndex:idx_wiki_page_relations_edge"`
+	TargetSlug      string  `json:"target_slug" gorm:"type:varchar(255);uniqueIndex:idx_wiki_page_relations_edge"`
+	Relation        string  `json:"relation" gorm:"type:varchar(32);uniqueIndex:idx_wiki_page_relations_edge"`
+	Weight          float64 `json:"weight" gorm:"not null;default:0"`
+	Rationale       string  `json:"rationale" gorm:"type:text"`
+	// Origin says who held the relation to: a model, or a person.
+	Origin string `json:"origin" gorm:"type:varchar(16);default:'llm'"`
+	// Status is proposed until a person confirms it.
+	Status        string    `json:"status" gorm:"type:varchar(16);default:'proposed'"`
+	SourceVersion int       `json:"source_version" gorm:"not null;default:0"`
+	TargetVersion int       `json:"target_version" gorm:"not null;default:0"`
+	CreatedAt     time.Time `json:"created_at" gorm:"not null;default:CURRENT_TIMESTAMP"`
+	UpdatedAt     time.Time `json:"updated_at" gorm:"not null;default:CURRENT_TIMESTAMP"`
+}
+
+// TableName specifies the database table name.
+func (WikiPageRelation) TableName() string { return "wiki_page_relations" }
+
+// WikiLearningGraph is what a knowledge base's learning graph was last built
+// as. The graph itself is where the pages keep it — the ideas a page teaches
+// in its metadata, the relations in wiki_page_relations — and this row says
+// whether that is up to date with the pages.
+type WikiLearningGraph struct {
+	KnowledgeBaseID string `json:"knowledge_base_id" gorm:"type:varchar(36);primaryKey"`
+	TenantID        uint64 `json:"tenant_id" gorm:"not null"`
+	Status          string `json:"status" gorm:"type:varchar(16);not null;default:''"`
+	// Fingerprint is what the graph was built from: a page added, rewritten or
+	// annotated since is a graph to build again.
+	Fingerprint string `json:"fingerprint" gorm:"type:varchar(64);not null;default:''"`
+	// Stats is what the build read and wrote, as JSON — "{}" until anything was.
+	Stats     JSON       `json:"stats" gorm:"type:json;not null;default:'{}'"`
+	Error     string     `json:"error,omitempty" gorm:"type:text"`
+	BuiltAt   *time.Time `json:"built_at,omitempty"`
+	ErroredAt *time.Time `json:"errored_at,omitempty"`
+	CreatedAt time.Time  `json:"created_at" gorm:"not null;default:CURRENT_TIMESTAMP"`
+	UpdatedAt time.Time  `json:"updated_at" gorm:"not null;default:CURRENT_TIMESTAMP"`
+}
+
+// TableName specifies the database table name.
+func (WikiLearningGraph) TableName() string { return "wiki_learning_graphs" }
+
+// WikiLearningGraphStats is what a build read and wrote.
+type WikiLearningGraphStats struct {
+	Pages        int `json:"pages"`
+	Teachable    int `json:"teachable"`
+	Ideas        int `json:"ideas"`
+	Relations    int `json:"relations"`
+	Requires     int `json:"requires"`
+	CyclesBroken int `json:"cycles_broken"`
+	Calls        int `json:"calls"`
+	Annotated    int `json:"annotated"`
+}
+
+// WikiPageLearning is what a page teaches, as its metadata keeps it under
+// "learning". Version is the page version the ideas were read from.
+type WikiPageLearning struct {
+	KeyIdeas         []WikiPageIdea `json:"key_ideas"`
+	Difficulty       int            `json:"difficulty,omitempty"`
+	EstimatedMinutes int            `json:"estimated_minutes,omitempty"`
+	PrerequisiteNote string         `json:"prerequisite_note,omitempty"`
+	Misconceptions   []string       `json:"misconceptions,omitempty"`
+	Teachable        bool           `json:"teachable"`
+	Version          int            `json:"version,omitempty"`
+}
+
+// WikiPageIdea is one thing a page teaches.
+type WikiPageIdea struct {
+	ID      string `json:"id"`
+	Name    string `json:"name"`
+	Summary string `json:"summary,omitempty"`
+	Type    string `json:"type,omitempty"`
+}
+
+// ChunkPosition is where a chunk stands in its document: the document it is
+// from, and its place in the document's own order.
+type ChunkPosition struct {
+	ID          string `json:"id" gorm:"column:id"`
+	KnowledgeID string `json:"knowledge_id" gorm:"column:knowledge_id"`
+	ChunkIndex  int    `json:"chunk_index" gorm:"column:chunk_index"`
+	StartAt     int    `json:"start_at" gorm:"column:start_at"`
+}
+
+// WikiLearningGraphResponse is a knowledge base's learning graph as its API
+// reads it: what state it is in, and — once built — its pages with the layer
+// each stands in and the relations between them.
+type WikiLearningGraphResponse struct {
+	KnowledgeBaseID string `json:"knowledge_base_id"`
+	// State is "none", "building", "ready", "stale" or "failed": stale is a
+	// graph built from pages that have changed since.
+	State       string                  `json:"state"`
+	Fingerprint string                  `json:"fingerprint,omitempty"`
+	Error       string                  `json:"error,omitempty"`
+	BuiltAt     *time.Time              `json:"built_at,omitempty"`
+	Stats       *WikiLearningGraphStats `json:"stats,omitempty"`
+	Pages       []WikiLearningPage      `json:"pages"`
+	Relations   []*WikiPageRelation     `json:"relations"`
+}
+
+// WikiLearningPage is one page of a learning graph as its API reads it.
+type WikiLearningPage struct {
+	Slug     string `json:"slug"`
+	Title    string `json:"title"`
+	Summary  string `json:"summary,omitempty"`
+	PageType string `json:"page_type"`
+	Order    int    `json:"order"`
+	// Layer is how many generations of prerequisites stand before the page.
+	Layer     int  `json:"layer"`
+	Teachable bool `json:"teachable"`
+	// Requires is how many pages the page needs first.
+	Requires int               `json:"requires"`
+	Learning *WikiPageLearning `json:"learning,omitempty"`
+}

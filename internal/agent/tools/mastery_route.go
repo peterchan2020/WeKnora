@@ -195,9 +195,10 @@ func MasteryDesignResult(design *types.MasteryPathDesign) *types.ToolResult {
 }
 
 // masteryDesignNotes is what this design asks of the tutor beyond the route
-// itself: the files it left out, the material it could not read, and the
-// regions that could not be used. It travels in the summary, so a later turn
-// reads the same of it. Empty when the design leaves nothing to say.
+// itself: the files it left out, the material it could not read, the regions
+// that could not be used, and — for a route cut from a learning graph — where
+// the route came from and what came of the graph. It travels in the summary, so
+// a later turn reads the same of it. Empty when the design leaves nothing to say.
 func masteryDesignNotes(design *types.MasteryPathDesign) []string {
 	var notes []string
 	if coverage := design.Coverage; coverage != nil && coverage.Reported && len(coverage.Missing) > 0 {
@@ -225,6 +226,24 @@ func masteryDesignNotes(design *types.MasteryPathDesign) []string {
 	if len(design.DiscardedModules) > 0 {
 		notes = append(notes, fmt.Sprintf("%d drafted region(s) could not be used and are not in the route; "+
 			"do not promise them.", len(design.DiscardedModules)))
+	}
+	if route := design.Learning; route != nil {
+		notes = append(notes, "This route was cut from the knowledge base's learning graph: each objective is one "+
+			"idea of a wiki page, the card names the pages, and what a page needs first comes before it. Say so "+
+			"in a sentence when you present the route.")
+		if len(route.Omitted) > 0 {
+			notes = append(notes, fmt.Sprintf("%d page(s) the goal needs first had no room in this route — the card "+
+				"lists them: do not teach them as though they were on it.", len(route.Omitted)))
+		}
+		switch design.LearningGraph {
+		case types.MasteryLearningGraphStale:
+			notes = append(notes, "The wiki changed since that graph was built, so the route was cut from the graph "+
+				"as it was last built; it is being brought up to date in the background. Say so in a sentence.")
+		case types.MasteryLearningGraphPending:
+			notes = append(notes, "That graph is still being built, so this route was designed from the wiki's "+
+				"skeleton rather than cut from its pages. Say so in a sentence: once the graph is built, asking for "+
+				"the route again gives one that follows the wiki pages and what each needs first.")
+		}
 	}
 	return notes
 }

@@ -492,6 +492,10 @@ type MasteryObjectiveView struct {
 	ID   string `json:"id"`
 	Name string `json:"name"`
 	Type string `json:"type"`
+	// Requirement is how well the learner has to know the objective, as its
+	// route classified it: "understand", "familiar" or "none". Absent for one
+	// that asks for mastery, as every objective did before requirements.
+	Requirement string `json:"requirement,omitempty"`
 	// Page is the wiki page the objective teaches, on a route cut from a
 	// knowledge base's learning graph.
 	Page *MasteryObjectivePage `json:"page,omitempty"`

@@ -221,6 +221,10 @@ type KnowledgePoint struct {
 	// Page is the wiki page the objective teaches, and the idea of it the
 	// objective is. Nil on an outline designed without a learning graph.
 	Page *PageRef `json:"page,omitempty"`
+	// MasteryRequirement is how well the learner has to know the objective,
+	// as its route classified it (see Requirement). Empty on an outline
+	// designed before requirements existed, which asks for mastery.
+	MasteryRequirement Requirement `json:"mastery_requirement,omitempty"`
 }
 
 // LearningModule groups knowledge points into one teaching block.

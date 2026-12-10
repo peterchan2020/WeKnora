@@ -523,6 +523,12 @@ type MasteryTurnOpening struct {
 	// mastery_quiz call runs and tells the model by the refusal; the tutor is
 	// never handed the map. nil when no objective waits.
 	TeachFirst map[string]string
+	// TeachOnly is the objective this turn opened on as the one to teach when
+	// that objective asks for nothing but teaching (see
+	// mastery.RequirementFamiliar): no question records that it was taught, so
+	// the turn's own lesson does — the reply is reported as it ends (see
+	// MasteryLesson). Empty when the next objective is examined.
+	TeachOnly string
 	// Steps are those rulings as tool results, published when the turn starts
 	// and kept with it. The model never issued them.
 	Steps AgentSteps
@@ -544,6 +550,13 @@ type MasteryTurnOpening struct {
 // route was mastered as the turn opened. An error never sinks the turn — the
 // tutor's answer stands — so it is logged and nothing is published.
 type MasteryClosing func(ctx context.Context, openedWhole bool) (*AgentStep, error)
+
+// MasteryLesson is told, as a turn on a mastery path ends, whether its reply
+// was a lesson: taught is whether the answer the learner got explains enough
+// to stand as teaching. It is asked only of a turn that opened on an objective
+// to teach and nothing else (see MasteryTurnOpening.TeachOnly). An error never
+// sinks the turn — the tutor's answer stands — so it is logged.
+type MasteryLesson func(ctx context.Context, taught bool) error
 
 // TurnOpening is a mastery turn's opening as it is kept with the turn: what a
 // later turn replays of it, where DeepTutor's tutor keeps every earlier

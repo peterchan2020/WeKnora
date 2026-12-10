@@ -241,6 +241,11 @@ func QuizTool(store SemanticStore, args ToolArgs, source ToolSource) (*ToolOutco
 				return &InteractionError{Message: fmt.Sprintf(
 					"Unknown objective %s; call mastery_status for valid ids.", pyReprOf(kpID))}
 			}
+			// An objective no question is asked on (see Requirement): no
+			// question on it is posed, however well formed.
+			if !kp.IsExamined() {
+				return &InteractionError{Message: UnexaminedRefusal(kp)}
+			}
 			pending.ModuleID = moduleID
 			return nil
 		}); err != nil {
@@ -511,7 +516,7 @@ func GradeToolPayload(progress *LearningProgress, now float64, interaction *Inte
 	mastery, threshold, gate := 0.0, 0.0, ""
 	if kp != nil {
 		mastery = PyRound(DisplayMastery(progress, kp), 3)
-		threshold = PyRound(GateThreshold(kp.Type), 3)
+		threshold = PyRound(ObjectiveThreshold(kp), 3)
 		gate = GateKind(kp)
 	}
 	// What to do after the verdict. A qualitative objective needs its own
@@ -529,6 +534,9 @@ func GradeToolPayload(progress *LearningProgress, now float64, interaction *Inte
 			"this attempt exposed, then ask them to explain the idea in their own words and " +
 			"record your judgement with mastery_assess. That call is the only thing that " +
 			"opens this gate."
+	case kp != nil && kp.Requirement() == RequirementUnderstand:
+		nextMove = "going on the same objective — one right answer clears it, so pose the next " +
+			"question with mastery_quiz, that call last since it ends the turn."
 	}
 	if resultText == "ungraded" {
 		nextMove = "going with source clarification or an explanation. This was ungraded, created " +
@@ -555,7 +563,7 @@ func GradeToolPayload(progress *LearningProgress, now float64, interaction *Inte
 	if value, ok := result["is_correct"].(bool); ok {
 		isCorrect = value
 	}
-	return map[string]any{
+	payload := map[string]any{
 		"is_correct":         isCorrect,
 		"replayed":           replayed,
 		"path_revision":      progress.Version,
@@ -590,6 +598,14 @@ func GradeToolPayload(progress *LearningProgress, now float64, interaction *Inte
 			"about their grasp of the objective, then keep " + nextMove +
 			" Never end the turn without saying anything.",
 	}
+	// What the objective asked is said where it was not mastery: the card
+	// names a cleared objective by what cleared it.
+	if kp != nil {
+		if requirement := kp.Requirement(); requirement != RequirementMaster {
+			payload["requirement"] = string(requirement)
+		}
+	}
+	return payload
 }
 
 func unreadableChoiceResult(answer string, options []OptionPair) *ToolOutcome {
@@ -655,6 +671,8 @@ func AssessTool(ctx context.Context, store SemanticStore, args ToolArgs, judge J
 		case kp == nil:
 			return &InteractionError{Message: fmt.Sprintf(
 				"Unknown objective %s; call mastery_status for valid ids.", pyReprOf(kpID))}
+		case !kp.IsExamined():
+			return &InteractionError{Message: UnexaminedRefusal(kp)}
 		case !qualitativeTypes[kp.Type]:
 			return &InteractionError{Message: fmt.Sprintf(
 				"Objective %s is a %s type — gate it with mastery_quiz + mastery_grade, "+
@@ -783,15 +801,34 @@ func assessNextMove(mastered bool, nextStep map[string]any) string {
 // being graded. Every attempt and mastery level already earned stays; the
 // abandoned question earns nothing.
 func SkipTool(store SemanticStore) (*ToolOutcome, error) {
-	var questionID string
-	var skipped bool
+	return skipTool(store, false)
+}
+
+// SkipSettingAsideTool is mastery_skip_question as the tutor's tool runs it
+// here: SkipTool, and then the objective of the declined question is set
+// aside with it (see skip_aside.go). The replay of upstream's lifecycle runs
+// SkipTool itself, which leaves the objective where it was.
+func SkipSettingAsideTool(store SemanticStore) (*ToolOutcome, error) {
+	return skipTool(store, true)
+}
+
+func skipTool(store SemanticStore, setAside bool) (*ToolOutcome, error) {
+	var questionID, objectiveID string
+	var skipped, deferred, postponed bool
 	if err := store.Mutate(func(tx InteractionTx) error {
 		if active := tx.ActiveInteraction(); active != nil {
 			questionID = active.InteractionID
+			objectiveID = active.Question.KnowledgePointID
+		} else if pending := tx.Progress().PendingQuestion; setAside && pending != nil {
+			objectiveID = pending.KnowledgePointID
 		}
 		var err error
 		skipped, err = AbandonActiveQuestion(tx)
-		return err
+		if err != nil || !skipped || !setAside {
+			return err
+		}
+		deferred, postponed = SetAsideSkipped(tx, objectiveID)
+		return nil
 	}); err != nil {
 		if outcome, refused := lifecycleFailure(err); refused {
 			return outcome, nil
@@ -801,6 +838,9 @@ func SkipTool(store SemanticStore) (*ToolOutcome, error) {
 	var payload map[string]any
 	if err := store.Mutate(func(tx InteractionTx) error {
 		payload = SkipToolPayload(tx.Progress(), tx.Now(), skipped, questionID)
+		if setAside {
+			payload = SkipSettingAsidePayload(payload, objectiveID, deferred, postponed)
+		}
 		return nil
 	}); err != nil {
 		return nil, err

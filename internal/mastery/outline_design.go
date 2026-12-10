@@ -326,6 +326,9 @@ func readOutline(pathID string, themes []OutlineTheme, materials OutlineMaterial
 	if err := ValidateObjectiveRelations(modules, nil); err != nil {
 		return nil, err
 	}
+	// An objective the design left unclassified asks for the default, as
+	// every objective of a route designed from here on does.
+	WithDefaultRequirements(modules)
 	if discarded == nil {
 		discarded = []DiscardedModule{}
 	}
@@ -697,11 +700,11 @@ func outlineDiscarded(language string, discarded []DiscardedModule) string {
 	joined := outlineRegions(discarded)
 	if outlineLanguage(language) == "zh" {
 		return "路线里下面这些区域没法用，已经不在路线里：" + joined +
-			"。请让每个区域都可用：要有名称、一句话的 objective，以及 2-7 个各有名称和 type 的目标。"
+			"。请让每个区域都可用：要有名称、一句话的 objective，以及 2-7 个各有名称、type 和 requirement 的目标。"
 	}
 	return "These regions of the route could not be used, and are not in it: " + joined +
 		". Return every region usable: each needs a name, a one-sentence objective, " +
-		"and 2-7 objectives that each have a name and a type."
+		"and 2-7 objectives that each have a name, a type and a requirement."
 }
 
 // outlineRegions names the regions that could not be used, each by where it
@@ -820,6 +823,8 @@ Return JSON only. Use %d-%d modules and 2-7 objectives per module. Every objecti
 When the topic is itself a language being learned (an English course, Japanese grammar), name that target language in every module and objective name ("English antonyms", not "Antonyms"). The names are written in the reply language, but a bare "Antonyms" read in a later session is taught as antonyms of the reply language instead of the language this route is for.
 
 Give every module an "objective": one sentence saying what the learner will be able to do once this module is cleared. Write it as an ability, not as a list of topics ("Read a proof by induction and say where the inductive step is used", not "Induction, base cases, and inductive steps"). This sentence is shown to the learner beside the module, and it is also the contract the module's knowledge points may later be reshaped against — so it must be specific enough that someone could tell whether a proposed knowledge point still serves it.
+
+Give every objective a "requirement": how well the learner has to know it. Four values only. "master" is a core ability of the goal — once taught, the learner must be able to do it or explain it on their own, and the engine keeps asking until several answers in a row are right. "understand" is what they must make sense of and tell apart from what it is not, without fluency — one right answer clears it. "familiar" is background, an overview, a convention: being taught it is enough, and no question is asked. "none" is in the material but not needed for this goal — on the route so the learner sees it was left out on purpose, and neither taught nor examined. Classify by the learner's goal: what they must do or explain unprompted is "master", what they must be able to follow and judge is "understand", what only sets the scene or gives the big picture is "familiar", what the goal does not need is "none". Do not mark every objective "master": an overview examined as a core ability has the learner quizzed again and again on what they only needed to hear about. Do not mark a core ability "familiar" to ask fewer questions either.
 `
 
 const outlineThemesEN = `
@@ -837,7 +842,7 @@ const outlineExcerptsEN = `
 const outlineUserEN = `Create a mastery route for this topic.
 Topic name: %s
 Learner destination: %s
-%sReturn: {"description":"one inviting sentence","modules":[{"name":"region name","objective":"what the learner can do after this module",%s"knowledge_points":[{"name":"specific objective","type":"concept"}]}]}
+%sReturn: {"description":"one inviting sentence","modules":[{"name":"region name","objective":"what the learner can do after this module",%s"knowledge_points":[{"name":"specific objective","type":"concept","requirement":"master"}]}]}
 
 <learning_materials>
 %s
@@ -849,6 +854,8 @@ const outlineBaseZH = `你是精通式学习的课程架构师。请设计一条
 如果这个主题本身就是要学的一门语言（英语课程、日语语法等），每个模块名和目标名都要写明目标语言（写「英语反义词」，不要只写「反义词」）。名称用回复语言书写，但光秃秃的「反义词」在之后的会话里会被当成回复语言的反义词来教，而不是这条路线要学的那门语言。
 
 每个模块都要给一个 "objective"：一句话说明学完这个模块之后学习者能做什么。要写成一种能力，不要写成话题清单（写「读一个归纳法证明，并指出归纳步用在哪里」，不要写「归纳法、基例、归纳步」）。这句话会展示在模块旁边给学习者看，也是日后重塑这个模块知识点时要遵守的契约——所以必须具体到能据此判断某个知识点还算不算服务于它。
+
+每个目标都要给一个 "requirement"，说明学习者要对它掌握到什么程度。取值只有四种。"master"（掌握）是这个目标的核心能力：学完之后学习者必须能独立做出来或讲清楚，引擎会一直出题，直到连续几题都答对才算过。"understand"（理解）是要弄懂、能跟得上、能分辨对错，但不要求熟练：答对一道题就算过。"familiar"（了解、知道）是背景、概览、约定俗成的说明这类内容：听过讲解就算过，不出题。"none"（不要求）是材料里有、但这个学习目标用不上的内容：写进路线只是为了让学习者看到它是有意略过的，既不讲也不考。以学习者的目标来分：学完必须能独立做出来或讲清楚的，标 "master"；要能看懂、能分辨对错的，标 "understand"；只是铺垫、概览、了解即可的，标 "familiar"；目标用不上的，标 "none"。不要把所有目标都标成 "master"——概览和背景被当成核心能力去考核，学习者会被一而再再而三地考他只需要了解的东西。也不要为了少出题，把核心能力标成 "familiar"。
 `
 
 const outlineThemesZH = `
@@ -869,16 +876,18 @@ const outlineExcerptsZH = `
 // learner's phrasing as the ability. The material itself was never walked.
 const outlineGuidedZH = `
 学习者要你带着他学的是这份材料本身时——比如帮他翻译并逐段学习这本书、带他读这篇论文、按章节讲解这份文档——路线就沿着材料自身的顺序走：模块对应材料的章或部分，按原文的先后排列；每个目标对应该部分实际讲到的一件事。不要把他说话的方式（翻译、做笔记、逐段精读）做成要攻克的目标：翻译和讲解是导师替他做的事，不是他要学会的科目。
+这样的路线更要如实标 "requirement"：全书的序言、结构概览、版本说明、致谢这类只需了解的内容标 "familiar"，读过、听过讲解即可，不要拿它们去考他；他要真正学会的那几件事才标 "master"。
 `
 
 const outlineGuidedEN = `
 When the learner asks to be taken through this material itself — to have it translated for them and read paragraph by paragraph or chapter by chapter — the route follows the material's own order: one module per chapter or part, in the order the material has them, and each objective one thing that part actually says. Do not make objectives out of the way they phrased the ask (translating, note-taking, close reading): the tutor translates and explains for them; that is not the subject they are learning.
+Such a route is classified honestly above all: a preface, the book's structure, release notes, acknowledgements and the like are what the learner only needs to hear about — "familiar", read to them and not examined — while the few things they came to learn are "master".
 `
 
 const outlineUserZH = `为下面的主题设计精通路线。
 主题名称：%s
 学习目的地：%s
-%s返回：{"description":"一句有吸引力的路线描述","modules":[{"name":"区域名称","objective":"学完这个模块后学习者能做什么",%s"knowledge_points":[{"name":"具体学习目标","type":"concept"}]}]}
+%s返回：{"description":"一句有吸引力的路线描述","modules":[{"name":"区域名称","objective":"学完这个模块后学习者能做什么",%s"knowledge_points":[{"name":"具体学习目标","type":"concept","requirement":"master"}]}]}
 
 <learning_materials>
 %s

@@ -156,6 +156,9 @@ func RouteModules(progress *LearningProgress) []map[string]any {
 		points := make([]map[string]any, 0, len(module.KnowledgePoints))
 		for _, knowledge := range module.KnowledgePoints {
 			point := map[string]any{"name": knowledge.Name, "type": string(knowledge.Type)}
+			if requirement := knowledge.Requirement(); requirement != RequirementMaster {
+				point["requirement"] = string(requirement)
+			}
 			if page := PageRefDict(knowledge.Page); page != nil {
 				point["page"] = page
 			}

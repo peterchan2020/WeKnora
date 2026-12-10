@@ -80,7 +80,8 @@ func PathDisplayName(progress *LearningProgress) string {
 
 // GateThreshold is the quantitative mastery bar for kpType (qualitative
 // types report their pass-display value so callers have a single number to
-// show).
+// show). It is the bar of an objective that asks for mastery; an objective's
+// own bar is ObjectiveThreshold.
 func GateThreshold(kpType KnowledgeType) float64 {
 	if qualitativeTypes[kpType] {
 		return qualitativePassDisplay
@@ -89,6 +90,31 @@ func GateThreshold(kpType KnowledgeType) float64 {
 		return threshold
 	}
 	return 0.9
+}
+
+// understandGate is the quantitative bar of an objective that asks only to be
+// understood: what one right answer comes to under ComputeMastery's confidence
+// cap. Two objectives of the same type are read against different bars once
+// one is the goal's core and the other background the learner has to make
+// sense of.
+const understandGate = 0.5
+
+// ObjectiveThreshold is the bar an objective is read against, by its type and
+// its requirement. An objective that asks only for familiarity or for nothing
+// has no bar to reach: 0, which any mastery clears.
+func ObjectiveThreshold(kp *KnowledgePoint) float64 {
+	if kp == nil {
+		return 0
+	}
+	switch kp.Requirement() {
+	case RequirementNone, RequirementFamiliar:
+		return 0
+	case RequirementUnderstand:
+		if !qualitativeTypes[kp.Type] {
+			return understandGate
+		}
+	}
+	return GateThreshold(kp.Type)
 }
 
 // VisualAchievements lists independent source-verified visual tasks,
@@ -120,7 +146,16 @@ func VisualAchievements(progress *LearningProgress, kpID string) []string {
 // IsAssessedMastered reports whether kp clears its mastery gate:
 // MEMORY / PROCEDURE by recency-weighted accuracy, CONCEPT / DESIGN by a
 // recorded qualitative pass, with required visual tasks as a precondition.
+// The gate is read against what the objective asks for (see Requirement): one
+// that asks only for familiarity is cleared by having been taught, and one
+// the route does not require is never in the way.
 func IsAssessedMastered(progress *LearningProgress, kp *KnowledgePoint) bool {
+	switch kp.Requirement() {
+	case RequirementNone:
+		return true
+	case RequirementFamiliar:
+		return IsTaught(progress, kp.ID)
+	}
 	required := map[string]bool{}
 	for _, task := range kp.RequiredVisualTasks {
 		required[task] = true
@@ -134,7 +169,7 @@ func IsAssessedMastered(progress *LearningProgress, kp *KnowledgePoint) bool {
 	if qualitativeTypes[kp.Type] {
 		return progress.QualitativeMastery[kp.ID]
 	}
-	return progress.MasteryLevels[kp.ID] >= GateThreshold(kp.Type)
+	return progress.MasteryLevels[kp.ID] >= ObjectiveThreshold(kp)
 }
 
 // LearningStageFor names how far the learner got with one objective.
@@ -193,8 +228,12 @@ func LearningStageFor(progress *LearningProgress, kpID string) string {
 }
 
 // SourceOfMastery returns "system" or "learner" provenance for a cleared
-// waypoint, or "" when it is not cleared.
+// waypoint, "requirement" for one the route never required, or "" when it is
+// not cleared.
 func SourceOfMastery(progress *LearningProgress, kp *KnowledgePoint) string {
+	if kp.Requirement() == RequirementNone {
+		return "requirement"
+	}
 	if IsAssessedMastered(progress, kp) {
 		return "system"
 	}
@@ -213,8 +252,16 @@ func IsMastered(progress *LearningProgress, kp *KnowledgePoint) bool {
 }
 
 // DisplayMastery is a 0..1 number for the map UI. Qualitatively-mastered
-// points show full; otherwise the recency-weighted accuracy stands in.
+// points show full; otherwise the recency-weighted accuracy stands in. An
+// objective no question is asked on reads full once its gate cleared and
+// empty before, whatever its attempts: there is no accuracy to show.
 func DisplayMastery(progress *LearningProgress, kp *KnowledgePoint) float64 {
+	if !kp.IsExamined() {
+		if IsMastered(progress, kp) {
+			return 1.0
+		}
+		return 0
+	}
 	if qualitativeTypes[kp.Type] && progress.QualitativeMastery[kp.ID] {
 		return qualitativePassDisplay
 	}
@@ -298,6 +345,10 @@ type NextStep struct {
 	PendingPrompt      string
 	PendingQuestion    *PublicPendingQuestion
 	SessionID          string
+	// Requirement is what the objective asks of the learner, as its
+	// requirement says. It is said only where that is not mastery, the way
+	// every objective asked before requirements existed.
+	Requirement Requirement
 	// Page is the wiki page the objective teaches, when it teaches one.
 	Page *PageRef
 	// UnblocksID and UnblocksName name the objective a step clears the way
@@ -331,6 +382,9 @@ func (n *NextStep) ToDict() map[string]any {
 	}
 	if page := PageDict(n.Page); page != nil {
 		step["page"] = page
+	}
+	if n.Requirement != "" && n.Requirement != RequirementMaster {
+		step["requirement"] = string(n.Requirement)
 	}
 	if n.UnblocksID != "" {
 		step["unblocks"] = map[string]any{"id": n.UnblocksID, "name": n.UnblocksName}
@@ -383,8 +437,16 @@ func FindKnowledgePoint(progress *LearningProgress, kpID string) (*KnowledgePoin
 	return nil, "", ""
 }
 
-// GateKind is which gate kp has to clear — "qualitative" or "quantitative".
+// GateKind is which gate kp has to clear — "qualitative" or "quantitative"
+// for one that is examined, "taught" for one that only has to be taught, and
+// "none" for one the route does not require.
 func GateKind(kp *KnowledgePoint) string {
+	switch kp.Requirement() {
+	case RequirementNone:
+		return "none"
+	case RequirementFamiliar:
+		return "taught"
+	}
 	if qualitativeTypes[kp.Type] {
 		return "qualitative"
 	}
@@ -420,7 +482,8 @@ func NextObjective(progress *LearningProgress, now float64, pendingSessionID str
 			step.Status = ObjectiveStatus(progress, kp)
 			step.Gate = GateKind(kp)
 			step.Mastery = DisplayMastery(progress, kp)
-			step.Threshold = GateThreshold(kp.Type)
+			step.Threshold = ObjectiveThreshold(kp)
+			step.Requirement = kp.Requirement()
 		}
 		return step
 	}
@@ -450,7 +513,8 @@ func NextObjective(progress *LearningProgress, now float64, pendingSessionID str
 				Status:             ObjectiveStatus(progress, kp),
 				Gate:               GateKind(kp),
 				Mastery:            DisplayMastery(progress, kp),
-				Threshold:          GateThreshold(kp.Type),
+				Threshold:          ObjectiveThreshold(kp),
+				Requirement:        kp.Requirement(),
 				Reason:             reason,
 				ForgettingRisk:     task.ForgettingRisk,
 			}
@@ -495,23 +559,35 @@ func NextObjective(progress *LearningProgress, now float64, pendingSessionID str
 }
 
 // objectiveStep is one objective as the next thing to work on: its action and
-// reason read off its state.
+// reason read off its state. An objective that asks only for familiarity is
+// one to teach whatever the route's strategy and whatever it has behind it —
+// no question is ever asked on it — and one the route does not require is
+// never next, its gate being already cleared.
 func objectiveStep(progress *LearningProgress, module *LearningModule, kp *KnowledgePoint) *NextStep {
 	status := ObjectiveStatus(progress, kp)
 	gate := GateKind(kp)
 	action := "practice"
 	reason := "Objective is below its mastery gate; keep working it until it clears."
-	if status == "new" {
+	requirement := kp.Requirement()
+	switch {
+	case requirement == RequirementFamiliar:
+		action = "teach"
+		reason = "The learner only needs to be familiar with this objective: teach it and move on. " +
+			"No question is asked on it — being taught is all its gate asks."
+	case status == "new":
 		if progress.LearnerProfile != nil &&
-			progress.LearnerProfile.TeachingStrategy == "teach_first" {
+			progress.LearnerProfile.TeachingStrategy == StrategyTeachFirst {
 			action = "teach"
 			reason = "Untouched objective — teach before assessing, as the learner requested."
 		} else {
 			action = "probe"
 			reason = "Untouched objective — probe first to let the learner test out."
 		}
-	} else if gate == "qualitative" {
+	case gate == "qualitative":
 		action = "assess"
+	case requirement == RequirementUnderstand:
+		reason = "The learner only needs to understand this objective, and has not shown it yet: " +
+			"one right answer clears it."
 	}
 	return &NextStep{
 		Action:             action,
@@ -523,7 +599,8 @@ func objectiveStep(progress *LearningProgress, module *LearningModule, kp *Knowl
 		Status:             status,
 		Gate:               gate,
 		Mastery:            DisplayMastery(progress, kp),
-		Threshold:          GateThreshold(kp.Type),
+		Threshold:          ObjectiveThreshold(kp),
+		Requirement:        requirement,
 		Reason:             reason,
 		Page:               kp.Page,
 	}
@@ -598,7 +675,7 @@ func solidMastery(progress *LearningProgress, kp *KnowledgePoint) bool {
 	if qualitativeTypes[kp.Type] {
 		return !hasActiveError(progress, kp.ID)
 	}
-	return DisplayMastery(progress, kp) >= GateThreshold(kp.Type)+SolidMasteryMargin
+	return DisplayMastery(progress, kp) >= ObjectiveThreshold(kp)+SolidMasteryMargin
 }
 
 // SolidMasteryMargin is how far above its gate a quantitative objective's
@@ -646,15 +723,23 @@ func MapSummary(progress *LearningProgress, now float64) map[string]any {
 	sort.SliceStable(modules, func(i, j int) bool {
 		return modules[i].Order < modules[j].Order
 	})
+	// An objective the route does not require is on the map but in no count:
+	// nothing is asked of the learner for it, so it is neither done nor owed.
+	notRequired := 0
 	for _, module := range modules {
 		kpsOut := []any{}
 		mastered := 0
 		for _, kp := range module.KnowledgePoints {
 			status := ObjectiveStatus(progress, kp)
-			counts[status]++
-			counts["total"]++
-			if status == "mastered" {
-				mastered++
+			if kp.Requirement() == RequirementNone {
+				notRequired++
+				status = "not_required"
+			} else {
+				counts[status]++
+				counts["total"]++
+				if status == "mastered" {
+					mastered++
+				}
 			}
 			overrideNote := ""
 			if override, ok := progress.LearnerMasteryOverrides[kp.ID]; ok && override != nil {
@@ -673,6 +758,9 @@ func MapSummary(progress *LearningProgress, now float64) map[string]any {
 				"override_note":    overrideNote,
 				"deferred":         isDeferred,
 			}
+			if requirement := kp.Requirement(); requirement != RequirementMaster {
+				point["requirement"] = string(requirement)
+			}
 			if page := PageRefDict(kp.Page); page != nil {
 				point["page"] = page
 			}
@@ -684,17 +772,34 @@ func MapSummary(progress *LearningProgress, now float64) map[string]any {
 			"objective":        module.Objective,
 			"order":            module.Order,
 			"mastered":         mastered,
-			"total":            len(module.KnowledgePoints),
+			"total":            len(module.KnowledgePoints) - countUnrequired(module),
 			"knowledge_points": kpsOut,
 		})
+	}
+	if notRequired > 0 {
+		counts["not_required"] = notRequired
 	}
 	return map[string]any{
 		"name":        PathDisplayName(progress),
 		"counts":      counts,
 		"due_reviews": len(DueReviews(progress, now)),
-		"complete":    counts["total"] > 0 && counts["mastered"] == counts["total"],
-		"modules":     modulesOut,
+		// A route of nothing but unrequired objectives is whole from the start.
+		"complete": (counts["total"] > 0 && counts["mastered"] == counts["total"]) ||
+			(counts["total"] == 0 && notRequired > 0),
+		"modules": modulesOut,
 	}
+}
+
+// countUnrequired is how many of a module's objectives the route does not
+// require.
+func countUnrequired(module *LearningModule) int {
+	count := 0
+	for _, kp := range module.KnowledgePoints {
+		if kp.Requirement() == RequirementNone {
+			count++
+		}
+	}
+	return count
 }
 
 // reviewReport renders the whole retention picture behind one objective, or
@@ -827,7 +932,7 @@ func ObjectiveReport(progress *LearningProgress, kpID string, now float64) map[s
 		"mastery_source":    SourceOfMastery(progress, kp),
 		"override_note":     overrideNote,
 		"mastery":           PyRound(DisplayMastery(progress, kp), 3),
-		"threshold":         PyRound(GateThreshold(kp.Type), 3),
+		"threshold":         PyRound(ObjectiveThreshold(kp), 3),
 		"attempts":          attemptsOut,
 		"correct_count":     correctCount,
 		// The learner's own words, kept as the evidence behind a qualitative
@@ -838,6 +943,11 @@ func ObjectiveReport(progress *LearningProgress, kpID string, now float64) map[s
 		"demonstrated_visual_tasks": VisualAchievements(progress, kpID),
 		"review":                    reviewReport(progress, kpID, state, dueAt, now),
 		"errors":                    errorsOut,
+	}
+	// What the objective asks is said where it is not mastery, the way every
+	// objective asked before requirements existed.
+	if requirement := kp.Requirement(); requirement != RequirementMaster {
+		report["requirement"] = string(requirement)
 	}
 	if page := PageRefDict(kp.Page); page != nil {
 		report["page"] = page

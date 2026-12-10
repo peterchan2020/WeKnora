@@ -39,17 +39,21 @@ import "strings"
 // this turn's state.
 const SnapshotHeader = "[Current-turn mastery_status snapshot]\n"
 
-// SkipSeed states that the learner's declined question is already gone.
+// SkipSeed states that the learner's declined question is already gone, and
+// that its objective went with it.
 // Without it the tutor reads "let's skip this question" and reaches for
 // mastery_skip_question — which then finds nothing open — or, not knowing the
-// question is gone, poses it again.
+// question is gone, poses it again. And told only to continue from
+// mastery_status.next, it read the objective the gate still held as the one
+// to examine, and asked a second question where the learner had just declined
+// the first: so the seed says the objective is left for later, too.
 const SkipSeed = "[Mastery] The learner declined the open question and the engine has " +
 	"already dropped it — do not call mastery_skip_question, and do not " +
 	"pose that same question again. Nothing was graded and no mastery " +
 	"credit was given, so the objective's gate is exactly where it was. " +
-	"Answer whatever they asked, then continue the objective from " +
-	"mastery_status.next — with a different question when you are ready " +
-	"to ask one."
+	"Its objective is left for later, or a review of it put off: do not " +
+	"pose another question on that objective now. Answer whatever they " +
+	"asked, then continue with the next objective from mastery_status.next."
 
 // StaleCardSeed explains a reply that was rejected because the card it answered
 // was already completed, without attributing a historical grade to it.

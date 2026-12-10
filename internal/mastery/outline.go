@@ -211,6 +211,20 @@ func MaterializeModules(pathID string, rawModules []any, options MaterializeOpti
 				}
 				kpType = "concept"
 			}
+			// What the objective asks of the learner, when the design said it:
+			// a point that did not is left as it was, and the design reads the
+			// default into it afterwards (see WithDefaultRequirements). One
+			// classified by a word that names no requirement is malformed.
+			requirement, known := ReadRequirement(rawPoint)
+			if !isClassified(rawPoint) {
+				requirement = ""
+			} else if !known {
+				if options.Strict {
+					return nil, &OutlineError{Message: fmt.Sprintf(
+						"Route region %d waypoint %d has an invalid requirement", index+1, kpIndex+1)}
+				}
+				requirement = DefaultRequirement
+			}
 			requestedObjectiveID := PyStrip(pyStr(rawPoint["id"]))
 			var objectiveID string
 			switch {
@@ -226,6 +240,7 @@ func MaterializeModules(pathID string, rawModules []any, options MaterializeOpti
 			knowledgePoints = append(knowledgePoints, &KnowledgePoint{
 				ID: objectiveID, Name: name, Type: KnowledgeType(kpType), ModuleID: moduleID,
 				PrerequisiteIDs: []string{}, TopicSourceIDs: []string{}, RequiredVisualTasks: []string{},
+				MasteryRequirement: requirement,
 			})
 		}
 		if len(knowledgePoints) > 0 {

@@ -93,7 +93,9 @@ func TeachBeforeQuestion(progress *LearningProgress) map[string]string {
 	waiting := map[string]string{}
 	for _, module := range progress.Modules {
 		for _, kp := range module.KnowledgePoints {
-			if kp == nil || IsMastered(progress, kp) {
+			// Nothing is asked on an objective that is not examined, so there
+			// is no question on it to hold back for teaching.
+			if kp == nil || !kp.IsExamined() || IsMastered(progress, kp) {
 				continue
 			}
 			attempt, answered := latest[kp.ID]

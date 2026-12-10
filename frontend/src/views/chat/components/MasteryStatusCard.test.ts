@@ -24,7 +24,7 @@ function mount(t: TestContext, statusValue: masteryCards.MasteryStatus) {
   const f = fixtures.get(t) ?? fixture(t)
   fixtures.set(t, f)
   return f.component(new URL('./MasteryStatusCard.vue', import.meta.url), {
-    'vue-i18n': { useI18n: () => ({ t: (key: string) => key }) },
+    'vue-i18n': { useI18n: () => ({ t: (key: string, params?: Record<string, unknown>) => (params ? `${key} ${JSON.stringify(params)}` : key) }) },
     '@/utils/masteryCards': masteryCards,
   }, { status: statusValue }).vm
 }
@@ -68,4 +68,14 @@ test('a path with no outline has nothing to practise, and no meter', (t) => {
 
 test('an unknown step is shown by its objective alone', (t) => {
   assert.equal(mount(t, status({}, { action: 'something_new' })).nextText, 'Vectors · Basis')
+})
+
+test('a step back to a prerequisite says which objective it is for', (t) => {
+  const unblocks = { id: 'path-1_m3_kp0', name: 'Diagonalisation' }
+  const back = mount(t, status({}, { unblocks }))
+  assert.equal(back.stepBack,
+    'agentStream.mastery.route.stepBack {"where":"Vectors · Basis","aim":"Diagonalisation"}')
+  assert.equal(mount(t, status({}, { unblocks: { id: 'x', name: '' } })).stepBack, '',
+    'nothing is stepped back for unless it is named')
+  assert.equal(mount(t, status({ status: 'empty' }, { unblocks })).stepBack, '')
 })

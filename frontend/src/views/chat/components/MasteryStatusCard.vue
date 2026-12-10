@@ -23,6 +23,8 @@
         {{ t('agentStream.mastery.dueReviews', { count: status.dueReviews }) }}
       </span>
     </div>
+
+    <div v-if="stepBack" class="mastery-card__meta mastery-status__step-back">{{ stepBack }}</div>
   </div>
 </template>
 
@@ -61,6 +63,15 @@ const nextText = computed(() => {
   const objective = [next.moduleName, next.knowledgePointName].filter(Boolean).join(' · ')
   if (!action) return objective
   return objective ? `${t(action)} · ${objective}` : t(action)
+})
+
+// A route may take a step back: the engine sends the learner to a prerequisite
+// of an objective that keeps missing its gate. The card says which and why.
+const stepBack = computed(() => {
+  const next = props.status.next
+  if (props.status.status !== 'active' || !next.unblocks?.name) return ''
+  const where = [next.moduleName, next.knowledgePointName].filter(Boolean).join(' · ')
+  return where ? t('agentStream.mastery.route.stepBack', { where, aim: next.unblocks.name }) : ''
 })
 </script>
 
@@ -126,5 +137,9 @@ const nextText = computed(() => {
 
 .mastery-status__step {
   min-width: 0;
+}
+
+.mastery-status__step-back {
+  color: var(--td-text-color-secondary);
 }
 </style>

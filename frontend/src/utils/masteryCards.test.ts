@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
   collectMasteryRulings, collectMasteryRoutes, masteryRouteCardOf, masteryRulingsOf, masteryRoutesOf,
+  masteryStartedRoute, masteryTagStateOf,
   parseMasteryGrade, parseMasteryQuestion, parseMasteryRoute, parseMasteryStatus, readMasteryGrade,
   readMasteryQuestion, readMasteryRejection, readMasteryRoute, readMasteryRouteConfirmation,
   readMasteryRouteFailure, readMasteryRepair, readMasterySkip, readMasteryStatus,
@@ -329,6 +330,103 @@ test('a route names the material that could not be read, and which files it left
     { documents: 3, covered: 0, reported: false, missing: [] })
 })
 
+// The shape is the service's own for a route cut from a learning graph — a
+// types.MasteryPathDesign that carries `learning` — with two modules that
+// stand one stage apart.
+const graphRoute = (fields: Record<string, unknown> = {}) => route({
+  sources: [{ kind: 'knowledge_base', id: 'kb-1', label: 'Notes' }],
+  modules: [
+    {
+      id: 'path-1_m0', name: 'Vector spaces', order: 0, objective: 'Recognise a vector space', layer: 0,
+      pages: [{ slug: 'algebra-0', title: 'Vector spaces' }],
+      knowledge_points: [{
+        id: 'path-1_m0_kp0', name: 'Vector space axioms', type: 'concept',
+        page: { slug: 'algebra-0', title: 'Vector spaces', idea: 'Vector space axioms' },
+      }],
+    },
+    {
+      id: 'path-1_m1', name: 'Bases', order: 1, objective: 'Judge independence', layer: 1,
+      pages: [{ slug: 'algebra-2', title: 'Basis' }],
+      knowledge_points: [{
+        id: 'path-1_m1_kp0', name: 'Linear independence', type: 'concept',
+        page: { slug: 'algebra-2', title: 'Basis', idea: 'Linear independence' },
+        prerequisites: ['path-1_m0_kp0'],
+      }],
+    },
+  ],
+  unplaced_themes: [],
+  learning: {
+    targets: [{ slug: 'algebra-4', title: 'Eigenvalues' }, { slug: ' ' }],
+    layers: { 'algebra-0': 0, 'algebra-2': 1, 'algebra-4': 'x' },
+    relations: [
+      { source: 'algebra-2', target: 'algebra-0', rationale: 'A basis is a set of vectors in a space' },
+      { source: 'algebra-2', target: '', rationale: 'a relation to nowhere' },
+    ],
+    omitted: [{ slug: 'algebra-3', title: 'Dimension' }],
+  },
+  learning_graph: 'stale',
+  ...fields,
+})
+
+test('a route cut from a learning graph carries its stages, its pages and what each needs first', () => {
+  const parsed = readMasteryRoute(designed('call-1', graphRoute()))
+  assert.deepEqual(parsed?.learning, {
+    targets: [{ slug: 'algebra-4', title: 'Eigenvalues' }],
+    layers: { 'algebra-0': 0, 'algebra-2': 1 },
+    relations: [{ source: 'algebra-2', target: 'algebra-0', rationale: 'A basis is a set of vectors in a space' }],
+    omitted: [{ slug: 'algebra-3', title: 'Dimension' }],
+  })
+  assert.equal(parsed?.learningGraph, 'stale')
+  assert.deepEqual(parsed?.modules.map((module) => [module.layer, module.pages]), [
+    [0, [{ slug: 'algebra-0', title: 'Vector spaces' }]],
+    [1, [{ slug: 'algebra-2', title: 'Basis' }]],
+  ])
+  assert.deepEqual(parsed?.modules[0].knowledgePoints, [{
+    id: 'path-1_m0_kp0', name: 'Vector space axioms', type: 'concept',
+    page: { slug: 'algebra-0', title: 'Vector spaces', idea: 'Vector space axioms' },
+  }])
+  assert.deepEqual(parsed?.modules[1].knowledgePoints[0].prerequisites, ['path-1_m0_kp0'])
+
+  // A graph still being built is said as that; a state not known is not said.
+  assert.equal(parseMasteryRoute(graphRoute({ learning_graph: 'pending' }))?.learningGraph, 'pending')
+  assert.equal('learningGraph' in (parseMasteryRoute(graphRoute({ learning_graph: 'building' })) ?? {}), false)
+  // A page is opened by its slug when the server titled it by none; a page
+  // with no slug is no page, and a layer that is no number is none.
+  assert.deepEqual(parseMasteryRoute(route({
+    modules: [{
+      name: 'M', layer: '2',
+      pages: [{ title: 'No slug' }, { slug: 'a/b' }],
+      knowledge_points: [{ name: 'P', page: { slug: ' ' }, prerequisites: [] }, { name: 'Q', prerequisites: 'x' }],
+    }],
+  }))?.modules[0], {
+    id: '', name: 'M', objective: '',
+    knowledgePoints: [{ id: '', name: 'P', type: '' }, { id: '', name: 'Q', type: '' }],
+    pages: [{ slug: 'a/b', title: 'a/b' }],
+  })
+  // A route a model designed carries none of it.
+  const plain = parseMasteryRoute(route())
+  assert.equal('learning' in (plain ?? {}), false)
+  assert.equal('layer' in (plain?.modules[0] ?? {}), false)
+  assert.equal('prerequisites' in (plain?.modules[0].knowledgePoints[0] ?? {}), false)
+})
+
+test('a status says which page the next objective teaches, and when the learner steps back', () => {
+  const back = parseMasteryStatus({
+    status: 'active', path_id: 'path-1',
+    next: {
+      action: 'practice', module_name: 'Bases', knowledge_point_name: 'Linear independence',
+      page: { slug: 'algebra-2', title: 'Basis', idea: 'Linear independence' },
+      unblocks: { id: 'path-1_m3_kp0', name: 'Diagonalisation' },
+    },
+  })
+  assert.deepEqual(back?.next.page, { slug: 'algebra-2', title: 'Basis', idea: 'Linear independence' })
+  assert.deepEqual(back?.next.unblocks, { id: 'path-1_m3_kp0', name: 'Diagonalisation' })
+  // Nothing is stepped back to, and no page, is carried as nothing.
+  const plain = parseMasteryStatus({ status: 'active', next: { action: 'probe', unblocks: { id: 'x' }, page: { title: 'No slug' } } })
+  assert.equal('unblocks' in (plain?.next ?? {}), false)
+  assert.equal('page' in (plain?.next ?? {}), false)
+})
+
 test('a cover the engine could not do is read off the call, as the learner\'s request', () => {
   assert.deepEqual(
     readMasteryRouteFailure(failed('action_failed', { action: 'cover', must_cover: ['Lecture 2'], path_id: 'path-1' })),
@@ -433,4 +531,61 @@ test('a view that offers no collection shows a route as it arrived', () => {
   assert.equal(masteryRouteCardOf(routes, confirmed()), null)
   const collected = collectMasteryRoutes([{ agentEventStream: [designed('call-1')] }])
   assert.equal(masteryRouteCardOf(collected, designed('call-1')), collected.cards[0])
+})
+
+test('the chat\'s heading follows the route it is on: in progress, then finished as its latest status said', () => {
+  const collected = (events: unknown[]) => collectMasteryRoutes([{ agentEventStream: events }])
+  // What the turn that finished the route closes with: every objective mastered.
+  const wholeStatus = (pathId = 'path-1') => call('mastery_status', {
+    display_type: 'mastery_status',
+    mastery_status: {
+      status: 'active', path_id: pathId, path_name: 'Linear algebra', goal: 'Diagonalise a matrix',
+      next: { action: 'complete' },
+      map: { counts: { mastered: 12, learning: 0, new: 0, total: 12 }, complete: true },
+    },
+  })
+
+  // Nothing yet, then a route awaiting a word.
+  assert.equal(masteryTagStateOf(collected([])), '')
+  assert.equal(masteryTagStateOf(collected([designed('call-1')])), 'draft')
+  assert.equal(masteryStartedRoute(collected([designed('call-1')])), null, 'no route was started')
+
+  // Started: in progress, before any status and after one that goes on.
+  const started = collected([designed('call-1'), confirmed()])
+  assert.equal(masteryTagStateOf(started), 'active')
+  assert.equal(masteryStartedRoute(started), started.cards[0])
+  assert.equal(masteryTagStateOf(collected([designed('call-1'), confirmed(), activeStatus()])), 'active')
+
+  // Finished — and the latest word is the one kept.
+  const finished = collected([designed('call-1'), confirmed(), activeStatus(), wholeStatus()])
+  assert.equal(finished.cards[0].status?.complete, true)
+  assert.equal(masteryTagStateOf(finished), 'complete')
+  assert.equal(masteryTagStateOf(collected([designed('call-1'), confirmed(), wholeStatus(), activeStatus()])), 'active',
+    'a status that says the route is not whole puts it back in progress')
+
+  // A route designed after one was finished awaits a word first; the chat is
+  // on the newest route it started.
+  const again = collected([
+    designed('call-1'), confirmed(), wholeStatus(),
+    designed('call-2', route({ id: 'path-2' }), { arguments: { action: 'redesign', restart: true } }),
+  ])
+  assert.equal(masteryTagStateOf(again), 'draft')
+  assert.equal(masteryStartedRoute(again), again.cards[0], 'the newest route that was started')
+  // A design still running is being designed, whatever came before.
+  assert.equal(masteryTagStateOf(collected([confirmed(), designed('call-2', route(), { pending: true })])), 'designing')
+  assert.equal(masteryTagStateOf(masteryRoutesOf(undefined)), '')
+
+  // A long conversation reopens on its newest page: the route's card is on an
+  // earlier one, but the status a turn closed with is loaded, and says where
+  // the route stands.
+  const tail = collected([wholeStatus()])
+  assert.equal(tail.cards.length, 0, 'no design on this page')
+  assert.equal(tail.latest?.complete, true)
+  assert.equal(masteryTagStateOf(tail), 'complete')
+  assert.equal(masteryTagStateOf(collected([activeStatus()])), 'active',
+    'the tutor\'s own read says as well that the chat is on a route')
+  // A route with nothing to practise is none being studied.
+  assert.equal(masteryTagStateOf(collected([call('mastery_status', {
+    mastery_status: { status: 'empty', path_id: 'path-1' },
+  })])), '')
 })

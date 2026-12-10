@@ -54,21 +54,63 @@ const confirmed = {
   arguments: { action: 'start', path_id: 'path-1' },
   tool_data: { mastery_confirm_path: { path_id: 'path-1', status: 'active', path_revision: 2 } },
 }
-const statusWith = (next: Record<string, unknown>) => ({
+const statusWith = (
+  next: Record<string, unknown>,
+  map: Record<string, unknown> = { counts: { mastered: 1, learning: 2, new: 9, total: 12 } },
+) => ({
   type: 'tool_call', tool_call_id: 'status-1', tool_name: 'mastery_status', pending: false, success: true,
   tool_data: {
     display_type: 'mastery_status',
     mastery_status: {
       status: 'active', path_id: 'path-1', path_name: 'Linear algebra', goal: 'Diagonalise a matrix',
-      next,
-      map: { counts: { mastered: 1, learning: 2, new: 9, total: 12 } },
+      next, map,
     },
   },
 })
 const activeStatus = statusWith({ action: 'probe', module_name: 'Vectors', knowledge_point_name: 'Basis' })
 
+// A route cut from a knowledge base's learning graph, in the service's shape:
+// three stages, the second holding two modules that stand on the same ground.
+// The service writes a module's layer from the second up — the first is the
+// ground floor, and carries none.
+const graphModule = (index: number, layer: number, slug: string, title: string, needs: string[] = []) => ({
+  id: `path-1_m${index}`, name: title, order: index, objective: `Do ${title}`, ...(layer ? { layer } : {}),
+  pages: [{ slug, title }],
+  knowledge_points: [
+    { id: `path-1_m${index}_kp0`, name: `${title} idea`, type: 'concept',
+      page: { slug, title, idea: `${title} idea` }, ...(needs.length ? { prerequisites: needs } : {}) },
+  ],
+})
+const graphDesign = (fields: Record<string, unknown> = {}) => ({
+  ...design(),
+  tool_data: {
+    display_type: 'mastery_route',
+    mastery_route: {
+      id: 'path-1', name: 'Linear algebra', goal: 'Diagonalise a matrix', description: '', status: 'draft',
+      sources: [{ kind: 'knowledge_base', id: 'kb-1', label: 'Notes' }], unplaced_themes: [], revision: 1,
+      modules: [
+        graphModule(0, 0, 'algebra-0', 'Vector spaces'),
+        graphModule(1, 1, 'algebra-2', 'Basis', ['path-1_m0_kp0']),
+        graphModule(2, 1, 'algebra-3', 'Coordinates'),
+        graphModule(3, 2, 'algebra-4', 'Eigenvalues', ['path-1_m1_kp0']),
+      ],
+      learning: {
+        targets: [{ slug: 'algebra-4', title: 'Eigenvalues' }],
+        layers: { 'algebra-0': 0, 'algebra-2': 1, 'algebra-3': 1, 'algebra-4': 2 },
+        relations: [
+          { source: 'algebra-2', target: 'algebra-0', rationale: 'A basis is a set of vectors in a space' },
+          { source: 'algebra-4', target: 'algebra-2', rationale: 'Eigenvalues are of a linear map' },
+          { source: 'algebra-4', target: 'algebra-3', rationale: '' },
+        ],
+        omitted: [{ slug: 'algebra-9', title: 'Dimension' }],
+      },
+      ...fields,
+    },
+  },
+})
+
 interface Host {
-  calls: Array<[string, string] | [string, string, string[]]>
+  calls: Array<[string, string] | [string, string, string[]] | [string, string, string]>
   busy: vue.Ref<boolean>
 }
 
@@ -96,6 +138,7 @@ function mount(
     start: (id: string) => { view?.calls.push(['start', id]); return true },
     redesign: (id: string) => { view?.calls.push(['redesign', id]); return true },
     cover: (id: string, documents: string[]) => { view?.calls.push(['cover', id, documents]); return true },
+    openPage: (id: string, slug: string) => { view?.calls.push(['openPage', id, slug]) },
     say: (text: string) => { view?.calls.push(['say', text]); return true },
     refill: (text: string) => { view?.calls.push(['refill', text]) },
   }
@@ -144,6 +187,14 @@ test('an adjusted route says what it was adjusted for; one designed again from s
   assert.equal(again.props.card.restart, true)
   assert.equal(again.change, '')
   assert.equal(mount(t, cardOf(design()), { request: 'A goal' }).change, '', 'the first design answers a goal, it is not a change')
+  // The card's own button put the prefix in the composer: the request is what
+  // followed it. (The fixture's `t` answers a key with itself, so the prefix
+  // is the key.)
+  const prefix = 'agentStream.mastery.route.adjustPrefix'
+  const prefixed = mount(t, cardOf(design({ tool_call_id: 'call-2' }), { before }), { request: `  ${prefix}Fewer modules  ` })
+  assert.equal(prefixed.change, 'Fewer modules')
+  assert.equal(mount(t, cardOf(design({ tool_call_id: 'call-2' }), { before }), { request: ` ${prefix} ` }).change, '',
+    'a prefix with nothing after it asks nothing')
 })
 
 test('a long route shows its opening and unfolds the rest', (t) => {
@@ -183,6 +234,31 @@ test('a waiting route has no progress to view', (t) => {
   const card = mount(t, cardOf(design()), { host: view })
   card.progress()
   assert.deepEqual(view.calls, [])
+})
+
+test('a finished route says so on its pill as in its foot, and still shows its progress', (t) => {
+  const view = host()
+  // What the turn that finished the route closed with.
+  const whole = statusWith({ action: 'complete' }, { counts: { mastered: 12, learning: 0, new: 0, total: 12 }, complete: true })
+  const done = mount(t, cardOf(design(), { after: [confirmed, whole] }), { host: view })
+  assert.equal(done.finished, true)
+  assert.equal(done.pill, 'agentStream.mastery.route.complete')
+  assert.equal(done.current, 'agentStream.mastery.complete')
+  done.progress()
+  done.adjust()
+  assert.deepEqual(view.calls, [
+    ['say', 'agentStream.mastery.route.progressQuestion'],
+    ['refill', 'agentStream.mastery.route.adjustPrefix'],
+  ])
+
+  // In progress before any status, and after one that goes on.
+  assert.equal(mount(t, cardOf(design(), { after: [confirmed] }), { host: view }).pill, 'agentStream.mastery.route.active')
+  const going = mount(t, cardOf(design(), { after: [confirmed, activeStatus] }), { host: view })
+  assert.equal(going.finished, false)
+  assert.equal(going.pill, 'agentStream.mastery.route.active')
+  // A route not started is not finished, whatever a status would say.
+  assert.equal(mount(t, cardOf(design())).pill, 'agentStream.mastery.route.awaiting')
+  assert.equal(mount(t, cardOf(design(), { after: [whole] })).finished, false)
 })
 
 test('a route a later design replaced folds to one line and takes no action', (t) => {
@@ -327,4 +403,93 @@ test('a material the design could not read is named on the card', (t) => {
   })))
   assert.deepEqual(card.unreadable, ['scan.pdf'])
   assert.equal(mount(t, cardOf(design())).unreadable.length, 0)
+})
+
+test('a route cut from a learning graph climbs in stages, names its pages and opens them in the wiki', (t) => {
+  const view = host()
+  const card = mount(t, cardOf(graphDesign()), { host: view })
+  assert.equal(card.layered, true)
+  // A stage is named where it begins: two modules on the same ground share one.
+  assert.deepEqual(card.shownModules.map((entry: any) => [entry.index, entry.stage, entry.module.name]), [
+    [0, 1, 'Vector spaces'], [1, 2, 'Basis'], [2, 0, 'Coordinates'], [3, 3, 'Eigenvalues'],
+  ])
+  assert.deepEqual(card.targets.map((page: any) => page.title), ['Eigenvalues'])
+  card.openPage('algebra-2')
+  assert.deepEqual(view.calls, [['openPage', 'kb-1', 'algebra-2']], 'a page opens in the wiki of its knowledge base')
+  // What a page needs first, as the graph said why.
+  assert.equal(card.pageTip('algebra-2'),
+    'agentStream.mastery.route.needsFirst {"pages":"Vector spaces","reason":"A basis is a set of vectors in a space"}')
+  assert.equal(card.pageTip('algebra-4'),
+    'agentStream.mastery.route.needsFirst {"pages":"Basis and Coordinates","reason":""}', 'two needs, no single reason')
+  assert.equal(card.pageTip('algebra-0'), '', 'the ground floor needs nothing')
+  // What an objective needs first, by the objectives the card names — and that
+  // it opens its page, where there is a wiki to open one in.
+  assert.equal(card.pointTip(card.route.modules[1].knowledgePoints[0]),
+    'agentStream.mastery.route.prerequisites {"points":"Vector spaces idea"} · agentStream.mastery.route.opensPage')
+  assert.equal(card.pointTip(card.route.modules[0].knowledgePoints[0]), 'agentStream.mastery.route.opensPage')
+  const bare = mount(t, cardOf(graphDesign()), { host: null })
+  assert.equal(bare.pointTip(bare.route.modules[1].knowledgePoints[0]),
+    'agentStream.mastery.route.prerequisites {"points":"Vector spaces idea"}')
+  assert.equal(bare.pointTip(bare.route.modules[0].knowledgePoints[0]), '')
+  assert.equal(card.pageTitle('algebra-9'), 'Dimension', 'a page left out is still named')
+  assert.equal(card.pageTitle('elsewhere'), 'elsewhere', 'a page the card never titled is named by its slug')
+})
+
+test('a route folded for length names its stages within what it shows', (t) => {
+  const modules = Array.from({ length: 8 }, (_, index) => graphModule(index, index % 2, `p-${index}`, `Page ${index}`))
+  const card = mount(t, cardOf(graphDesign({ modules })))
+  assert.deepEqual(card.shownModules.map((entry: any) => entry.stage), [1, 2, 1, 2, 1, 2])
+  card.expanded = true
+  assert.deepEqual(card.shownModules.map((entry: any) => entry.stage), [1, 2, 1, 2, 1, 2, 1, 2])
+})
+
+test('a route that left pages out before its first still opens on the first stage', (t) => {
+  // The route had no room for the ground the graph puts under its first page:
+  // its stages are counted from where it starts, not from the graph's floor.
+  const modules = [
+    graphModule(0, 6, 'p-6', 'Coordinates'), graphModule(1, 7, 'p-7', 'Linear maps'),
+    graphModule(2, 7, 'p-8', 'Kernel and image'), graphModule(3, 8, 'p-9', 'Rank'),
+  ]
+  const card = mount(t, cardOf(graphDesign({ modules })))
+  assert.deepEqual(card.shownModules.map((entry: any) => entry.stage), [1, 2, 0, 3])
+})
+
+test('a page opens only where there is a wiki to open it in, and a way to', (t) => {
+  assert.equal(mount(t, cardOf(graphDesign()), { host: null }).canOpen, false)
+  assert.equal(mount(t, cardOf(graphDesign()), { host: host(), full: false }).canOpen, false)
+  // A route designed from uploads alone teaches no wiki page.
+  const uploads = mount(t, cardOf(graphDesign({ sources: [{ kind: 'attachment', label: 'notes.pdf' }] })), { host: host() })
+  assert.equal(uploads.canOpen, false)
+  uploads.openPage('algebra-2')
+})
+
+test('a route a model designed has no stages, no destination pages and nothing said of a graph', (t) => {
+  const card = mount(t, cardOf(design()), { host: host() })
+  assert.equal(card.layered, false)
+  assert.deepEqual(card.shownModules.map((entry: any) => entry.stage), [0])
+  assert.equal(card.targets.length, 0)
+  assert.equal(card.graphNote, '')
+})
+
+test('what became of the learning graph is said on the card, when it bore on the route', (t) => {
+  assert.equal(mount(t, cardOf(graphDesign({ learning_graph: 'pending' }))).graphNote,
+    'agentStream.mastery.route.graphPending')
+  assert.equal(mount(t, cardOf(graphDesign({ learning_graph: 'stale' }))).graphNote,
+    'agentStream.mastery.route.graphStale')
+  assert.equal(mount(t, cardOf(graphDesign())).graphNote, '', 'a graph up to date with the pages is not mentioned')
+})
+
+test('a route that stepped back to a prerequisite says which and why', (t) => {
+  const back = statusWith({
+    action: 'practice', module_name: 'Basis', knowledge_point_name: 'Basis idea',
+    unblocks: { id: 'path-1_m3_kp0', name: 'Eigenvalues idea' },
+  })
+  const card = mount(t, cardOf(graphDesign(), { after: [confirmed, back] }), { host: host() })
+  assert.equal(card.current, 'Basis · Basis idea')
+  assert.equal(card.stepBack,
+    'agentStream.mastery.route.stepBack {"where":"Basis · Basis idea","aim":"Eigenvalues idea"}')
+  assert.equal(mount(t, cardOf(graphDesign(), { after: [confirmed, activeStatus] }), { host: host() }).stepBack, '',
+    'a route that goes on as usual says nothing of stepping back')
+  assert.equal(mount(t, cardOf(graphDesign(), { after: [] }), { host: host() }).stepBack, '',
+    'nothing is studied on a route not yet started')
 })

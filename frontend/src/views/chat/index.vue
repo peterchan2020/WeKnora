@@ -307,7 +307,9 @@ import { useStream } from '../../api/chat/streame'
 import { listSteerSession, promoteSteerSession, removeSteerSession, steerSession } from '@/api/chat/steer';
 import { persistedAssistantId, previewSteerMessage, discardSteerPreview, reconcileSteerMessageId } from '@/utils/steerStreamFork';
 import { resumeSuspendedRunKey } from '@/utils/suspendedRun';
-import { collectMasteryRulings, collectMasteryRoutes, masteryCardHostKey } from '@/utils/masteryCards';
+import {
+    collectMasteryRulings, collectMasteryRoutes, masteryCardHostKey, masteryTagStateOf,
+} from '@/utils/masteryCards';
 import { masteryDockState } from '@/utils/masteryDock';
 // The tutor a learning route belongs to: a route's card sends its actions to
 // it, whichever agent the composer has selected since.
@@ -1990,6 +1992,15 @@ const adjustMasteryRoute = () => {
     inputFieldRef.value?.prefill?.(t('agentStream.mastery.route.adjustPrefix'));
     inputFieldRef.value?.focusInput?.();
 };
+// A route cut from a learning graph names the wiki pages it teaches. One
+// opens beside the conversation, which stays where it is.
+const openMasteryPage = (knowledgeBaseId, slug) => {
+    if (!knowledgeBaseId || !slug) return;
+    const href = router.resolve({
+        name: 'knowledgeBaseDetail', params: { kbId: knowledgeBaseId }, query: { tab: 'wiki', slug },
+    }).href;
+    window.open(href, '_blank', 'noopener,noreferrer');
+};
 provide(masteryCardHostKey, {
     rulings: masteryRulings,
     busy: masteryBusy,
@@ -2000,6 +2011,7 @@ provide(masteryCardHostKey, {
     start: startMasteryRoute,
     redesign: redesignMasteryRoute,
     cover: coverMasteryRoute,
+    openPage: openMasteryPage,
     say: (text) => (masteryBusy.value || !text?.trim()) ? false : sendMasteryTurn(text, undefined),
     refill: (text) => {
         inputFieldRef.value?.prefill?.(text);
@@ -2016,16 +2028,12 @@ watch(isReplying, (replying) => {
 // used to be. Nothing is asked of a learner before they send a goal.
 const isMasteryChat = computed(() => !props.embeddedMode
     && useSettingsStoreInstance.selectedAgentId === MASTERY_TUTOR_ID);
-const masteryTagState = computed(() => {
-    if (props.embeddedMode) return '';
-    const routes = masteryRoutes.value;
-    if (routes.designing) return 'designing';
-    if (routes.pending) return 'draft';
-    // Once a route here has been started, the chat is on it from then on.
-    return routes.cards.some((card) => card.started) ? 'active' : '';
-});
+const masteryTagState = computed(() => (props.embeddedMode ? '' : masteryTagStateOf(masteryRoutes.value)));
+const MASTERY_TAG_KEYS = {
+    designing: 'tagDesigning', draft: 'tagDraft', active: 'tagActive', complete: 'tagComplete',
+};
 const masteryTag = computed(() => {
-    const key = { designing: 'tagDesigning', draft: 'tagDraft', active: 'tagActive' }[masteryTagState.value];
+    const key = masteryTagState.value ? MASTERY_TAG_KEYS[masteryTagState.value] : '';
     return key ? `${t('agentStream.mastery.route.tag')} · ${t(`agentStream.mastery.route.${key}`)}` : '';
 });
 
@@ -2366,7 +2374,8 @@ onBeforeRouteUpdate((to, from, next) => {
         margin-left: 0;
     }
 
-    &[data-state='active'] {
+    &[data-state='active'],
+    &[data-state='complete'] {
         color: var(--td-success-color-7);
     }
 }

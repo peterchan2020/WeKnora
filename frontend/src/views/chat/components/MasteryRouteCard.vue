@@ -21,7 +21,7 @@
         <span>{{ t('agentStream.mastery.route.title') }}</span>
         <span class="mastery-route__pill" :class="{ 'is-active': card.started }">
           <ChatTimelineIcon :name="card.started ? 'check' : 'time'" width="12" height="12" />
-          {{ card.started ? t('agentStream.mastery.route.active') : t('agentStream.mastery.route.awaiting') }}
+          {{ pill }}
         </span>
         <span class="mastery-route__meta">
           {{ t('agentStream.mastery.route.outline', { modules: route.modules.length, points: pointCount }) }}
@@ -45,16 +45,45 @@
         </span>
       </div>
 
+      <div v-if="targets.length" class="mastery-route__sources">
+        <span class="mastery-route__label">{{ t('agentStream.mastery.route.targets') }}</span>
+        <span v-for="page in targets" :key="page.slug" class="mastery-route__source is-target" :title="page.slug">
+          <ChatTimelineIcon name="target" width="14" height="14" />
+          <span>{{ page.title }}</span>
+        </span>
+      </div>
+
+      <p v-if="graphNote" class="mastery-route__graph">
+        <ChatTimelineIcon name="info-circle" width="14" height="14" />
+        <span>{{ graphNote }}</span>
+      </p>
+
       <div class="mastery-route__body">
-        <ol class="mastery-route__modules">
-          <li v-for="(module, index) in visibleModules" :key="module.id || index" class="mastery-route__module">
-            <span class="mastery-route__no" aria-hidden="true">{{ index + 1 }}</span>
-            <span class="mastery-route__module-name">{{ module.name }}</span>
-            <span v-if="module.objective" class="mastery-route__objective">{{ module.objective }}</span>
-            <ul v-if="module.knowledgePoints.length" class="mastery-route__points">
-              <li v-for="(point, pointIndex) in module.knowledgePoints" :key="point.id || pointIndex"
-                class="mastery-route__point" :class="{ 'is-gate': GATE_TYPES.has(point.type) }">
-                <span>{{ point.name }}</span>
+        <ol class="mastery-route__modules" :class="{ 'is-layered': layered }">
+          <li v-for="entry in shownModules" :key="entry.module.id || entry.index" class="mastery-route__module">
+            <span v-if="entry.stage" class="mastery-route__stage">
+              {{ t('agentStream.mastery.route.layer', { n: entry.stage }) }}
+            </span>
+            <span class="mastery-route__no" aria-hidden="true">{{ entry.index + 1 }}</span>
+            <span class="mastery-route__module-name">{{ entry.module.name }}</span>
+            <span v-if="entry.module.objective" class="mastery-route__objective">{{ entry.module.objective }}</span>
+            <div v-if="entry.module.pages?.length" class="mastery-route__pages">
+              <span class="mastery-route__label">{{ t('agentStream.mastery.route.pages') }}</span>
+              <template v-for="page in entry.module.pages" :key="page.slug">
+                <a v-if="canOpen" href="#" :title="pageTip(page.slug)" @click.prevent="openPage(page.slug)">
+                  {{ page.title }}
+                </a>
+                <span v-else :title="pageTip(page.slug)">{{ page.title }}</span>
+              </template>
+            </div>
+            <ul v-if="entry.module.knowledgePoints.length" class="mastery-route__points">
+              <li v-for="(point, pointIndex) in entry.module.knowledgePoints" :key="point.id || pointIndex"
+                class="mastery-route__point" :class="{ 'is-gate': GATE_TYPES.has(point.type), 'is-linked': !!point.page && canOpen }"
+                :title="pointTip(point)">
+                <a v-if="point.page && canOpen" href="#" @click.prevent="openPage(point.page.slug)">
+                  <span>{{ point.name }}</span>
+                </a>
+                <span v-else>{{ point.name }}</span>
                 <i v-if="typeLabel(point.type)">{{ typeLabel(point.type) }}</i>
               </li>
             </ul>
@@ -64,6 +93,10 @@
           {{ t('agentStream.mastery.route.moreModules', { count: hiddenCount }) }}
         </button>
       </div>
+
+      <p v-if="route.learning && route.learning.omitted.length" class="mastery-route__unplaced">
+        <span>{{ t('agentStream.mastery.route.omitted', { pages: list(route.learning.omitted.map((page) => page.title)) }) }}</span>
+      </p>
 
       <p v-if="route.unplacedThemes.length" class="mastery-route__unplaced">
         <span>{{ t('agentStream.mastery.route.unplaced', { themes: list(route.unplacedThemes) }) }}</span>
@@ -106,10 +139,10 @@
 
       <div class="mastery-route__foot">
         <template v-if="card.started">
-          <span class="mastery-route__current">
+          <span class="mastery-route__current" :class="{ 'is-step-back': stepBack }">
             <ChatTimelineIcon name="target" width="14" height="14" />
             <span>{{
-              current ? t('agentStream.mastery.route.current', { where: current }) : t('agentStream.mastery.route.active')
+              stepBack || (current ? t('agentStream.mastery.route.current', { where: current }) : t('agentStream.mastery.route.active'))
             }}</span>
           </span>
           <button type="button" class="prompt-btn" :disabled="locked" @click="progress">
@@ -140,6 +173,7 @@ import { useI18n } from 'vue-i18n'
 import ChatTimelineIcon from '@/components/ChatTimelineIcon.vue'
 import {
   type MasteryRouteCard,
+  type MasteryRoutePoint,
   type MasteryRouteSource,
   type MasterySourceKind,
   masteryCardHostKey,
@@ -207,9 +241,21 @@ const list = (items: string[]) =>
 
 // An adjusted route says what it was adjusted for: what the learner asked in
 // the turn that produced it. One designed again from scratch was not asked
-// into being, and has no change to speak of.
-const change = computed(() =>
-  props.card.version > 1 && !props.card.restart && props.request?.trim() ? props.request.trim() : '')
+// into being, and has no change to speak of. The card's own button put
+// "调整路线：" in the composer for the learner to finish; what follows it is
+// the request, and the words put there are not said twice.
+const change = computed(() => {
+  if (props.card.version <= 1 || props.card.restart) return ''
+  const request = props.request?.trim() ?? ''
+  const prefix = t('agentStream.mastery.route.adjustPrefix')
+  return request.startsWith(prefix) ? request.slice(prefix.length).trim() : request
+})
+
+// A started route is finished when its latest status says every objective of
+// it is mastered — the status the turn that finished the route closed with.
+const finished = computed(() => props.card.started && props.card.status?.complete === true)
+const pill = computed(() => t(finished.value ? 'agentStream.mastery.route.complete'
+  : props.card.started ? 'agentStream.mastery.route.active' : 'agentStream.mastery.route.awaiting'))
 
 // Where the studied route stands, as its latest status said: the module and
 // the knowledge point the learner is on.
@@ -219,6 +265,87 @@ const current = computed(() => {
   if (status.next.action === 'complete') return t('agentStream.mastery.complete')
   return [status.next.moduleName, status.next.knowledgePointName].filter(Boolean).join(' · ')
 })
+
+// A route may take a step back: the engine sends the learner to a prerequisite
+// of an objective that keeps missing its gate, and the card says which and why.
+const stepBack = computed(() => {
+  const status = props.card.status
+  const aim = status?.status === 'active' ? status.next.unblocks?.name : ''
+  return aim && current.value ? t('agentStream.mastery.route.stepBack', { where: current.value, aim }) : ''
+})
+
+// A route cut from a knowledge base's learning graph climbs in stages — each
+// module stands on the ones before it — and names the wiki pages it teaches.
+// The route says which it is: one cut from a graph carries what it was cut
+// from. The service writes a module's layer from the second up — the first is
+// the ground floor, and carries none. A route a model designed reads as it
+// always did: no module opens a stage.
+const layered = computed(() => !!route.value.learning)
+// The stages are numbered as this route climbs them: one that had to leave
+// pages out before its first still opens on the first stage.
+const firstLayer = computed(() => {
+  const layers = route.value.modules.map((module) => module.layer ?? 0)
+  return layers.length ? Math.min(...layers) : 0
+})
+const shownModules = computed(() => {
+  let previous: number | undefined
+  return visibleModules.value.map((module, index) => {
+    const layer = layered.value ? (module.layer ?? 0) - firstLayer.value : undefined
+    const stage = layer !== undefined && layer !== previous ? layer + 1 : 0
+    previous = layer
+    return { module, index, stage }
+  })
+})
+
+// The pages the learner asked to learn, and what became of the graph the route
+// was cut from, when that bears on the route.
+const targets = computed(() => route.value.learning?.targets ?? [])
+const graphNote = computed(() => route.value.learningGraph
+  ? t(route.value.learningGraph === 'pending'
+    ? 'agentStream.mastery.route.graphPending'
+    : 'agentStream.mastery.route.graphStale')
+  : '')
+
+// A page opens in the wiki of the knowledge base the route was cut from, and
+// only where the conversation offers a way to open one.
+const baseId = computed(() =>
+  route.value.sources.find((source) => source.kind === 'knowledge_base' && source.id)?.id ?? '')
+const canOpen = computed(() => !!host?.openPage && !!baseId.value)
+const openPage = (slug: string) => {
+  if (canOpen.value) host?.openPage?.(baseId.value, slug)
+}
+
+// A page's title as the card names it, wherever on the route it stands.
+const pageTitles = computed(() => {
+  const titles = new Map<string, string>()
+  const learning = route.value.learning
+  for (const page of [...(learning?.targets ?? []), ...(learning?.omitted ?? [])]) titles.set(page.slug, page.title)
+  for (const module of route.value.modules) for (const page of module.pages ?? []) titles.set(page.slug, page.title)
+  return titles
+})
+const pageTitle = (slug: string) => pageTitles.value.get(slug) ?? slug
+
+// Why a page comes where it does: what the graph says it needs first.
+const pageTip = (slug: string) => {
+  const needs = (route.value.learning?.relations ?? []).filter((relation) => relation.source === slug)
+  if (!needs.length) return ''
+  const reason = needs.length === 1 ? needs[0].rationale : ''
+  return t('agentStream.mastery.route.needsFirst', {
+    pages: list(needs.map((relation) => pageTitle(relation.target))),
+    reason,
+  }).trim()
+}
+
+// What an objective needs first, by the objectives the card names — and, when
+// it opens its page, that it does.
+const pointTip = (point: MasteryRoutePoint) => {
+  const names = new Map<string, string>()
+  for (const module of route.value.modules) for (const other of module.knowledgePoints) names.set(other.id, other.name)
+  const needs = (point.prerequisites ?? []).map((id) => names.get(id)).filter((name): name is string => !!name)
+  const said = [needs.length ? t('agentStream.mastery.route.prerequisites', { points: list(needs) }) : '']
+  if (point.page && canOpen.value) said.push(t('agentStream.mastery.route.opensPage'))
+  return said.filter(Boolean).join(' · ')
+}
 
 // Only the newest card acts: a route a later design replaced is no longer the
 // conversation's, and one being studied is past its start.
@@ -370,6 +497,30 @@ const adjust = () => host?.refill?.(t('agentStream.mastery.route.adjustPrefix'))
   }
 }
 
+// The pages the route is for: said the way a stage reached is said.
+.mastery-route__source.is-target {
+  background: var(--td-success-color-light);
+  color: var(--td-success-color-7);
+}
+
+// What became of the learning graph the route was cut from: a note under the
+// material, in the voice of the card's other explanations.
+.mastery-route__graph {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  margin: 0;
+  padding: 0 16px 12px;
+  color: var(--td-text-color-secondary);
+  font-size: var(--app-text-xs, 12px);
+  line-height: 1.6;
+
+  .chat-timeline-icon {
+    flex-shrink: 0;
+    margin-top: 3px;
+  }
+}
+
 .mastery-route__body {
   padding: 12px 16px;
   border-top: 1px solid var(--td-component-stroke);
@@ -403,6 +554,44 @@ const adjust = () => host?.refill?.(t('agentStream.mastery.route.adjustPrefix'))
   font-size: var(--app-text-sm, 13px);
   line-height: 22px;
   font-variant-numeric: tabular-nums;
+}
+
+// The stage of a layered route a module opens: a quiet heading over its row.
+.mastery-route__stage {
+  grid-column: 1 / -1;
+  margin-bottom: 6px;
+  color: var(--td-text-color-placeholder);
+  font-size: var(--app-text-xs, 12px);
+  font-weight: 500;
+  letter-spacing: 0.02em;
+}
+
+// The wiki pages a module teaches, each opening in the wiki it belongs to: a
+// way into the wiki, and saying so where it stands.
+.mastery-route__pages {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px 8px;
+  grid-column: 2;
+  margin: 2px 0 0;
+  color: var(--td-text-color-secondary);
+  font-size: var(--app-text-xs, 12px);
+  line-height: 1.6;
+
+  a {
+    color: inherit;
+    text-decoration: underline dotted;
+    text-decoration-color: var(--td-text-color-placeholder);
+    text-underline-offset: 3px;
+
+    &:hover,
+    &:focus-visible {
+      color: var(--td-text-color-primary);
+      text-decoration-color: currentColor;
+      outline: none;
+    }
+  }
 }
 
 .mastery-route__module-name {
@@ -451,6 +640,22 @@ const adjust = () => host?.refill?.(t('agentStream.mastery.route.adjustPrefix'))
 
     i {
       color: var(--td-text-color-primary);
+    }
+  }
+
+  // An objective that teaches a page of the wiki opens it.
+  &.is-linked {
+    border-color: var(--td-component-border);
+  }
+
+  a {
+    color: inherit;
+    text-decoration: none;
+
+    &:hover,
+    &:focus-visible {
+      text-decoration: underline;
+      outline: none;
     }
   }
 }
@@ -614,6 +819,18 @@ const adjust = () => host?.refill?.(t('agentStream.mastery.route.adjustPrefix'))
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+  }
+}
+
+// A step back is an explanation, not a place: it is said whole, on a row of
+// its own above the actions, whatever the objective is called.
+.mastery-route__current.is-step-back {
+  flex-basis: 100%;
+
+  > span {
+    overflow: visible;
+    text-overflow: clip;
+    white-space: normal;
   }
 }
 

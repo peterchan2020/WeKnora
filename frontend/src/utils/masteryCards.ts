@@ -136,6 +136,12 @@ export interface MasteryNext {
   threshold: number
   reason: string
   pendingPrompt: string
+  /** The wiki page the objective teaches, and the idea of it the objective is;
+   * on a route cut from a learning graph only. */
+  page?: MasteryRoutePointPage
+  /** The objective this one is next for: set when the learner is sent back to
+   * a prerequisite because that objective keeps missing its gate. */
+  unblocks?: { id: string; name: string }
 }
 
 export interface MasteryStatus {
@@ -191,10 +197,25 @@ export interface MasteryRouteCoverage {
   reported: boolean
 }
 
+/** A wiki page a route was cut from, as its card names it. */
+export interface MasteryRoutePage {
+  slug: string
+  title: string
+}
+
+/** A page as an objective's `page` carries it: the page, and the idea of it the objective is. */
+export interface MasteryRoutePointPage extends MasteryRoutePage {
+  idea: string
+}
+
 export interface MasteryRoutePoint {
   id: string
   name: string
   type: string
+  /** The wiki page the objective teaches, on a route cut from a learning graph. */
+  page?: MasteryRoutePointPage
+  /** The ids of the objectives this one needs first. */
+  prerequisites?: string[]
 }
 
 export interface MasteryRouteModule {
@@ -202,7 +223,36 @@ export interface MasteryRouteModule {
   name: string
   objective: string
   knowledgePoints: MasteryRoutePoint[]
+  /** How many generations of prerequisites stand before the module's pages, on
+   * a route cut from a learning graph. */
+  layer?: number
+  /** The wiki pages the module teaches, on a route cut from a learning graph. */
+  pages?: MasteryRoutePage[]
 }
+
+/** One requires edge between two pages of a route: `source` needs `target` first. */
+export interface MasteryRouteRelation {
+  source: string
+  target: string
+  /** Why the page comes first, as the learner reads it; empty when unsaid. */
+  rationale: string
+}
+
+/** A route as it was cut from a knowledge base's learning graph: the pages it
+ * is for, the ground each page stands on, and what stands between them. */
+export interface MasteryLearningRoute {
+  /** The pages the learner asked to learn. */
+  targets: MasteryRoutePage[]
+  /** For each page on the route, how many generations of prerequisites stand before it. */
+  layers: Record<string, number>
+  relations: MasteryRouteRelation[]
+  /** Pages the targets need first that the route had no room for, weakest first. */
+  omitted: MasteryRoutePage[]
+}
+
+/** How the knowledge base's learning graph stood when the route was designed,
+ * when that bears on the route. */
+export type MasteryLearningGraphState = 'stale' | 'pending'
 
 /** A learning route as its design left it: the path and its outline. */
 export interface MasteryRoute {
@@ -219,6 +269,13 @@ export interface MasteryRoute {
    * nothing of it. */
   coverage?: MasteryRouteCoverage
   revision: number
+  /** How the route was cut from a learning graph; absent for a route a model
+   * designed. */
+  learning?: MasteryLearningRoute
+  /** "stale" when the graph was built before the wiki's pages changed, and
+   * "pending" when none had been built in time, so the route was designed from
+   * the wiki's outline. Absent when the graph was up to date. */
+  learningGraph?: MasteryLearningGraphState
 }
 
 /** Why a route could not be designed or started, as its card reads it. */
@@ -268,6 +325,9 @@ export interface MasteryRoutes {
   pending: MasteryRouteCard | null
   /** A turn is designing a route now. */
   designing: boolean
+  /** The newest status the conversation holds, whichever route it told of:
+   * the tutor's own read, or the one a turn closed with. */
+  latest: MasteryStatus | null
 }
 
 /** Every ruling the conversation holds on a mastery card, by question id. */
@@ -315,6 +375,9 @@ export interface MasteryCardHost {
   refill?: (text: string) => void
   /** Opens one of the composer's own ways to bind material to the chat. */
   bind?: (how: 'mention' | 'attachment' | 'image') => void
+  /** Opens a wiki page of a knowledge base, where the learner can read what an
+   * objective teaches. */
+  openPage?: (knowledgeBaseId: string, slug: string) => void
 }
 
 export const masteryCardHostKey: InjectionKey<MasteryCardHost> = Symbol('masteryCardHost')
@@ -334,7 +397,9 @@ export interface MasteryEventLike {
 const EMPTY_RULINGS: MasteryRulings = {
   grades: new Map(), skipped: new Set(), voided: new Set(), rejections: new Map(),
 }
-const EMPTY_ROUTES: MasteryRoutes = { byCall: new Map(), cards: [], pending: null, designing: false }
+const EMPTY_ROUTES: MasteryRoutes = {
+  byCall: new Map(), cards: [], pending: null, designing: false, latest: null,
+}
 const ROUTE_FAILURE_REASONS: ReadonlySet<string> = new Set([
   'sources_missing',
   'source_not_found',
@@ -446,6 +511,9 @@ export function parseMasteryStatus(value: unknown): MasteryStatus | null {
   const next = asRecord(raw.next)
   const source = (Array.isArray(raw.sources) ? raw.sources : []).map(asRecord)
     .find((entry) => entry !== null && text(entry.label))
+  const page = parseRoutePointPage(next?.page)
+  const aimed = asRecord(next?.unblocks)
+  const unblocks = aimed && text(aimed.name).trim() ? { id: text(aimed.id).trim(), name: text(aimed.name).trim() } : null
   return {
     status: raw.status === 'active' ? 'active' : 'empty',
     pathId: text(raw.path_id),
@@ -471,6 +539,8 @@ export function parseMasteryStatus(value: unknown): MasteryStatus | null {
       threshold: count(next?.threshold),
       reason: text(next?.reason),
       pendingPrompt: text(next?.pending_prompt),
+      ...(page ? { page } : {}),
+      ...(unblocks ? { unblocks } : {}),
     },
   }
 }
@@ -604,11 +674,61 @@ function parseRouteCoverage(value: unknown): MasteryRouteCoverage | null {
   return { documents: count(raw.documents), covered: count(raw.covered), missing, reported: raw.reported === true }
 }
 
+/** A wiki page a route names. Null when there is no slug to open it by; a page
+ * the server titled is named by that, and one it did not by its slug. */
+function parseRoutePage(value: unknown): MasteryRoutePage | null {
+  const raw = asRecord(value)
+  if (!raw) return null
+  const slug = text(raw.slug).trim()
+  return slug ? { slug, title: text(raw.title).trim() || slug } : null
+}
+
+function parseRoutePointPage(value: unknown): MasteryRoutePointPage | null {
+  const page = parseRoutePage(value)
+  return page ? { ...page, idea: text(asRecord(value)?.idea).trim() } : null
+}
+
+/** A page's `learning` payload: how the route was cut from a learning graph.
+ * Null when the route was not cut from one. */
+function parseLearningRoute(value: unknown): MasteryLearningRoute | null {
+  const raw = asRecord(value)
+  if (!raw) return null
+  const pages = (items: unknown[]) => items.map(parseRoutePage).filter((page): page is MasteryRoutePage => page !== null)
+  const layers: Record<string, number> = {}
+  for (const [slug, layer] of Object.entries(asRecord(raw.layers) ?? {})) {
+    if (typeof layer === 'number' && Number.isFinite(layer)) layers[slug] = layer
+  }
+  return {
+    targets: pages(Array.isArray(raw.targets) ? raw.targets : []),
+    layers,
+    relations: (Array.isArray(raw.relations) ? raw.relations : [])
+      .map((relation) => {
+        const item = asRecord(relation)
+        const source = text(item?.source).trim()
+        const target = text(item?.target).trim()
+        return item && source && target ? { source, target, rationale: text(item.rationale).trim() } : null
+      })
+      .filter((relation): relation is MasteryRouteRelation => relation !== null),
+    omitted: pages(Array.isArray(raw.omitted) ? raw.omitted : []),
+  }
+}
+
 function parseRoutePoint(value: unknown): MasteryRoutePoint | null {
   const raw = asRecord(value)
   if (!raw) return null
   const name = text(raw.name).trim()
-  return name ? { id: text(raw.id).trim(), name, type: text(raw.type).trim() } : null
+  if (!name) return null
+  const page = parseRoutePointPage(raw.page)
+  const prerequisites = (Array.isArray(raw.prerequisites) ? raw.prerequisites : [])
+    .map((id) => text(id).trim())
+    .filter(Boolean)
+  return {
+    id: text(raw.id).trim(),
+    name,
+    type: text(raw.type).trim(),
+    ...(page ? { page } : {}),
+    ...(prerequisites.length ? { prerequisites } : {}),
+  }
 }
 
 function parseRouteModule(value: unknown): MasteryRouteModule | null {
@@ -616,6 +736,9 @@ function parseRouteModule(value: unknown): MasteryRouteModule | null {
   if (!raw) return null
   const name = text(raw.name).trim()
   if (!name) return null
+  const pages = (Array.isArray(raw.pages) ? raw.pages : [])
+    .map(parseRoutePage)
+    .filter((page): page is MasteryRoutePage => page !== null)
   return {
     id: text(raw.id).trim(),
     name,
@@ -623,6 +746,9 @@ function parseRouteModule(value: unknown): MasteryRouteModule | null {
     knowledgePoints: (Array.isArray(raw.knowledge_points) ? raw.knowledge_points : [])
       .map(parseRoutePoint)
       .filter((point): point is MasteryRoutePoint => point !== null),
+    // A route from no graph carries no layer at all: 0 is the ground floor of one that does.
+    ...(typeof raw.layer === 'number' && Number.isFinite(raw.layer) ? { layer: raw.layer } : {}),
+    ...(pages.length ? { pages } : {}),
   }
 }
 
@@ -635,6 +761,8 @@ export function parseMasteryRoute(value: unknown): MasteryRoute | null {
   if (!pathId || !name) return null
   const status = text(raw.status)
   const coverage = parseRouteCoverage(raw.coverage)
+  const learning = parseLearningRoute(raw.learning)
+  const graphState = text(raw.learning_graph).trim()
   return {
     pathId,
     name,
@@ -652,6 +780,8 @@ export function parseMasteryRoute(value: unknown): MasteryRoute | null {
       .filter(Boolean),
     ...(coverage ? { coverage } : {}),
     revision: count(raw.revision),
+    ...(learning ? { learning } : {}),
+    ...(graphState === 'stale' || graphState === 'pending' ? { learningGraph: graphState } : {}),
   }
 }
 
@@ -736,6 +866,7 @@ export function collectMasteryRoutes(
   const cards: MasteryRouteCard[] = []
   const started = new Set<string>()
   const statuses = new Map<string, MasteryStatus>()
+  let latest: MasteryStatus | null = null
   // Whether the conversation's last message is still designing a route.
   let designing = false
   for (const message of messages) {
@@ -770,7 +901,10 @@ export function collectMasteryRoutes(
         continue
       }
       const status = readMasteryStatus(event)
-      if (status?.status === 'active' && status.pathId) statuses.set(status.pathId, status)
+      if (status?.status === 'active' && status.pathId) {
+        statuses.set(status.pathId, status)
+        latest = status
+      }
       if (event.tool_name === 'mastery_design_path' && event.pending === true) designing = true
     }
   }
@@ -785,12 +919,49 @@ export function collectMasteryRoutes(
     cards,
     pending: newest && !newest.started ? newest : null,
     designing,
+    latest,
   }
 }
 
 /** The routes of a host that offers none: no route was replaced or started. */
 export function masteryRoutesOf(host: MasteryCardHost | undefined): MasteryRoutes {
   return host?.routes?.value ?? EMPTY_ROUTES
+}
+
+/** Where the chat's route stands, for the chat's heading. */
+export type MasteryTagState = '' | 'designing' | 'draft' | 'active' | 'complete'
+
+/**
+ * The route the chat is on: the newest one that was started, since starting
+ * a route moves the chat onto it — and whatever route was designed since
+ * awaits a word of its own. null before any was started.
+ */
+export function masteryStartedRoute(routes: MasteryRoutes): MasteryRouteCard | null {
+  for (let index = routes.cards.length - 1; index >= 0; index--) {
+    if (routes.cards[index].started) return routes.cards[index]
+  }
+  return null
+}
+
+/**
+ * Where the chat's route stands, for its heading. A route being designed or
+ * awaiting a word comes first, wherever the chat was before. The route being
+ * studied is in progress until its latest status says every objective of it
+ * is mastered: the turn that finishes a route closes with that status, and
+ * the heading keeps it until a later one says the route is not whole again.
+ *
+ * A long conversation keeps its route's card on a page of history that is
+ * not loaded when the chat reopens. A status that is loaded — the tutor's
+ * own read, or the one a turn closed with — says the chat is on a route all
+ * the same, and where that route stands.
+ */
+export function masteryTagStateOf(routes: MasteryRoutes): MasteryTagState {
+  if (routes.designing) return 'designing'
+  if (routes.pending) return 'draft'
+  const started = masteryStartedRoute(routes)
+  const status = started ? started.status : routes.latest
+  if (!started && status?.status !== 'active') return ''
+  return status?.complete === true ? 'complete' : 'active'
 }
 
 /**

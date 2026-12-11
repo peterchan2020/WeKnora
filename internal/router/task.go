@@ -313,14 +313,8 @@ func RunAsynqServer(params AsynqTaskParams) *asynq.ServeMux {
 	// Register data source sync handler
 	mux.HandleFunc(types.TypeDataSourceSync, params.DataSourceService.ProcessSync)
 
-	// Register wiki ingest handler + the debounced KB-global finalize handler.
-	// Both route to the same dispatch (WikiIngest.Handle switches on task type)
-	// and both land on QueueWiki, so the dedicated wiki pool serves them.
-	mux.HandleFunc(types.TypeWikiIngest, params.WikiIngest.Handle)
-	mux.Handle(types.TypeWikiFinalize, finalizeThenLearn(params))
-	// The learning graph of the wiki follows the finalize pass, on the same
-	// pool: its model calls are the wiki's own kind of work.
-	mux.HandleFunc(types.TypeWikiLearningGraph, params.WikiLearningGraph.Handle)
+	// Register the wiki's tasks: ingest, finalize and the learning graph.
+	registerWikiHandlers(mux.HandleFunc, wikiTaskParams{params.WikiIngest, params.WikiLearningGraph})
 
 	// Register long-term memory distillation handler
 	mux.HandleFunc(types.TypeMemoryExtract, params.MemoryService.Handle)
@@ -341,20 +335,6 @@ func RunAsynqServer(params AsynqTaskParams) *asynq.ServeMux {
 	runPool("shared-pool", params.SharedServer)
 	runPool("wiki-pool", params.WikiServer)
 	return mux
-}
-
-// finalizeThenLearn is the wiki finalize handler followed by what it makes
-// ready: a wiki that finished converging is a learning graph to bring up to
-// date with it, scheduled once per knowledge base.
-func finalizeThenLearn(params AsynqTaskParams) asynq.Handler {
-	return asynq.HandlerFunc(func(ctx context.Context, t *asynq.Task) error {
-		payload := t.Payload()
-		if err := params.WikiIngest.Handle(ctx, t); err != nil {
-			return err
-		}
-		params.WikiLearningGraph.FollowFinalize(ctx, payload)
-		return nil
-	})
 }
 
 // deadLetterKnowledgePayload extracts only the field we need from any

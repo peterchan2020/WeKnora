@@ -793,7 +793,10 @@ func (h *WikiPageHandler) DeletePage(c *gin.Context) {
 		return
 	}
 
-	ctx := c.Request.Context()
+	// The deletion is attributed to its user, as the other manual writes are:
+	// the learning graph follows a page deleted by hand, not one the pipeline
+	// removed with its source.
+	ctx := types.WithWikiEditSource(c.Request.Context(), types.WikiEditSourceUser)
 	// Load first so the log entry can carry the page title after deletion.
 	page, _ := h.wikiService.GetPageBySlug(ctx, kbID, slug)
 

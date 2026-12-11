@@ -269,8 +269,10 @@ func (s *masteryService) designFromLearning(ctx context.Context, model chat.Chat
 	}, learningGraph, nil
 }
 
-// learningAsk is how the two replies a route cut from a learning graph needs
-// are asked of the model that designs routes.
+// learningAsk is how the replies that plan a route cut from a learning graph
+// are asked of the model that designs routes: which pages the goal is met by,
+// and — on a route that covers a great deal — its milestones and the series of
+// each, a few of the last at the same time.
 func learningAsk(model chat.Chat, models types.MasteryModels) func(context.Context, string) (string, error) {
 	call := models.OutlineCall(masteryOutlineCall)
 	return func(ctx context.Context, prompt string) (string, error) {

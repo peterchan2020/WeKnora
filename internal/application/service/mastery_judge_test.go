@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"testing"
 
 	agenttools "github.com/Tencent/WeKnora/internal/agent/tools"
@@ -35,6 +36,13 @@ type fakeMasteryChat struct {
 	// down are the calls, by their number from zero, that fail as if the model
 	// could not be reached; they are kept with the rest.
 	down map[int]bool
+	// answer, where set, is what replies to a request from what it asked: the
+	// series of a large route's milestones are asked for at once, and a
+	// scripted reply cannot say which call it is for. The request is kept as
+	// any other.
+	answer func(prompt string) string
+	// held keeps the requests: calls may come at once.
+	held sync.Mutex
 }
 
 func (f *fakeMasteryChat) Chat(_ context.Context, messages []chat.Message, opts *chat.ChatOptions,
@@ -42,10 +50,15 @@ func (f *fakeMasteryChat) Chat(_ context.Context, messages []chat.Message, opts 
 	if f.fail != nil {
 		return nil, f.fail
 	}
+	f.held.Lock()
 	f.requests = append(f.requests, masteryJudgeRequest{messages: messages, options: opts})
 	call := len(f.requests) - 1
+	f.held.Unlock()
 	if f.down[call] {
 		return nil, errors.New("connection reset")
+	}
+	if f.answer != nil {
+		return &types.ChatResponse{Content: f.answer(messages[len(messages)-1].Content)}, nil
 	}
 	if call >= len(f.replies) {
 		return nil, errors.New("the scripted judge ran out of replies")
@@ -718,6 +731,7 @@ func TestMasteryOpenTurnGradesTheRevisedCardAnswer(t *testing.T) {
 		&types.MasteryCardAnswer{QuestionID: "q-carry", Text: "hmm, why do we carry?"}, nil, types.MasteryModels{}, nil)
 	require.NoError(t, err)
 	require.True(t, theRuling(t, opening).Result.Success)
+	require.True(t, opening.FromCard, "an answer sent from a card asks for no route to be designed")
 	require.Len(t, f.models.chat.requests, 1)
 	require.Equal(t, "hmm, why do we carry?", askedItem(t, f.models.chat.requests[0])["answer"])
 	open := storedInteraction(t, f, "q-carry")

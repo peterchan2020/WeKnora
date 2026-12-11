@@ -7,12 +7,16 @@ import (
 )
 
 // Cutting a route from a learning graph. Which pages a goal is met by is the
-// model's one say about the route — everything after it is read off the graph:
-// what those pages need first, the order they come in, the modules they are
-// cut into and the objectives each page is cut into.
+// model's one say about a small route — everything after it is read off the
+// graph: what those pages need first, the order they come in, the modules they
+// are cut into and the objectives each page is cut into. A route that covers a
+// great deal is planned the way a project is broken down, milestones first
+// (see planByMilestones).
 
-// MaxGraphCandidates is how many pages a goal is put to the model beside.
-const MaxGraphCandidates = 40
+// MaxGraphCandidates is how many pages a goal is put to the model beside the
+// search's findings: every page the wiki can teach, for a goal may be as
+// large as the whole material.
+const MaxGraphCandidates = 200
 
 // MaxGraphFallbackTargets is how many of a search's findings stand for a goal
 // the model named no page for.
@@ -22,7 +26,7 @@ const MaxGraphFallbackTargets = 3
 var ErrGraphNoTargets = errors.New("no page of this wiki is on the goal")
 
 // GraphPlanRequest is a route to cut from a learning graph: the goal, the
-// graph, and how to reach the model for the two replies that are asked of it.
+// graph, and how to reach the model for the replies that plan it.
 type GraphPlanRequest struct {
 	PathID string
 	Goal   string
@@ -34,9 +38,12 @@ type GraphPlanRequest struct {
 	// Candidates are the pages the goal may be met by, best first, as a search
 	// found them.
 	Candidates []string
-	// AskTargets asks which pages the goal is met by, and AskNaming what the
-	// route and its modules are called. Either may be nil: the search's
-	// findings then stand for the goal, and the pages name the modules.
+	// AskTargets is asked what plans the route: which pages the goal is met by
+	// and, on a route that covers a great deal, its milestones and the series
+	// of each. AskNaming is asked what a route cut in one pass and its modules
+	// are called. Either may be nil: the search's findings then stand for the
+	// goal, a great deal is cut like any other route, and the pages name the
+	// modules.
 	AskTargets func(ctx context.Context, prompt string) (string, error)
 	AskNaming  func(ctx context.Context, prompt string) (string, error)
 }
@@ -58,7 +65,8 @@ type GraphPlan struct {
 // PlanGraphRoute cuts a route from a learning graph for a goal. The pages the
 // goal may be met by are put to the model — the search's findings first, then
 // every other page that can be learned while there is room — and the route is
-// then planned to the pages it chose. A model that cannot be asked, or names
+// then planned to the pages it chose: by milestones when it covers a great
+// deal, in one pass otherwise. A model that cannot be asked, or names
 // nothing, leaves the search's findings to stand for the goal.
 func PlanGraphRoute(ctx context.Context, request GraphPlanRequest) (*GraphPlan, error) {
 	if request.Graph == nil {
@@ -78,16 +86,29 @@ func PlanGraphRoute(ctx context.Context, request GraphPlanRequest) (*GraphPlan, 
 		}
 	}
 	plan := &GraphPlan{Targets: found}
+	var materialOrder bool
 	// One page to learn is the route, whatever the goal says of it.
 	if len(learnable) == 1 {
 		plan.Targets = []string{learnable[0].Slug}
 	} else {
-		plan.Targets = graphTargets(ctx, request, learnable, pages, known, found, &plan.Replies)
+		plan.Targets, materialOrder = graphTargets(ctx, request, learnable, pages, known, found, &plan.Replies)
 	}
 	if len(plan.Targets) == 0 {
 		return nil, ErrGraphNoTargets
 	}
-	route, err := PlanLearningRoute(learnable, request.Graph.Relations, PlanOptions{Targets: plan.Targets})
+	// A route that covers a great deal is split into milestones first, and
+	// planned inside them; its series name its modules, and its split the route.
+	if byMilestones := planByMilestones(ctx, request, plan.Targets, pages, &plan.Replies); byMilestones != nil {
+		plan.Plan, plan.Name, plan.Description = byMilestones.Plan, byMilestones.Naming.Name, byMilestones.Naming.Description
+		modules, err := MaterializePlan(request.PathID, plan.Plan, pages, byMilestones.Modules)
+		if err != nil {
+			return nil, err
+		}
+		plan.Modules = modules
+		return plan, nil
+	}
+	route, err := PlanLearningRoute(learnable, request.Graph.Relations,
+		PlanOptions{Targets: plan.Targets, MaterialOrder: materialOrder})
 	if err != nil {
 		return nil, err
 	}
@@ -107,12 +128,13 @@ func PlanGraphRoute(ctx context.Context, request GraphPlanRequest) (*GraphPlan, 
 	return plan, nil
 }
 
-// graphTargets is the pages the goal is met by: the model's choice among the
-// pages shown, else what the search found. learnable is every page that can be
+// graphTargets is the pages the goal is met by — the model's choice among the
+// pages shown, else what the search found — and whether the learner asked to
+// follow the material's own order. learnable is every page that can be
 // learned; replies counts the reply asked here.
 func graphTargets(ctx context.Context, request GraphPlanRequest, learnable []*LearningPage,
 	pages map[string]*LearningPage, known map[string]bool, found []string, replies *int,
-) []string {
+) ([]string, bool) {
 	if request.AskTargets != nil {
 		// What the search found comes first; the rest of what can be learned,
 		// in the material's order, lets the model widen the goal.
@@ -139,12 +161,12 @@ func graphTargets(ctx context.Context, request GraphPlanRequest, learnable []*Le
 		if reply, err := request.AskTargets(ctx,
 			TargetsPrompt(request.Language, request.Goal, request.Request, shown)); err == nil {
 			if targets := ReadLearningTargets(reply, known); len(targets) > 0 {
-				return targets
+				return targets, ReadMaterialOrder(reply)
 			}
 		}
 	}
 	if len(found) > MaxGraphFallbackTargets {
-		return found[:MaxGraphFallbackTargets]
+		return found[:MaxGraphFallbackTargets], false
 	}
-	return found
+	return found, false
 }

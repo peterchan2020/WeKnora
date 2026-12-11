@@ -26,6 +26,10 @@ type ChunkReference struct {
 	DocumentTitle   string
 	ChunkIndex      int
 	ChunkType       string
+	// Content is the chunk's text as a tool result of this request gave it the
+	// model, "" for a chunk known only by id or citation. A reply that quotes
+	// it is read back against this (see Registry.EvidenceChunks).
+	Content string
 }
 
 // webMeta is the per-web-page metadata stored next to the raw URL.
@@ -117,6 +121,9 @@ func mergeChunkReference(dst *ChunkReference, src ChunkReference) {
 	if dst.ChunkType == "" {
 		dst.ChunkType = src.ChunkType
 	}
+	if len(src.Content) > len(dst.Content) {
+		dst.Content = src.Content
+	}
 }
 
 func (r *sourceRegistry) RegisterDocument(id string) string {
@@ -205,6 +212,23 @@ func firstNonEmpty(values ...string) string {
 func (r *sourceRegistry) ChunkHandle(id string) string {
 	handle, _ := r.chunks.handleForKey(id)
 	return handle
+}
+
+// evidenceChunks is the chunks whose text a tool result gave the model and
+// that a reply may cite, in the order their handles were given out.
+func (r *sourceRegistry) evidenceChunks() []ChunkReference {
+	if r == nil {
+		return nil
+	}
+	chunks := []ChunkReference{}
+	for _, entry := range r.chunks.ordered() {
+		if _, citable := r.citable.Load(entry.handle); !citable || entry.meta.ChunkID == "" ||
+			strings.TrimSpace(entry.meta.Content) == "" {
+			continue
+		}
+		chunks = append(chunks, entry.meta)
+	}
+	return chunks
 }
 
 // toolArgumentPolicy decides whether a source-bearing JSON key belongs to a

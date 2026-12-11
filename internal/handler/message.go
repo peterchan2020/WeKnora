@@ -61,6 +61,10 @@ type MessageHandler struct {
 	Prompts               interfaces.AgentPromptRepository
 	DelegatedPrompts      func(context.Context, string) (map[string][]*types.PendingPromptView, error)
 	CollaborationStatuses func(context.Context, string, []string) (map[string]json.RawMessage, error)
+	// QuoteCiter gives the stored tutoring replies it reads the sources of the
+	// passages they quote, as a turn now sets them itself. May be nil, in which
+	// case they are read as they were written.
+	QuoteCiter func(context.Context, []*types.Message)
 }
 
 // NewMessageHandler creates a new message handler instance with the required service
@@ -81,6 +85,14 @@ func NewMessageHandler(
 		FileService:     fileService,
 		StorageResolver: storageResolver,
 		Prompts:         prompts,
+	}
+}
+
+// citeStoredQuotes gives the stored replies the sources of the passages they
+// quote, where a service places them.
+func (h *MessageHandler) citeStoredQuotes(ctx context.Context, messages []*types.Message) {
+	if h.QuoteCiter != nil {
+		h.QuoteCiter(ctx, messages)
 	}
 }
 
@@ -236,6 +248,7 @@ func (h *MessageHandler) LoadMessages(c *gin.Context) {
 			"Successfully retrieved recent messages, session ID: %s, message count: %d",
 			sessionID, len(messages),
 		)
+		h.citeStoredQuotes(ctx, messages)
 		h.attachPendingPrompts(ctx, sessionID, messages)
 		c.JSON(http.StatusOK, gin.H{
 			"success": true,
@@ -277,6 +290,7 @@ func (h *MessageHandler) LoadMessages(c *gin.Context) {
 		"Successfully retrieved messages before time, session ID: %s, message count: %d",
 		sessionID, len(messages),
 	)
+	h.citeStoredQuotes(ctx, messages)
 	h.attachPendingPrompts(ctx, sessionID, messages)
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,

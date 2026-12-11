@@ -222,8 +222,16 @@ func (s *sessionService) AgentQA(
 	var llmContext []chat.Message
 	if agentConfig.MultiTurnEnabled {
 		budget := agent.HistoryTokenBudget(agentConfig)
+		var opts []historyOption
+		if masteryToolsAllowed(agentConfig) {
+			// The quotes of the tutor's earlier replies are read with their
+			// sources: it sees where every quoted passage of its conversation
+			// is from, and cites its own the same way.
+			quotes := newStoredQuoter(quoteReaderOf(s.chunkService, s.knowledgeService))
+			opts = append(opts, WithQuoteCiter(quotes.read))
+		}
 		llmContext, agentConfig.ContextTokenScale, err = LoadAgentHistory(
-			ctx, s.messageRepo, sessionID, budget, agentConfig.RetainRetrievalHistory,
+			ctx, s.messageRepo, sessionID, budget, agentConfig.RetainRetrievalHistory, opts...,
 		)
 		if err != nil {
 			logger.Warnf(ctx, "Failed to load agent history from DB: %v, continuing without history", err)

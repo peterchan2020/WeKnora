@@ -65,6 +65,9 @@ func TestMasteryTurnRecordsTheLessonOfAnObjectiveOnlyToBeTaught(t *testing.T) {
 	opening, err := f.service.OpenTurn(ctx, 7, "s1", "turn-1", nil, nil, types.MasteryModels{}, nil)
 	require.NoError(t, err)
 	require.Equal(t, "kp-overview", opening.TeachOnly)
+	// The learner opened this turn with a message of their own: a route may
+	// be designed on what they wrote.
+	require.False(t, opening.FromCard)
 	// No question is asked on the objective to teach; the core objective
 	// behind it is one a question waits for the tutor to teach.
 	require.NotContains(t, opening.TeachFirst, "kp-overview")

@@ -103,6 +103,39 @@ func (r *sourceRegistry) registerLegacyToolReferences(text string, evidence bool
 	}
 }
 
+// UnlocatedCitationTag is the mark of a quoted passage whose words were found
+// in none of the material: the client shows it where a citation would stand,
+// as a passage without a source. The model never writes it, and never reads it
+// back.
+const UnlocatedCitationTag = `<kb unlocated="1" />`
+
+var unlocatedAttrRE = regexp.MustCompile(`(?i)\bunlocated\s*=\s*"1"`)
+
+// IsUnlocatedCitation reports whether a public citation tag is the mark of an
+// unlocated quote rather than the citation of a chunk.
+func IsUnlocatedCitation(tag string) bool {
+	return unlocatedAttrRE.MatchString(tag)
+}
+
+// unlocatedTagBody is the mark as the application sets it, wherever its
+// attributes stand.
+const unlocatedTagBody = `<kb\b[^\n>]*\bunlocated\s*=\s*"1"[^\n>]*>`
+
+var (
+	unlocatedLineRE   = regexp.MustCompile(`(?m)^ {0,3}>[ \t]*` + unlocatedTagBody + `[ \t\r]*\n?`)
+	unlocatedInlineRE = regexp.MustCompile(`[ \t]*` + unlocatedTagBody)
+)
+
+// StripUnlocatedCitations is text without the marks of quotes found nowhere, as
+// the application set them: a quote looked for again starts as bare as it was
+// written. A mark set on a line of its own takes the line with it.
+func StripUnlocatedCitations(text string) string {
+	if !strings.Contains(text, "unlocated") {
+		return text
+	}
+	return unlocatedInlineRE.ReplaceAllString(unlocatedLineRE.ReplaceAllString(text, ""), "")
+}
+
 // CompactPublicCitations folds canonical citations into the private protocol.
 // Historical citations register navigation handles only; citations returned by
 // a successful current source tool can also authorize evidence.
@@ -113,6 +146,11 @@ func (r *sourceRegistry) CompactPublicCitations(text string, evidence bool) stri
 	text = publicKBTagRE.ReplaceAllStringFunc(text, withJSONCitationEscaping(func(tag string) string {
 		chunkID := publicAttr(chunkAttrRE, tag)
 		if chunkID == "" {
+			// A quote the application found no source for carries nothing the
+			// model may cite, and is not its to write.
+			if IsUnlocatedCitation(tag) {
+				return ""
+			}
 			return tag
 		}
 		handle := r.registerChunk(ChunkReference{
@@ -225,16 +263,30 @@ func (r *sourceRegistry) citationTag(handle string) string {
 		return ""
 	}
 	if chunkID, chunkRef, ok := r.chunks.resolve(handle); ok {
-		attrs := fmt.Sprintf(`doc="%s" chunk_id="%s"`, escapeAttr(chunkRef.DocumentTitle), escapeAttr(chunkID))
-		if chunkRef.KnowledgeBaseID != "" {
-			attrs += fmt.Sprintf(` kb_id="%s"`, escapeAttr(chunkRef.KnowledgeBaseID))
-		}
-		return "<kb " + attrs + " />"
+		return CitationTag(ChunkReference{
+			ChunkID: chunkID, KnowledgeBaseID: chunkRef.KnowledgeBaseID, DocumentTitle: chunkRef.DocumentTitle,
+		})
 	}
 	if rawURL, web, ok := r.webs.resolve(handle); ok {
 		return fmt.Sprintf(`<web url="%s" title="%s" />`, escapeAttr(rawURL), escapeAttr(web.title))
 	}
 	return ""
+}
+
+// CitationTag is the public citation of a chunk: the `<kb/>` tag the client
+// renders as the passage's way back to its source. For the application's own
+// citing of the material — a chunk it read back and matched a quote against —
+// wherever that chunk is registered or not.
+func CitationTag(ref ChunkReference) string {
+	chunkID := strings.TrimSpace(ref.ChunkID)
+	if chunkID == "" {
+		return ""
+	}
+	attrs := fmt.Sprintf(`doc="%s" chunk_id="%s"`, escapeAttr(ref.DocumentTitle), escapeAttr(chunkID))
+	if ref.KnowledgeBaseID != "" {
+		attrs += fmt.Sprintf(` kb_id="%s"`, escapeAttr(ref.KnowledgeBaseID))
+	}
+	return "<kb " + attrs + " />"
 }
 
 func escapeAttr(value string) string { return html.EscapeString(value) }

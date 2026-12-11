@@ -240,6 +240,14 @@ func (r *sourceRegistry) modelChunksFromRows(mode string, rows []map[string]inte
 		if chunkIndex == 0 {
 			chunkIndex = intValue(row, "index")
 		}
+		// What the model reads of the chunk is what a quote of it is read
+		// back against when the reply is checked for its sources.
+		text := stringValue(row, "content")
+		if text == "" && (chunkType == "faq" || stringValue(row, "faq_id") != "") {
+			text = strings.Join(append([]string{firstNonEmpty(
+				stringValue(row, "faq_question"), stringValue(row, "faq_standard_question"))},
+				stringSliceValue(row["faq_answers"])...), "\n")
+		}
 		chunkHandle := r.RegisterChunk(ChunkReference{
 			ChunkID:         chunkID,
 			KnowledgeID:     knowledgeID,
@@ -247,6 +255,7 @@ func (r *sourceRegistry) modelChunksFromRows(mode string, rows []map[string]inte
 			DocumentTitle:   title,
 			ChunkIndex:      chunkIndex,
 			ChunkType:       chunkType,
+			Content:         text,
 		})
 		chunks = append(chunks, modelChunk{
 			handle:     chunkHandle,

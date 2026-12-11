@@ -3,6 +3,7 @@ package modelcontext
 import (
 	"fmt"
 	"regexp"
+	"sort"
 	"sync"
 )
 
@@ -30,6 +31,17 @@ type handleEntry[M any] struct {
 	value       string // durable value a handle decodes back to
 	meta        M
 	wordBounded *regexp.Regexp
+	// serial is the order handles were given out in: entries are read back in
+	// it, map order being none.
+	serial int
+}
+
+// handleOrder is one entry of a table in the order its handle was given out.
+type handleOrder[M any] struct {
+	value  string
+	handle string
+	meta   M
+	serial int
 }
 
 // handlePair is a snapshot row for text codecs (compaction/decoding).
@@ -81,8 +93,24 @@ func (t *handleTable[M]) register(key, value string, meta M, merge func(dst *M, 
 		value:       value,
 		meta:        meta,
 		wordBounded: regexp.MustCompile(`\b` + regexp.QuoteMeta(handle) + `\b`),
+		serial:      len(t.entryByHandle),
 	}
 	return handle
+}
+
+// ordered is every entry of the table in the order its handle was given out.
+func (t *handleTable[M]) ordered() []handleOrder[M] {
+	if t == nil {
+		return nil
+	}
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	out := make([]handleOrder[M], 0, len(t.entryByHandle))
+	for handle, entry := range t.entryByHandle {
+		out = append(out, handleOrder[M]{value: entry.value, handle: handle, meta: entry.meta, serial: entry.serial})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].serial < out[j].serial })
+	return out
 }
 
 // handleForKey returns an existing handle without allocating one.

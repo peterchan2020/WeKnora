@@ -741,6 +741,7 @@ func BuildContainer(container *dig.Container) *dig.Container {
 		}
 	}))
 	must(container.Invoke(func(
+		agents interfaces.AgentService,
 		sessions *session.Handler, mcp *handler.MCPServiceHandler,
 		broker *hitl.Broker, runs *service.SuspendedRunService, rewind *service.SessionRewindService,
 		collaboration *service.AgentCollaboration, automations *service.AutomationService,
@@ -757,6 +758,13 @@ func BuildContainer(container *dig.Container) *dig.Container {
 		})
 		messages.DelegatedPrompts = collaboration.PendingPrompts
 		messages.CollaborationStatuses = collaboration.HistoryStatuses
+		// A stored tutoring reply is read with the sources of the passages it
+		// quotes, as a turn now sets them itself.
+		if citer, ok := agents.(interface {
+			CiteStoredQuotes(context.Context, []*types.Message)
+		}); ok {
+			messages.QuoteCiter = citer.CiteStoredQuotes
+		}
 		collaboration.BindRecovery(broker, gate, streams)
 		collaboration.ParentEvents = sessions.CollaborationEvents
 		collaboration.ChildEvents = sessions.CollaborationEvents

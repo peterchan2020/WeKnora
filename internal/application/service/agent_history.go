@@ -30,6 +30,24 @@ const agentHistoryMaxRows = 5000
 
 var agentHistoryThinkTagRegex = regexp.MustCompile(`(?s)<think>.*?</think>`)
 
+// historyOption shapes one loading of a session's history.
+type historyOption func(*historyLoading)
+
+// historyLoading is what one loading of a history does beside replaying it.
+type historyLoading struct {
+	// citeQuotes gives the tutoring replies of each page the sources of the
+	// passages they quote bare, before the page is replayed.
+	citeQuotes func(context.Context, []*types.Message)
+}
+
+// WithQuoteCiter loads the history with the quotes of its stored tutoring
+// replies given their sources: the tutor reads where every quoted passage of
+// its conversation is from, and cites its own the same way. The citer sees
+// each page as it is read, newest first.
+func WithQuoteCiter(cite func(context.Context, []*types.Message)) historyOption {
+	return func(loading *historyLoading) { loading.citeQuotes = cite }
+}
+
 // LoadAgentHistory rebuilds the multi-turn LLM context for an Agent-mode
 // session directly from the persistent messages table. The result is a
 // chronologically ordered list of chat.Message entries suitable for prepending
@@ -77,9 +95,14 @@ func LoadAgentHistory(
 	sessionID string,
 	tokenBudget int,
 	retainRetrievalHistory bool,
+	opts ...historyOption,
 ) ([]chat.Message, float64, error) {
 	if tokenBudget <= 0 {
 		return []chat.Message{}, 0, nil
+	}
+	loading := &historyLoading{}
+	for _, opt := range opts {
+		opt(loading)
 	}
 	estimator, err := agenttoken.NewEstimator()
 	if err != nil {
@@ -113,6 +136,9 @@ func LoadAgentHistory(
 		)
 		if err != nil {
 			return nil, 0, fmt.Errorf("load agent history: %w", err)
+		}
+		if loading.citeQuotes != nil {
+			loading.citeQuotes(ctx, page)
 		}
 		if len(rows) == 0 {
 			// Price everything in the provider's tokens, with the scale the

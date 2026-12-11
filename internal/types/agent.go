@@ -541,6 +541,12 @@ type MasteryTurnOpening struct {
 	// opened: the route was whole. What the turn leaves the route is read
 	// against this, once the tutor is done (see MasteryService.CloseTurn).
 	Complete bool
+	// FromCard says the turn was a card's, not the learner's own words: they
+	// acted on a route's card, or sent an answer or a skip from a question's
+	// card. What such a message says asks for no route to be designed, so a
+	// design the tutor calls for in it is put back (see
+	// mastery.DesignUnaskedRefusal).
+	FromCard bool
 }
 
 // MasteryClosing reads the status of the route a turn is on as the turn
@@ -557,6 +563,13 @@ type MasteryClosing func(ctx context.Context, openedWhole bool) (*AgentStep, err
 // to teach and nothing else (see MasteryTurnOpening.TeachOnly). An error never
 // sinks the turn — the tutor's answer stands — so it is logged.
 type MasteryLesson func(ctx context.Context, taught bool) error
+
+// MasteryQuoteReader reads stored chunks by id: the ones of them that are
+// still there to be read, with their text. A turn on a mastery path asks it
+// for the chunks its reply quotes without a tool of the turn having returned
+// them (see MasteryTurnOpening and the engine's quoting of the learner's
+// material). An error only leaves the quotes as they stood.
+type MasteryQuoteReader func(ctx context.Context, ids []string) ([]*SearchResult, error)
 
 // TurnOpening is a mastery turn's opening as it is kept with the turn: what a
 // later turn replays of it, where DeepTutor's tutor keeps every earlier

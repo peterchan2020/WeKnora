@@ -568,6 +568,19 @@ func (e *AgentEngine) runToolCallAnswered(
 		}
 	}
 
+	// A route designed in a turn the learner opened from a card is put back
+	// rather than designed (see design_gate.go).
+	if refusal := e.designUnaskedRefusal(tc.Function.Name); refusal != nil {
+		logger.Infof(ctx, "%s Held back: the learner asked for no route to be designed in this message", toolTag)
+		return types.ToolCall{
+			ID:               tc.ID,
+			Name:             tc.Function.Name,
+			Args:             args,
+			ProviderMetadata: tc.ProviderMetadata,
+			Result:           refusal,
+		}
+	}
+
 	// Keep the provider-visible proxy call intact; resolve a separate target
 	// identity for live events, persisted presentation and tracing.
 	var target *types.ToolCallTarget

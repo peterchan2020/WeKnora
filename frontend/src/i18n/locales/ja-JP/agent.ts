@@ -1404,6 +1404,7 @@ export default {
         graphPending: 'ナレッジベースの学習グラフはまだ構築中のため、このルートは当面 wiki のアウトラインから設計されています。グラフの構築後にルートを再度設計すると、wiki ページと前提関係に沿ったルートになります。',
         targets: '到達目標ページ',
         layer: 'ステージ {n}',
+        milestone: 'マイルストーン {n}：{name}',
         needsFirst: '先に学ぶ：{pages}。{reason}',
         prerequisites: '前提：{points}',
         opensPage: 'クリックすると、これを教えている wiki ページを開きます',
@@ -1696,7 +1697,8 @@ export default {
     citation: {
       notFound: 'コンテンツが見つかりません',
       loadFailed: '読み込みに失敗しました',
-      noKbForWiki: '関連するナレッジベースを特定できないため、Wikiを開けません。'
+      noKbForWiki: '関連するナレッジベースを特定できないため、Wikiを開けません。',
+      unlocated: '出典を特定できず'
     },
     entityLink: {
       kb: 'ナレッジベース',

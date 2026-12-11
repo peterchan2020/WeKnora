@@ -1234,7 +1234,8 @@ export default {
     citation: {
       notFound: '未找到内容',
       loadFailed: '加载失败',
-      noKbForWiki: '无法识别关联的知识库，无法打开 Wiki'
+      noKbForWiki: '无法识别关联的知识库，无法打开 Wiki',
+      unlocated: '未定位到出处'
     },
     entityLink: {
       kb: '知识库',
@@ -1451,6 +1452,7 @@ export default {
         graphPending: '知识库的学习图谱还在构建，这一版路线暂时按大纲设计；图谱建成后再设计一次，路线就会按 wiki 页面和先修关系来规划。',
         targets: '目标页面',
         layer: '第 {n} 阶段',
+        milestone: '里程碑 {n}：{name}',
         needsFirst: '要先学：{pages}。{reason}',
         prerequisites: '先修：{points}',
         opensPage: '点击打开它所在的 wiki 页面',

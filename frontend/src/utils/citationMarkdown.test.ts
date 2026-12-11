@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { resolveCitationChunkId, preprocessCitationTags } from './citationMarkdown.ts'
+import { resolveCitationChunkId, preprocessCitationTags, stripCitationTagsForMarkdown } from './citationMarkdown.ts'
 
 const first = '00000001-0000-4000-8000-000000000001'
 const second = '00000002-0000-4000-8000-000000000002'
@@ -56,4 +56,26 @@ test('a conflicting index still recovers the named document', () => {
 
 test('an index remains usable when document metadata is unavailable', () => {
   assert.equal(resolveCitationChunkId('2', { doc: 'Handbook' }, refs.map(({ id }) => ({ id }))), second)
+})
+
+test('the mark of a quote found nowhere says so, and opens nothing', () => {
+  const html = preprocessCitationTags(
+    '> The system will be built on a host distribution. <kb unlocated="1" />',
+    refs,
+    { unlocated: 'Source not located' },
+  )
+  assert.equal(
+    html,
+    '> The system will be built on a host distribution. <span class="citation citation-unlocated" title="Source not located"><span class="citation-text">Source not located</span></span>',
+  )
+  assert.ok(!html.includes('data-chunk-id'))
+
+  // Without the words for it the mark is not shown; it never leaks as a tag.
+  assert.equal(preprocessCitationTags('> passage <kb unlocated="1" />', refs), '> passage ')
+
+  // An answer saved as Markdown loses the mark with the other citations.
+  assert.deepEqual(
+    stripCitationTagsForMarkdown('> passage <kb unlocated="1" />\n\n译文'),
+    { text: '> passage\n\n译文', sources: [] },
+  )
 })

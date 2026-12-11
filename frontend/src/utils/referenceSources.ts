@@ -220,6 +220,32 @@ function getDocumentGroupKey(item: KnowledgeReferenceLike, index: number): strin
   )
 }
 
+/**
+ * One list out of every source a reply's citations may name, each named once:
+ * what its tool events returned first, then what else the message holds — a
+ * passage read back from an earlier turn that no tool of this one returned.
+ */
+export function mergeReferenceLists(
+  ...lists: (KnowledgeReferenceLike[] | null | undefined)[]
+): KnowledgeReferenceLike[] {
+  const seen = new Set<string>()
+  const merged: KnowledgeReferenceLike[] = []
+  for (const list of lists) {
+    for (const item of Array.isArray(list) ? list : []) {
+      if (!item) continue
+      const url = getWebSearchUrl(item)
+      const id = String(item.id || '').trim()
+      const key = url ? `url:${normalizeReferenceUrl(url)}` : id ? `id:${id}` : ''
+      if (key) {
+        if (seen.has(key)) continue
+        seen.add(key)
+      }
+      merged.push(item)
+    }
+  }
+  return merged
+}
+
 export function mergeDocumentReferences(refs: KnowledgeReferenceLike[]): KnowledgeReferenceLike[] {
   const groups = new Map<string, KnowledgeReferenceLike & { content_parts?: string[] }>()
 

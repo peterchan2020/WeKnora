@@ -679,6 +679,41 @@ test('renderChatMarkdown resolves indexed chunk_id when knowledge references are
   assert.doesNotMatch(html, /data-chunk-id="2"/)
 })
 
+test('a quoted passage carries its source on the quoted words, or the mark of one not found', () => {
+  const renderer = createChatMarkdownRenderer()
+  const html = renderChatMarkdown(
+    [
+      '**原文 1**：',
+      `> The LFS system will be built by using an already installed Linux distribution. <kb doc="LFS Book" chunk_id="${SAMPLE_CHUNK_A}" kb_id="kb-1" />`,
+      '',
+      '**译文**：略。',
+      '',
+      '**原文 2**：',
+      '> Chapter 5 explains the installation of the initial tool chain. <kb unlocated="1" />',
+      '',
+      '**译文**：略。',
+    ].join('\n'),
+    {
+      renderer,
+      escapeMarkdown: (text) => text,
+      sanitizeHtml: (value) => value,
+      unlocatedCitationLabel: '未定位到出处',
+    },
+  )
+
+  // Each source stands inside its own block quote, at the end of the quoted words.
+  assert.match(html, new RegExp(
+    `<blockquote>\\s*<p>The LFS system will be built by using an already installed Linux distribution\\. ` +
+    `<span class="citation citation-kb"[^>]*data-chunk-id="${SAMPLE_CHUNK_A}"`,
+  ))
+  assert.match(html,
+    /<blockquote>\s*<p>Chapter 5 explains the installation of the initial tool chain\. <span class="citation citation-unlocated" title="未定位到出处"><span class="citation-text">未定位到出处<\/span><\/span><\/p>\s*<\/blockquote>/)
+  assert.equal((html.match(/<blockquote>/g) || []).length, 2)
+  assert.doesNotMatch(html, /<kb\b/)
+  // The translation and the label stay outside the quotes.
+  assert.doesNotMatch(html, /<blockquote>\s*<p>\*\*原文/)
+})
+
 test('joinCitationTagsToPreviousLine removes blank lines before citation tags', () => {
   const input = 'Setup is complete.\n\n<kb doc="faq.pdf" chunk_id="1" />'
   assert.equal(joinCitationTagsToPreviousLine(input), 'Setup is complete. <kb doc="faq.pdf" chunk_id="1" />')

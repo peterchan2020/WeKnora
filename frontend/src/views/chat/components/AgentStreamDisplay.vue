@@ -867,7 +867,7 @@ import { getKnowledgeChunksSummaryHtml } from '@/utils/knowledgeChunksDisplay';
 import { getAttachmentParsingSummaryHtml } from '@/utils/attachmentParsingDisplay';
 import { useChatCitationPopover } from '@/composables/useChatCitationPopover';
 import { useChatReferencesDrawer } from '@/composables/useChatReferencesDrawer';
-import { mergeDocumentReferences, type KnowledgeReferenceLike, type ReferenceHighlightTarget } from '@/utils/referenceSources';
+import { mergeDocumentReferences, mergeReferenceLists, type KnowledgeReferenceLike, type ReferenceHighlightTarget } from '@/utils/referenceSources';
 import { resolveCitationChunkId } from '@/utils/citationMarkdown';
 import { citationAnchorText } from '@/utils/citationAnchor';
 import { getWikiPage, type WikiPage } from '@/api/wiki';
@@ -1461,7 +1461,7 @@ const {
   cancelClose: cancelCitationClose,
   scheduleClose: scheduleCitationClose,
 } = useChatCitationPopover(rootElement, {
-  getKnowledgeReferences: () => props.session?.knowledge_references,
+  getKnowledgeReferences: () => getReferencesForDrawer(),
   embedChannelId: () => (props.embeddedMode ? props.embedChannelId : undefined),
   embedToken: () => (props.embeddedMode ? props.embedToken : undefined),
   sessionId: () => props.sessionId,
@@ -1469,22 +1469,22 @@ const {
 
 const referencesDrawer = useChatReferencesDrawer();
 
+// Every source a reply's citations may name. The retrieval tool events carry
+// what the turn read — an answer can already contain citation tags before the
+// aggregated knowledge_references event is emitted (and some restored
+// conversations do not have that aggregate at all). The message's own
+// references carry the rest: a passage quoted from an earlier turn, read back
+// for the quote and cited, that none of its tool events returned.
 const getReferencesForDrawer = (
   refsOverride?: KnowledgeReferenceLike[] | null,
 ): KnowledgeReferenceLike[] => {
   const messageReferences = refsOverride?.length
     ? refsOverride
     : props.session?.knowledge_references;
-  if (messageReferences?.length) return messageReferences;
-
-  // Agent answers can already contain citation tags before the aggregated
-  // knowledge_references event is emitted (and some restored conversations do
-  // not have that aggregate at all). The completed retrieval tool events still
-  // carry the same source data, so use them to keep citation clicks in the
-  // references drawer instead of falling through to KB-page navigation.
-  return (props.session?.agentEventStream || []).flatMap((event) =>
+  const toolReferences = (props.session?.agentEventStream || []).flatMap((event) =>
     getToolReferenceItems(event),
   );
+  return mergeReferenceLists(toolReferences, messageReferences);
 };
 
 const openReferencesDrawer = (
@@ -3105,6 +3105,7 @@ const renderAgentMarkdown = (
     prepareMarkdown: prepareAgentMarkdown,
     injectCachedMermaidSvg,
     entityLinkLabels: entityLinkLabels.value,
+    unlocatedCitationLabel: t('agentStream.citation.unlocated'),
   });
 };
 

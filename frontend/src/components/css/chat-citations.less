@@ -72,6 +72,15 @@
     outline-offset: 2px;
   }
 
+  // 没能在资料里找到出处的原文：标在引用该站的位置上，用警示色，但不是可点的来源
+  :deep(.citation-unlocated) {
+    background: color-mix(in srgb, var(--td-warning-color) 10%, transparent);
+    color: var(--td-warning-color-7);
+    border: 0;
+    cursor: help;
+    white-space: nowrap;
+  }
+
   :deep(.citation-tip) {
     display: none;
   }

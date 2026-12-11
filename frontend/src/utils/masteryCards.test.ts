@@ -408,6 +408,18 @@ test('a route cut from a learning graph carries its stages, its pages and what e
   assert.equal('learning' in (plain ?? {}), false)
   assert.equal('layer' in (plain?.modules[0] ?? {}), false)
   assert.equal('prerequisites' in (plain?.modules[0].knowledgePoints[0] ?? {}), false)
+  // A route planned by milestones names the milestone each module is a series
+  // of, and what it is done by; a blank name is no milestone.
+  assert.deepEqual((() => {
+    const parsed = parseMasteryRoute(graphRoute({
+      modules: [{ ...graphRoute().modules[0], stage: '  The toolchain  ', stage_goal: ' Can build it ' }],
+    }))
+    const { stage, stageGoal } = parsed?.modules[0] ?? {}
+    return [stage, stageGoal]
+  })(), ['The toolchain', 'Can build it'])
+  const unnamed = parseMasteryRoute(route({ modules: [{ name: 'M', stage: ' ', stage_goal: ' ' }] }))?.modules[0] ?? {}
+  assert.equal('stage' in unnamed, false)
+  assert.equal('stageGoal' in unnamed, false)
 })
 
 test('a status says which page the next objective teaches, and when the learner steps back', () => {

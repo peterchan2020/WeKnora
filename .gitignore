@@ -68,3 +68,4 @@ miniprogram/project.private.config.json
 docker-compose.yml
 docker-compose.searxng-dual.yml
 frontend/Dockerfile
+.bsk-cache/

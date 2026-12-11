@@ -439,7 +439,10 @@ type wikiIngestService struct {
 	// progressRepo 将本轮领取与不可变计划、逐页回执关联；旧的队列替身可不实现。
 	progressRepo   interfaces.WikiIngestProgressRepository
 	deadLetterRepo interfaces.TaskDeadLetterRepository
-	redisClient    *redis.Client // nil in Lite mode (no Redis)
+	// learning brings the learning graph of a knowledge base up to date with
+	// its pages once its wiki has stopped changing.
+	learning    interfaces.WikiLearningGraphService
+	redisClient *redis.Client // nil in Lite mode (no Redis)
 	// spanTracker lets per-document map work surface as a
 	// postprocess.wiki subspan in the knowledge trace tree. Async
 	// batch design means we look up the parent attempt by knowledge
@@ -481,6 +484,7 @@ func NewWikiIngestService(
 	deadLetterRepo interfaces.TaskDeadLetterRepository,
 	redisClient *redis.Client,
 	spanTracker SpanTracker,
+	learning interfaces.WikiLearningGraphService,
 ) interfaces.TaskHandler {
 	svc := &wikiIngestService{
 		wikiService:    wikiService,
@@ -495,6 +499,7 @@ func NewWikiIngestService(
 		deadLetterRepo: deadLetterRepo,
 		redisClient:    redisClient,
 		spanTracker:    spanTracker,
+		learning:       learning,
 	}
 	svc.progressRepo, _ = pendingRepo.(interfaces.WikiIngestProgressRepository)
 	return svc

@@ -461,8 +461,8 @@ func (s *wikiIngestService) ProcessWikiIngest(ctx context.Context, t *asynq.Task
 	// to the historical defaults so existing KBs see no behaviour
 	// change until they opt in.
 	batchSize := kb.WikiConfig.IngestBatchSizeOrDefault(wikiMaxDocsPerBatch)
-	mapParallel := kb.WikiConfig.IngestMapParallelOrDefault(10)
-	reduceParallel := kb.WikiConfig.IngestReduceParallelOrDefault(10)
+	mapParallel := kb.WikiConfig.IngestMapParallelOrDefault(types.DefaultWikiIngestParallel)
+	reduceParallel := kb.WikiConfig.IngestReduceParallelOrDefault(types.DefaultWikiIngestParallel)
 	loggedBatchSize = batchSize
 	loggedMapPar = mapParallel
 	loggedReducePar = reduceParallel
@@ -1389,6 +1389,11 @@ func (s *wikiIngestService) ProcessWikiFinalize(ctx context.Context, t *asynq.Ta
 		defer s.liteFinalizeLocks.Delete(payload.KnowledgeBaseID)
 	}
 
+	// A wiki this pass leaves in order is a learning graph to bring up to date:
+	// see followFinalize. kb is the base as this pass read it, when it read one.
+	var kb *types.KnowledgeBase
+	defer func() { s.followFinalize(ctx, payload, kb) }()
+
 	rows, err := s.pendingRepo.PeekBatch(ctx, wikiFinalizeTaskType, wikiTaskScope, payload.KnowledgeBaseID, wikiFinalizeMaxRows)
 	if err != nil {
 		return fmt.Errorf("wiki finalize: peek: %w", err)
@@ -1397,7 +1402,7 @@ func (s *wikiIngestService) ProcessWikiFinalize(ctx context.Context, t *asynq.Ta
 		return nil
 	}
 
-	kb, err := s.kbService.GetKnowledgeBaseByIDOnly(ctx, payload.KnowledgeBaseID)
+	kb, err = s.kbService.GetKnowledgeBaseByIDOnly(ctx, payload.KnowledgeBaseID)
 	if errors.Is(err, apprepo.ErrKnowledgeBaseNotFound) || (err == nil && kb == nil) {
 		if cleanupErr := s.clearDeletedKnowledgeBasePendingOps(ctx, payload.KnowledgeBaseID); cleanupErr != nil {
 			return fmt.Errorf("wiki finalize: clear deleted KB queue: %w", cleanupErr)
@@ -1587,6 +1592,44 @@ func (s *wikiIngestService) ProcessWikiFinalize(ctx context.Context, t *asynq.Ta
 		time.Since(startedAt).Round(time.Millisecond),
 	)
 	return nil
+}
+
+// followFinalize asks for a build of the learning graph once the wiki of a
+// knowledge base has stopped changing: a finalize pass just left its pages in
+// order, and no ingest batch holds work of the base. A wiki still being written
+// is left to the pass that follows the last of its batches, so that one build
+// reads all they wrote; one with the graph switched off is asked nothing. base
+// is the base as the pass read it — a pass that found no rows reads it here.
+func (s *wikiIngestService) followFinalize(ctx context.Context, payload WikiIngestPayload, base *types.KnowledgeBase) {
+	if s.learning == nil || payload.KnowledgeBaseID == "" {
+		return
+	}
+	followCtx, cancel := wikiIngestCleanupContext(ctx)
+	defer cancel()
+	if base == nil {
+		found, err := s.kbService.GetKnowledgeBaseByIDOnly(followCtx, payload.KnowledgeBaseID)
+		if err != nil || found == nil {
+			return
+		}
+		base = found
+	}
+	if !base.IsWikiAutoGenerateEnabled() || !base.WikiConfig.IsLearningGraphEnabled() {
+		return
+	}
+	pending, err := s.pendingRepo.PendingCount(followCtx, wikiTaskType, wikiTaskScope, payload.KnowledgeBaseID)
+	if err != nil {
+		logger.Warnf(ctx, "wiki finalize: the ingest queue of KB %s could not be read before its learning "+
+			"graph is built: %v", payload.KnowledgeBaseID, err)
+		return
+	}
+	if pending > 0 {
+		return
+	}
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return
+	}
+	s.learning.FollowFinalize(followCtx, raw)
 }
 
 // mapOneDocumentRecovered runs mapOneDocument and turns a panic into a map

@@ -826,6 +826,8 @@ export default {
       synthesisModelTip: '不設定時將回退使用摘要模型',
       autoGenerateLabel: '自動生成 Wiki 頁面',
       autoGenerateTip: '關閉後仍可瀏覽和手動維護 Wiki 頁面，但文件處理不會自動呼叫 LLM 生成或更新頁面',
+      learningGraphLabel: '使用學習圖譜',
+      learningGraphTip: '開啟後，精通之路按 Wiki 頁面的知識點和先修關係規劃路線；Wiki 生成完成或頁面被手動修改後會自動更新學習圖譜。關閉後不建立，路線按大綱設計',
       extractionGranularityLabel: '提取粒度',
       contentInstructionsLabel: 'Wiki 內容生成要求',
       contentInstructionsTip: '控制摘要、頁面和首頁的表達重點；引用、合併與防幻覺規則由系統固定維護。修改後需重新解析才能影響已有內容。',

@@ -296,7 +296,8 @@ export default {
             kbClone: 'ナレッジベースの複製',
             kbDelete: 'ナレッジベースの削除',
             wikiIngest: 'Wikiコンテンツの生成',
-            wikiFinalize: 'Wikiの最終処理'
+            wikiFinalize: 'Wikiの最終処理',
+            wikiLearningGraph: 'Wiki学習グラフの構築'
           }
         },
         models: {

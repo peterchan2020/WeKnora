@@ -826,6 +826,8 @@ export default {
       synthesisModelTip: '설정하지 않으면 요약 모델로 대체됩니다',
       autoGenerateLabel: 'Wiki 페이지 자동 생성',
       autoGenerateTip: '사용하지 않아도 Wiki 페이지를 탐색하고 수동으로 편집할 수 있지만, 문서 처리 중 LLM으로 페이지를 생성하거나 업데이트하지 않습니다',
+      learningGraphLabel: '학습 그래프 사용',
+      learningGraphTip: '켜면 경로가 Wiki 페이지의 지식 포인트와 선수 관계를 따라 설계됩니다. Wiki 생성 후나 페이지를 직접 수정한 뒤 그래프가 다시 만들어집니다. 끄면 그래프를 만들지 않고 경로는 개요에서 설계됩니다',
       extractionGranularityLabel: '추출 세분화 수준',
       contentInstructionsLabel: 'Wiki 콘텐츠 생성 지침',
       contentInstructionsTip: '요약, 페이지 및 인덱스의 강조점과 문체를 지정합니다. 인용 및 병합 규칙은 시스템에서 유지합니다.',

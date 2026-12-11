@@ -518,7 +518,8 @@ export default {
             kbClone: '지식 베이스 복제',
             kbDelete: '지식 베이스 삭제',
             wikiIngest: 'Wiki 콘텐츠 생성',
-            wikiFinalize: 'Wiki 마무리'
+            wikiFinalize: 'Wiki 마무리',
+            wikiLearningGraph: 'Wiki 학습 그래프 구축'
           }
         },
         failedNotice: {

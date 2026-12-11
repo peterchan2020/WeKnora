@@ -518,7 +518,8 @@ export default {
             kbClone: '知識庫複製',
             kbDelete: '知識庫刪除',
             wikiIngest: 'Wiki 內容生成',
-            wikiFinalize: 'Wiki 收尾處理'
+            wikiFinalize: 'Wiki 收尾處理',
+            wikiLearningGraph: 'Wiki 學習圖譜建立'
           }
         },
         failedNotice: {

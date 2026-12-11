@@ -979,6 +979,8 @@ export default {
       synthesisModelTip: 'Falls back to the summary model if not set',
       autoGenerateLabel: 'Automatically generate Wiki pages',
       autoGenerateTip: 'When disabled, Wiki pages remain available for browsing and manual editing, but document processing will not call the LLM to generate or update pages',
+      learningGraphLabel: 'Use the learning graph',
+      learningGraphTip: 'When on, mastery routes follow what the Wiki pages teach and which of them come first; the graph is rebuilt after the Wiki is generated or a page is edited by hand. When off, it is not built and routes are designed from the wiki outline',
       extractionGranularityLabel: 'Extraction Granularity',
       contentInstructionsLabel: 'Wiki Content Instructions',
       contentInstructionsTip: 'Control emphasis and tone for summaries, pages, and the index. Citation, merge, and factuality rules remain system-owned. Reprocess existing content to apply changes.',

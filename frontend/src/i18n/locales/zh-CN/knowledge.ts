@@ -826,6 +826,8 @@ export default {
       synthesisModelTip: '不设置时将回退使用摘要模型',
       autoGenerateLabel: '自动生成 Wiki 页面',
       autoGenerateTip: '关闭后仍可浏览和手工维护 Wiki 页面，但文档处理不会自动调用 LLM 生成或更新页面',
+      learningGraphLabel: '使用学习图谱',
+      learningGraphTip: '开启后，精通之路按 Wiki 页面的知识点和先修关系规划路线；Wiki 生成完成或页面被手工修改后会自动更新学习图谱。关闭后不构建，路线按大纲设计',
       extractionGranularityLabel: '提取粒度',
       contentInstructionsLabel: 'Wiki 内容生成要求',
       contentInstructionsTip: '控制摘要、页面和首页的表达重点；引用、合并与防幻觉规则由系统固定维护。修改后需重新解析才能影响已有内容。',

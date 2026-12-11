@@ -59,3 +59,17 @@ test('Wiki auto-generation setting defaults on, loads from the KB, and is submit
   assert.match(source, /knowledgeEditor\.wiki\.autoGenerateLabel/)
   assert.match(source, /knowledgeEditor\.wiki\.autoGenerateTip/)
 })
+
+test('Wiki learning graph setting defaults on, loads from the KB, and is submitted', () => {
+  assert.match(source, /learningGraph: true/)
+  assert.match(source, /learningGraph: kb\.wiki_config\?\.learning_graph \?\? true/)
+  assert.match(source, /learning_graph: formData\.value\.wikiConfig\?\.learningGraph \?\? true/)
+  assert.match(source, /learning_graph: formData\.value\.wikiConfig\.learningGraph \?\? true/)
+  assert.match(source, /knowledgeEditor\.wiki\.learningGraphLabel/)
+  assert.match(source, /knowledgeEditor\.wiki\.learningGraphTip/)
+  // Only a Wiki knowledge base has a graph to switch.
+  const switchBlock = source.match(/<t-switch id="wiki-learning-graph"[^>]*\/>/)
+  assert.ok(switchBlock, 'expected to find the learning graph switch')
+  const enclosing = source.slice(source.lastIndexOf('<div', source.indexOf('id="wiki-learning-graph"')), source.indexOf('id="wiki-learning-graph"'))
+  assert.match(enclosing, /v-if="!isFAQ && formData\.indexingStrategy\.wikiEnabled"/)
+})

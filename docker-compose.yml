@@ -35,12 +35,22 @@ services:
     container_name: WeKnora-app
     ports:
       - "${APP_PORT:-8080}:8080"
+    entrypoint: ["/app/scripts/docker-entrypoint-sandbox.sh"]
+    command: ["./WeKnora"]
     volumes:
       - data-files:/data/files
       - docreader-tmp:/tmp/docreader:ro
       - ./config/config.yaml:/app/config/config.yaml
       # Optional: mount custom skills directory (allows adding skills without rebuilding image)
       - ./skills/preloaded:/app/skills/preloaded
+      # ---- Agent Skills docker 沙箱支持 ----
+      # app 通过宿主 dockerd 按需 `docker run weknora-sandbox`，需要 socket、
+      # docker CLI，以及与宿主【同构】的技能脚本路径（沙箱用 `-v 脚本目录:/workspace:ro`，
+      # 该路径由宿主 dockerd 解析，因此容器内技能目录必须与宿主绝对路径一致）。
+      - /var/run/docker.sock:/var/run/docker.sock
+      - ./bin/docker-static:/usr/local/bin/docker:ro
+      - ./docker/docker-entrypoint-sandbox.sh:/app/scripts/docker-entrypoint-sandbox.sh:ro
+      - /mnt/disk/code/WeKnora3/skills/preloaded:/mnt/disk/code/WeKnora3/skills/preloaded:ro
     healthcheck:
       test: ["CMD", "curl", "-f", "http://localhost:8080/health"]
       interval: 30s
@@ -57,6 +67,7 @@ services:
       - COS_PATH_PREFIX=${COS_PATH_PREFIX:-}
       - COS_ENABLE_OLD_DOMAIN=${COS_ENABLE_OLD_DOMAIN:-}
       - GIN_MODE=${GIN_MODE:-release}
+      - AUTO_MIGRATE=${AUTO_MIGRATE:-true}
       - DISABLE_REGISTRATION=${DISABLE_REGISTRATION:-false}
       - DB_DRIVER=postgres
       - DB_HOST=postgres
@@ -165,6 +176,7 @@ services:
       # File size limit (in MB)
       - MAX_FILE_SIZE_MB=${MAX_FILE_SIZE_MB:-50}
       # Agent Skills Sandbox
+      - WEKNORA_SKILLS_DIR=${WEKNORA_SKILLS_DIR:-/mnt/disk/code/WeKnora3/skills/preloaded}
       - WEKNORA_SANDBOX_MODE=${WEKNORA_SANDBOX_MODE:-docker}
       - WEKNORA_SANDBOX_TIMEOUT=${WEKNORA_SANDBOX_TIMEOUT:-60}
       - WEKNORA_SANDBOX_DOCKER_IMAGE=${WEKNORA_SANDBOX_DOCKER_IMAGE:-wechatopenai/weknora-sandbox:${WEKNORA_VERSION:-latest}}
@@ -177,6 +189,8 @@ services:
       #   >0 强制限额；=0 走 handler 默认；<0 关闭限额（不建议共享部署使用）
       - WEKNORA_TENANT_ENABLE_RBAC=${WEKNORA_TENANT_ENABLE_RBAC:-}
       - WEKNORA_TENANT_MAX_OWNED_PER_USER=${WEKNORA_TENANT_MAX_OWNED_PER_USER:-}
+      # 启动播种系统管理员：库中尚无系统管理员时，把该已注册邮箱提升为 system admin（可读取/管理系统设置）
+      - WEKNORA_BOOTSTRAP_SYSTEM_ADMIN_EMAIL=${WEKNORA_BOOTSTRAP_SYSTEM_ADMIN_EMAIL:-}
       - APK_MIRROR_ARG=${APK_MIRROR_ARG:-}
     depends_on:
       redis:
@@ -254,7 +268,7 @@ services:
 
   # 修改的PostgreSQL配置
   postgres:
-    image: paradedb/paradedb:v0.22.2-pg17
+    image: paradedb/paradedb:v0.25.11-pg17
     container_name: WeKnora-postgres
     environment:
       - POSTGRES_USER=${DB_USER}
@@ -557,7 +571,7 @@ services:
   # 一次性初始化脚本：在已有的 WeKnora-postgres 里创建 langfuse 数据库（幂等，数据库已存在则跳过）
   # 复用 WeKnora-postgres 的 ParadeDB 镜像，避免多拉一个 postgres 镜像
   langfuse-db-init:
-    image: paradedb/paradedb:v0.22.2-pg17
+    image: paradedb/paradedb:v0.25.11-pg17
     container_name: WeKnora-langfuse-db-init
     depends_on:
       postgres:

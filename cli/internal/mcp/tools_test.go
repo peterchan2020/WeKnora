@@ -91,7 +91,9 @@ func (f *fakeSvc) OpenKnowledgeFile(_ context.Context, id string) (string, io.Re
 	f.calls.openDocID = id
 	return f.openDocName, f.openDocBody, f.openDocErr
 }
-func (f *fakeSvc) HybridSearch(_ context.Context, kbID string, p *sdk.SearchParams) ([]*sdk.SearchResult, error) {
+func (f *fakeSvc) HybridSearch(
+	_ context.Context, kbID string, p *sdk.SearchParams, _ ...sdk.ResourceURLOptions,
+) ([]*sdk.SearchResult, error) {
 	f.calls.hybridKBID, f.calls.hybridParams = kbID, p
 	return f.hybridResults, f.hybridErr
 }
@@ -102,7 +104,7 @@ func (f *fakeSvc) CreateSession(_ context.Context, req *sdk.CreateSessionRequest
 	}
 	return f.createSess, f.createSessErr
 }
-func (f *fakeSvc) KnowledgeQAStream(_ context.Context, sess string, req *sdk.KnowledgeQARequest, cb func(*sdk.StreamResponse) error) error {
+func (f *fakeSvc) KnowledgeQAStream(_ context.Context, sess string, req *sdk.KnowledgeQARequest, cb func(*sdk.StreamResponse) error, opts ...sdk.ResourceURLOptions) error {
 	f.calls.kbQASess, f.calls.kbQAReq = sess, req
 	for _, e := range f.kbStreamEvents {
 		if err := cb(e); err != nil {
@@ -119,7 +121,7 @@ func (f *fakeSvc) GetAgent(_ context.Context, id string) (*sdk.Agent, error) {
 	f.calls.agentViewID = id
 	return f.agent, f.agentErr
 }
-func (f *fakeSvc) AgentQAStreamWithRequest(_ context.Context, sess string, req *sdk.AgentQARequest, cb sdk.AgentEventCallback) error {
+func (f *fakeSvc) AgentQAStreamWithRequest(_ context.Context, sess string, req *sdk.AgentQARequest, cb sdk.AgentEventCallback, opts ...sdk.ResourceURLOptions) error {
 	f.calls.agentSess, f.calls.agentReq = sess, req
 	for _, e := range f.agentEvents {
 		if err := cb(e); err != nil {
@@ -128,7 +130,7 @@ func (f *fakeSvc) AgentQAStreamWithRequest(_ context.Context, sess string, req *
 	}
 	return f.agentStreamErr
 }
-func (f *fakeSvc) ListKnowledgeChunks(_ context.Context, docID string, page, pageSize int) ([]sdk.Chunk, int64, error) {
+func (f *fakeSvc) ListKnowledgeChunks(_ context.Context, docID string, page, pageSize int, _ ...string) ([]sdk.Chunk, int64, error) {
 	f.calls.chunkDocID = docID
 	f.calls.chunkPage = page
 	f.calls.chunkPageSize = pageSize
@@ -196,7 +198,7 @@ func TestTool_ListsRegistered(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ListTools: %v", err)
 	}
-	want := []string{"kb_list", "kb_view", "doc_list", "doc_view", "doc_download", "search_chunks", "chat", "agent_list", "agent_invoke", "chunk_list"}
+	want := []string{"kb_list", "kb_view", "doc_list", "doc_view", "doc_download", "search_chunks", "chat", "agent_list", "session_ask", "chunk_list"}
 	got := map[string]bool{}
 	for _, tool := range res.Tools {
 		got[tool.Name] = true
@@ -208,6 +210,29 @@ func TestTool_ListsRegistered(t *testing.T) {
 	}
 	if len(res.Tools) != len(want) {
 		t.Errorf("registered %d tools, want exactly %d (no scope creep)", len(res.Tools), len(want))
+	}
+}
+
+// TestTool_SessionAsk_NotAgentInvoke asserts the MCP rename landed: the
+// registered set must contain "session_ask" and must NOT contain the
+// stale "agent_invoke" name (clean break, no deprecation alias).
+func TestTool_SessionAsk_NotAgentInvoke(t *testing.T) {
+	c, _ := newTestServer(t, &fakeSvc{})
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	res, err := c.ListTools(ctx, nil)
+	if err != nil {
+		t.Fatalf("ListTools: %v", err)
+	}
+	names := map[string]bool{}
+	for _, tool := range res.Tools {
+		names[tool.Name] = true
+	}
+	if !names["session_ask"] {
+		t.Error("expected tool 'session_ask' to be registered")
+	}
+	if names["agent_invoke"] {
+		t.Error("stale tool 'agent_invoke' must NOT be registered (clean break, no alias)")
 	}
 }
 
@@ -400,30 +425,37 @@ func TestTool_SearchChunks_PassesMatchCountFromLimit(t *testing.T) {
 	assert.Equal(t, 50, svc.calls.hybridParams.MatchCount, "MCP search_chunks must thread limit into SearchParams.MatchCount")
 }
 
-func TestTool_Chat_AccumulateAnswerAndReferences(t *testing.T) {
+func TestTool_Chat_DefaultReturnsAnswerEventsOnly(t *testing.T) {
 	svc := &fakeSvc{
 		kbStreamEvents: []*sdk.StreamResponse{
 			{Content: "Hello "},
 			{Content: "world."},
-			{KnowledgeReferences: []*sdk.SearchResult{{KnowledgeID: "k1"}}},
+			{KnowledgeReferences: []*sdk.SearchResult{{
+				ID:            "c1",
+				KnowledgeID:   "k1",
+				ParentChunkID: "p1",
+				Content:       "bulky passage",
+			}}},
 			{ResponseType: sdk.ResponseTypeComplete},
 		},
 	}
 	c, _ := newTestServer(t, svc)
 	var out chatOutput
 	callTool(t, c, "chat", map[string]any{"kb_id": "kb_x", "query": "ping"}, &out)
-	if out.Answer != "Hello world." {
-		t.Errorf("answer = %q", out.Answer)
+	if len(out.Events) != 2 || out.Events[0].Content != "Hello " || out.Events[1].Content != "world." {
+		t.Errorf("answer events=%+v", out.Events)
 	}
-	if len(out.References) != 1 || out.References[0].KnowledgeID != "k1" {
-		t.Errorf("references missing: %+v", out.References)
+	for _, event := range out.Events {
+		if event.ResponseType != "answer" || len(event.KnowledgeReferences) != 0 {
+			t.Errorf("default output leaked non-answer data: %+v", event)
+		}
 	}
 	if out.SessionID != "sess_auto" {
 		t.Errorf("session_id = %q, want sess_auto", out.SessionID)
 	}
 }
 
-func TestMCP_ChatToolReturnsThinking(t *testing.T) {
+func TestMCP_ChatVerbosePreservesThinking(t *testing.T) {
 	svc := &fakeSvc{
 		kbStreamEvents: []*sdk.StreamResponse{
 			{ResponseType: sdk.ResponseTypeThinking, Content: "let me reason..."},
@@ -433,12 +465,15 @@ func TestMCP_ChatToolReturnsThinking(t *testing.T) {
 	}
 	c, _ := newTestServer(t, svc)
 	var out chatOutput
-	callTool(t, c, "chat", map[string]any{"kb_id": "kb_x", "query": "deep question"}, &out)
-	if out.Thinking != "let me reason..." {
-		t.Errorf("thinking = %q, want %q", out.Thinking, "let me reason...")
+	callTool(t, c, "chat", map[string]any{"kb_id": "kb_x", "query": "deep question", "verbose": true}, &out)
+	want := []string{"thinking", "answer", "complete"}
+	if len(out.Events) != len(want) {
+		t.Fatalf("events=%+v", out.Events)
 	}
-	if out.Answer != "final answer" {
-		t.Errorf("answer = %q, want %q", out.Answer, "final answer")
+	for i, responseType := range want {
+		if out.Events[i].ResponseType != responseType {
+			t.Errorf("events[%d]=%q, want %q", i, out.Events[i].ResponseType, responseType)
+		}
 	}
 	if out.KBID != "kb_x" {
 		t.Errorf("kb_id = %q, want %q", out.KBID, "kb_x")
@@ -448,23 +483,35 @@ func TestMCP_ChatToolReturnsThinking(t *testing.T) {
 	}
 }
 
-func TestMCP_AgentInvokeToolReturnsToolCalls(t *testing.T) {
+func TestMCP_SessionAskVerboseAndReferenceReturnsBothDetailClasses(t *testing.T) {
 	svc := &fakeSvc{
 		agentEvents: []*sdk.AgentStreamResponse{
 			{ResponseType: sdk.AgentResponseTypeThinking, Content: "agent thinks"},
 			{ResponseType: sdk.AgentResponseTypeToolCall, ID: "tc1", Content: "knowledge_search"},
+			{ResponseType: sdk.AgentResponseTypeReferences, KnowledgeReferences: []*sdk.SearchResult{{
+				ID:            "c1",
+				ParentChunkID: "p1",
+				Content:       "bulky passage",
+			}}},
 			{ResponseType: sdk.AgentResponseTypeAnswer, Content: "agent answer"},
-			{Done: true},
+			{ResponseType: sdk.AgentResponseTypeComplete, Done: true},
 		},
 	}
 	c, _ := newTestServer(t, svc)
-	var out agentInvokeOutput
-	callTool(t, c, "agent_invoke", map[string]any{"agent_id": "ag1", "query": "tool question"}, &out)
-	if out.Thinking != "agent thinks" {
-		t.Errorf("thinking = %q, want %q", out.Thinking, "agent thinks")
+	var out sessionAskOutput
+	callTool(t, c, "session_ask", map[string]any{"agent_id": "ag1", "query": "tool question", "verbose": true, "reference": true}, &out)
+	want := []string{"thinking", "tool_call", "references", "answer", "complete"}
+	if len(out.Events) != len(want) {
+		t.Fatalf("events=%+v", out.Events)
 	}
-	if len(out.ToolEvents) != 1 || out.ToolEvents[0].ID != "tc1" {
-		t.Errorf("tool_events = %+v, want 1 event with id tc1", out.ToolEvents)
+	for i, responseType := range want {
+		if out.Events[i].ResponseType != responseType {
+			t.Errorf("events[%d]=%q, want %q", i, out.Events[i].ResponseType, responseType)
+		}
+	}
+	refs := out.Events[2].KnowledgeReferences
+	if len(refs) != 1 || refs[0].ChunkID != "c1" || refs[0].ParentChunkID != "p1" {
+		t.Errorf("reference indexes=%+v", refs)
 	}
 	if out.Query != "tool question" {
 		t.Errorf("query = %q, want %q", out.Query, "tool question")
@@ -495,29 +542,26 @@ func TestTool_AgentList(t *testing.T) {
 	}
 }
 
-func TestTool_AgentInvoke(t *testing.T) {
+func TestTool_SessionAsk(t *testing.T) {
 	svc := &fakeSvc{
 		agentEvents: []*sdk.AgentStreamResponse{
 			{ResponseType: sdk.AgentResponseTypeAnswer, Content: "result"},
 			{ResponseType: sdk.AgentResponseTypeToolCall, ID: "c1", Content: "knowledge_search"},
-			{Done: true},
+			{ResponseType: sdk.AgentResponseTypeComplete, Done: true},
 		},
 	}
 	c, _ := newTestServer(t, svc)
-	var out agentInvokeOutput
-	callTool(t, c, "agent_invoke", map[string]any{"agent_id": "ag1", "query": "x"}, &out)
-	if out.Answer != "result" {
-		t.Errorf("answer = %q", out.Answer)
-	}
-	if len(out.ToolEvents) != 1 {
-		t.Errorf("tool_calls len = %d, want 1", len(out.ToolEvents))
+	var out sessionAskOutput
+	callTool(t, c, "session_ask", map[string]any{"agent_id": "ag1", "query": "x"}, &out)
+	if len(out.Events) != 1 || out.Events[0].ResponseType != "answer" || out.Events[0].Content != "result" {
+		t.Errorf("default events=%+v", out.Events)
 	}
 	if out.AgentID != "ag1" {
 		t.Errorf("agent_id = %q", out.AgentID)
 	}
 }
 
-func TestTool_AgentInvoke_StreamAbort(t *testing.T) {
+func TestTool_SessionAsk_StreamAbort(t *testing.T) {
 	svc := &fakeSvc{
 		agentEvents:    []*sdk.AgentStreamResponse{{ResponseType: sdk.AgentResponseTypeAnswer, Content: "partial"}},
 		agentStreamErr: errors.New("connection reset"),
@@ -525,12 +569,49 @@ func TestTool_AgentInvoke_StreamAbort(t *testing.T) {
 	c, _ := newTestServer(t, svc)
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	res, err := c.CallTool(ctx, &mcpsdk.CallToolParams{Name: "agent_invoke", Arguments: map[string]any{"agent_id": "ag1", "query": "x"}})
+	res, err := c.CallTool(ctx, &mcpsdk.CallToolParams{Name: "session_ask", Arguments: map[string]any{"agent_id": "ag1", "query": "x"}})
 	if err != nil {
 		t.Fatalf("unexpected transport error: %v", err)
 	}
 	if !res.IsError {
 		t.Fatal("expected IsError=true on mid-stream abort")
+	}
+}
+
+func TestTool_Chat_StreamErrorIncludesSessionDetail(t *testing.T) {
+	svc := &fakeSvc{
+		kbStreamEvents: []*sdk.StreamResponse{
+			{ResponseType: sdk.ResponseTypeAnswer, Content: "partial"},
+			{ResponseType: sdk.ResponseTypeError, Content: "boom", Done: true},
+		},
+		kbStreamErr: sdk.NewSSEStreamError("boom"),
+	}
+	c, _ := newTestServer(t, svc)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	res, err := c.CallTool(ctx, &mcpsdk.CallToolParams{Name: "chat", Arguments: map[string]any{"kb_id": "kb_x", "query": "q"}})
+	if err != nil {
+		t.Fatalf("unexpected transport error: %v", err)
+	}
+	if !res.IsError {
+		t.Fatal("expected IsError=true on terminal stream error")
+	}
+	b, err := json.Marshal(res.StructuredContent)
+	if err != nil {
+		t.Fatalf("marshal structured content: %v", err)
+	}
+	var detail struct {
+		Type   string         `json:"type"`
+		Detail map[string]any `json:"detail"`
+	}
+	if err := json.Unmarshal(b, &detail); err != nil {
+		t.Fatalf("unmarshal error detail: %v", err)
+	}
+	if detail.Type != "server.error" {
+		t.Errorf("type=%q, want server.error", detail.Type)
+	}
+	if detail.Detail["session_id"] != "sess_auto" {
+		t.Errorf("detail=%v, want session_id sess_auto", detail.Detail)
 	}
 }
 
@@ -583,4 +664,74 @@ func TestTool_ChunkList_NonNumericLimit(t *testing.T) {
 	})
 	require.NoError(t, err)
 	require.True(t, res.IsError, "expected IsError=true when limit is a string")
+}
+
+// derefBool is the test-side counterpart to bptr: ToolAnnotations uses
+// *bool for DestructiveHint/OpenWorldHint to distinguish "unset" from
+// "false", but assertions here treat unset as false (a nil pointer means
+// the field was omitted from the JSON wire envelope, which clients should
+// read as the documented default).
+func derefBool(p *bool) bool {
+	if p == nil {
+		return false
+	}
+	return *p
+}
+
+// TestToolAnnotations_AllToolsHaveExpectedHints locks the per-tool hint
+// table. Each of the 10 registered tools must surface the exact
+// DestructiveHint / ReadOnlyHint / IdempotentHint / OpenWorldHint + Title
+// values shown below. This guards against silent drift during future
+// refactors (e.g. someone marking chat as readOnly, or an invoke tool as
+// closed-world).
+//
+// Note on plain-bool fields: ReadOnlyHint and IdempotentHint are bool
+// (not *bool) with `omitempty`. For invoke-class tools that explicitly set
+// them to false in the builder, the JSON envelope omits the field and the
+// client-side decode surfaces the zero value (false), which matches the
+// table.
+func TestToolAnnotations_AllToolsHaveExpectedHints(t *testing.T) {
+	expected := map[string]struct {
+		destructive bool
+		readOnly    bool
+		idempotent  bool
+		openWorld   bool
+		title       string
+	}{
+		"kb_list":       {destructive: false, readOnly: true, idempotent: true, openWorld: false, title: "List Knowledge Bases"},
+		"kb_view":       {destructive: false, readOnly: true, idempotent: true, openWorld: false, title: "View Knowledge Base"},
+		"doc_list":      {destructive: false, readOnly: true, idempotent: true, openWorld: false, title: "List Documents"},
+		"doc_view":      {destructive: false, readOnly: true, idempotent: true, openWorld: false, title: "View Document"},
+		"doc_download":  {destructive: false, readOnly: true, idempotent: true, openWorld: false, title: "Download Document"},
+		"search_chunks": {destructive: false, readOnly: true, idempotent: true, openWorld: false, title: "Search Knowledge Chunks"},
+		"chat":          {destructive: false, readOnly: false, idempotent: false, openWorld: true, title: "Chat with KB (Streaming RAG)"},
+		"agent_list":    {destructive: false, readOnly: true, idempotent: true, openWorld: false, title: "List Custom Agents"},
+		"session_ask":   {destructive: false, readOnly: false, idempotent: false, openWorld: true, title: "Ask a Custom Agent (session ask --agent)"},
+		"chunk_list":    {destructive: false, readOnly: true, idempotent: true, openWorld: false, title: "List Knowledge Chunks"},
+	}
+
+	c, _ := newTestServer(t, &fakeSvc{})
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	res, err := c.ListTools(ctx, nil)
+	require.NoError(t, err, "ListTools must succeed")
+
+	got := map[string]*mcpsdk.Tool{}
+	for _, tool := range res.Tools {
+		got[tool.Name] = tool
+	}
+
+	for name, want := range expected {
+		t.Run(name, func(t *testing.T) {
+			tool, ok := got[name]
+			require.True(t, ok, "tool %q not registered", name)
+			require.NotNil(t, tool.Annotations, "tool %q must set Annotations", name)
+			a := tool.Annotations
+			assert.Equal(t, want.title, a.Title, "Title")
+			assert.Equal(t, want.destructive, derefBool(a.DestructiveHint), "DestructiveHint")
+			assert.Equal(t, want.readOnly, a.ReadOnlyHint, "ReadOnlyHint")
+			assert.Equal(t, want.idempotent, a.IdempotentHint, "IdempotentHint")
+			assert.Equal(t, want.openWorld, derefBool(a.OpenWorldHint), "OpenWorldHint")
+		})
+	}
 }

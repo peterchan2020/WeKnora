@@ -3,6 +3,7 @@ package types
 import (
 	"database/sql/driver"
 	"encoding/json"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -45,6 +46,8 @@ type SummaryConfig struct {
 	MaxCompletionTokens int `json:"max_completion_tokens"`
 	// Thinking - whether to enable thinking mode
 	Thinking *bool `json:"thinking"`
+	// ReasoningEffort is the graded thinking level; empty falls back to Thinking.
+	ReasoningEffort string `json:"reasoning_effort,omitempty"`
 }
 
 // ContextCompressionStrategy represents the strategy for context compression
@@ -71,21 +74,41 @@ type ContextConfig struct {
 	SummarizeThreshold int `json:"summarize_threshold"`
 }
 
+// SessionKindAssistant keeps assistant conversations out of ordinary chat listings.
+const SessionKindAssistant = "assistant"
+
+// SessionKindAgentDelegated retains a child transcript outside ordinary listings.
+const SessionKindAgentDelegated = "agent_delegated"
+
+// IsValidSessionKind restricts API kinds to ordinary chats (empty) and assistant history.
+func IsValidSessionKind(kind string) bool {
+	return kind == "" || kind == SessionKindAssistant
+}
+
 // Session represents the session
 type Session struct {
 	// ID
-	ID string `json:"id"          gorm:"type:varchar(36);primaryKey"`
+	ID string `json:"id"          gorm:"type:varchar(36);primaryKey" extensions:"x-agent=session_id,x-agent-response"`
 	// Title
-	Title string `json:"title"`
+	Title string `json:"title" extensions:"x-agent,x-agent-response"`
 	// Description
 	Description string `json:"description"`
-	// Tenant ID
+	// Workspace ID
 	TenantID uint64 `json:"tenant_id"   gorm:"index"`
-	// UserID is the owner of the session. Empty for legacy rows (visible at
-	// tenant level) and for IM-created sessions that do not map to a WeKnora user.
-	UserID string `json:"user_id,omitempty" gorm:"type:varchar(36);index"`
+	// Kind is empty for ordinary chats and SessionKindAssistant for assistant
+	// conversations; it is set at creation and never updated.
+	Kind string `json:"kind" gorm:"column:kind;type:varchar(32);not null;default:''"`
+	// UserID is the owner scope for this session. WeKnora user UUIDs, API
+	// external-user principals, and embed visitor principals all use this column.
+	UserID string `json:"user_id,omitempty" gorm:"type:varchar(512);index"`
+	// OwnerAuthSource records, server-side, how UserID was authenticated when
+	// the session was created or its owner first bound (AuthSource*).
+	// Per-user sandbox allocation reads it; client input never sets it
+	// (CreateSession overwrites). Empty on rows created before the column
+	// existed, which means "unknown".
+	OwnerAuthSource string `json:"owner_auth_source,omitempty" gorm:"type:varchar(32);not null;default:''"`
 	// IsPinned indicates whether the session is pinned in the list.
-	IsPinned bool `json:"is_pinned" gorm:"default:false"`
+	IsPinned bool `json:"is_pinned" gorm:"default:false" extensions:"x-agent,x-agent-response"`
 	// PinnedAt records when the session was pinned; nil when not pinned.
 	PinnedAt *time.Time `json:"pinned_at,omitempty"`
 
@@ -96,6 +119,52 @@ type Session struct {
 	// the chat UI. Stored in the legacy sessions.agent_config JSONB column to
 	// avoid a new migration; the shape used today is `SessionLastRequestState`.
 	LastRequestState *SessionLastRequestState `json:"last_request_state,omitempty" gorm:"column:agent_config;type:jsonb"`
+
+	// SandboxConfigID pins which sandbox config this session's CURRENT live
+	// sandbox was created on. Empty means no live sandbox;
+	// SandboxConfigIDGlobalDefault means the deployment-wide default config.
+	//
+	// This is an ephemeral pin that dies with the sandbox, not a permanent
+	// owner: sessions outlive sandboxes by months, so treating it as
+	// permanent would make "no session references this config" never true.
+	SandboxConfigID string `json:"sandbox_config_id,omitempty" gorm:"type:varchar(36)"`
+
+	// SandboxConfigTenantID names the workspace that owns SandboxConfigID.
+	// Sandbox configs are keyed by (tenant, id), so the id above is not an
+	// address on its own: a shared agent's sandbox lives on ITS OWNER's config
+	// while this session belongs to the borrower, and resolving that config
+	// under the borrower finds nothing.
+	//
+	// Zero means "this session's own tenant", which covers every sandbox
+	// created by an agent the session's workspace owns, plus pins written
+	// before the column existed.
+	SandboxConfigTenantID uint64 `json:"-" gorm:"column:sandbox_config_tenant_id;type:bigint;default:0"`
+
+	// HostWorkspaceDir is the user-selected project directory this session
+	// operates in, for the WeKnora Lite host sandbox only. Empty means the session
+	// gets an auto-allocated workspace instead.
+	//
+	// Written once at creation and never updated: re-pointing a live session
+	// at a different directory would leave its transcript describing files
+	// that are no longer there. Standard edition never writes it.
+	HostWorkspaceDir string `json:"host_workspace_dir,omitempty" gorm:"type:varchar(1024)"`
+
+	// ParentSessionID names the session this one was forked from. Empty for
+	// ordinary sessions. Deliberately not a foreign key: the parent may be
+	// deleted while the branch lives on, and a branch must not cascade away
+	// with it. A dangling value simply renders as an ordinary session.
+	ParentSessionID string `json:"parent_session_id,omitempty" gorm:"type:varchar(36);index"`
+
+	// ForkedFromMessageID is the user or assistant message, IN THE PARENT
+	// SESSION, that the fork branched at. For a user point, messages strictly
+	// before it were copied here. For an assistant point, that answer is
+	// included so the branch continues after it.
+	ForkedFromMessageID string `json:"forked_from_message_id,omitempty" gorm:"type:varchar(36)"`
+
+	// ForkBootstrap holds the one-shot sandbox provisioning instructions for a
+	// forked session. Nil for ordinary sessions and for forks that have
+	// already provisioned. See types.ForkBootstrap.
+	ForkBootstrap *ForkBootstrap `json:"-" gorm:"type:jsonb;column:fork_bootstrap"`
 
 	// // Strategy configuration
 	// KnowledgeBaseID   string              `json:"knowledge_base_id"`                    // 关联的知识库ID
@@ -114,9 +183,15 @@ type Session struct {
 	// AgentConfig       *SessionAgentConfig `json:"agent_config"       gorm:"type:jsonb"` // Agent 配置（会话级别，仅存储enabled和knowledge_bases）
 	// ContextConfig     *ContextConfig      `json:"context_config"     gorm:"type:jsonb"` // 上下文管理配置（可选）
 
-	CreatedAt time.Time      `json:"created_at"`
-	UpdatedAt time.Time      `json:"updated_at"`
+	CreatedAt time.Time      `json:"created_at" extensions:"x-agent,x-agent-response"`
+	UpdatedAt time.Time      `json:"updated_at" extensions:"x-agent,x-agent-response"`
 	DeletedAt gorm.DeletedAt `json:"deleted_at" gorm:"index"`
+
+	// IMPlatform is the originating IM platform (e.g. "feishu", "wecom") when
+	// this session is bound to an IM channel. It is not stored on the sessions
+	// table (it lives in im_channel_sessions) and is populated on read so the
+	// Web console can classify a session's origin folder without a list query.
+	IMPlatform string `json:"im_platform,omitempty" gorm:"-"`
 
 	// Association relationship, not stored in the database
 	Messages []Message `json:"-" gorm:"foreignKey:SessionID"`
@@ -127,12 +202,94 @@ func (s *Session) BeforeCreate(tx *gorm.DB) (err error) {
 	return nil
 }
 
+// SandboxConfigOwner returns the workspace SandboxConfigID must be looked up
+// in. Sandbox configs are keyed by (tenant, id), so the two always travel
+// together; a shared agent's sandbox lives on the LENDING workspace's config
+// while the session belongs to the borrower. Zero falls back to the session's
+// own tenant, which is right for every sandbox an own agent created and for
+// pins written before the owner was recorded.
+func (s *Session) SandboxConfigOwner() uint64 {
+	if s == nil {
+		return 0
+	}
+	if s.SandboxConfigTenantID != 0 {
+		return s.SandboxConfigTenantID
+	}
+	return s.TenantID
+}
+
+// SessionSourceAPI is the source filter that lists every session created via a
+// tenant API key across the whole tenant. It is an admin-only view: the service
+// layer requires Admin+ and drops the per-user owner scope so a tenant
+// Owner/admin can observe API-key traffic that is otherwise isolated per key.
+const SessionSourceAPI = "api"
+
+// SessionSourceWeb is the source filter for a user's own Web-console chats.
+const SessionSourceWeb = "web"
+
+// SessionListSourceRequiresAdmin reports whether a session-list source filter
+// exposes tenant-wide channel traffic (API / IM / embed) in the Web console.
+func SessionListSourceRequiresAdmin(source string) bool {
+	src := strings.TrimSpace(source)
+	if src == "" || strings.EqualFold(src, SessionSourceWeb) {
+		return false
+	}
+	return true
+}
+
+// SessionRequiresAdminConsoleRead reports whether a session row is channel-
+// managed traffic that non-admin web users must not open from the console.
+func SessionRequiresAdminConsoleRead(s *Session, imPlatform string) bool {
+	if s == nil {
+		return false
+	}
+	if IsAPISessionOwnerID(s.UserID) {
+		return true
+	}
+	if strings.HasPrefix(s.Description, EmbedSessionMarkerPrefix) ||
+		strings.HasPrefix(s.UserID, PrincipalEmbedSession+":") ||
+		strings.HasPrefix(s.UserID, PrincipalEmbedVisitor+":") ||
+		strings.HasPrefix(s.UserID, PrincipalEmbedUser+":") {
+		return true
+	}
+	// Defence in depth for skill maintenance transcripts: the listing hides
+	// them, and this keeps a leaked session id from being opened by a
+	// non-admin who happens to own the row.
+	if IsSkillMaintenanceDescription(s.Description) {
+		return true
+	}
+	return strings.TrimSpace(imPlatform) != ""
+}
+
+// IsSkillMaintenanceDescription reports whether description is the reserved
+// prefix that hides skill-install sessions from the console list.
+func IsSkillMaintenanceDescription(description string) bool {
+	return strings.HasPrefix(description, SkillMaintenanceSessionMarker)
+}
+
+// SanitizeClientSessionDescription keeps the skill-maintenance marker off
+// client-writable descriptions. A row that is already a maintenance session
+// keeps its stored description so a PUT cannot un-hide it; any other row
+// drops a planted marker rather than accepting it.
+func SanitizeClientSessionDescription(incoming, existing string) string {
+	if IsSkillMaintenanceDescription(existing) {
+		return existing
+	}
+	if IsSkillMaintenanceDescription(incoming) {
+		return ""
+	}
+	return incoming
+}
+
 // SessionListQuery bundles the parameters for listing sessions.
 // UserID empty means "tenant-wide" (used by API-key callers / legacy rows).
 // Keyword matches title ILIKE '%keyword%'.
-// Source values: "web" (no IM mapping) or an IM platform name (e.g. "feishu", "wechat").
+// Source values: "web" (user chats, no IM/embed), "embed" / "embed:{channelID}",
+// "api" (all API-key sessions, Admin+ only), or an IM platform name
+// (e.g. "feishu", "wechat"). IM and embed sources are also Admin+ only.
 // AgentID currently only filters sessions that have an IM channel mapping.
 type SessionListQuery struct {
+	Kind     string
 	TenantID uint64
 	UserID   string
 	Keyword  string
@@ -168,8 +325,16 @@ func (c *StringArray) Scan(value interface{}) error {
 	if value == nil {
 		return nil
 	}
-	b, ok := value.([]byte)
-	if !ok {
+	var b []byte
+	switch v := value.(type) {
+	case []byte:
+		b = v
+	case string:
+		b = []byte(v)
+	default:
+		return nil
+	}
+	if len(b) == 0 {
 		return nil
 	}
 	return json.Unmarshal(b, c)
@@ -198,12 +363,18 @@ func (c *SummaryConfig) Scan(value interface{}) error {
 // to the frontend by GetSession so the chat input can restore the same agent,
 // model, KB scope, etc. the user had selected last time.
 type SessionLastRequestState struct {
-	AgentID          string   `json:"agent_id,omitempty"`
-	AgentEnabled     bool     `json:"agent_enabled"`
-	ModelID          string   `json:"model_id,omitempty"`
-	KnowledgeBaseIDs []string `json:"knowledge_base_ids,omitempty"`
-	KnowledgeIDs     []string `json:"knowledge_ids,omitempty"`
-	WebSearchEnabled bool     `json:"web_search_enabled"`
+	AgentID             string         `json:"agent_id,omitempty"`
+	AgentEnabled        bool           `json:"agent_enabled"`
+	ModelID             string         `json:"model_id,omitempty"`
+	ReasoningEffort     string         `json:"reasoning_effort,omitempty"`
+	KnowledgeBaseIDs    []string       `json:"knowledge_base_ids,omitempty"`
+	KnowledgeIDs        []string       `json:"knowledge_ids,omitempty"`
+	TagIDs              []string       `json:"tag_ids,omitempty"`
+	MCPServiceIDs       []string       `json:"mcp_service_ids,omitempty"`
+	SkillNames          []string       `json:"skill_names,omitempty"`
+	MentionedItems      MentionedItems `json:"mentioned_items,omitempty"`
+	LocalBrowserEnabled bool           `json:"local_browser_enabled"`
+	WebSearchEnabled    bool           `json:"web_search_enabled"`
 }
 
 // Value implements driver.Valuer for SessionLastRequestState (JSONB).

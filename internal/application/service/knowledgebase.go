@@ -4,12 +4,18 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"sort"
+	"strings"
 	"time"
 
+	"github.com/Tencent/WeKnora/internal/application/access"
+	"github.com/Tencent/WeKnora/internal/application/repository"
 	"github.com/Tencent/WeKnora/internal/application/service/retriever"
+	"github.com/Tencent/WeKnora/internal/datasource"
 	apperrors "github.com/Tencent/WeKnora/internal/errors"
 	"github.com/Tencent/WeKnora/internal/logger"
+	"github.com/Tencent/WeKnora/internal/storageallowlist"
 	"github.com/Tencent/WeKnora/internal/tracing/langfuse"
 	"github.com/Tencent/WeKnora/internal/types"
 	"github.com/Tencent/WeKnora/internal/types/interfaces"
@@ -21,20 +27,46 @@ import (
 // ErrInvalidTenantID represents an error for invalid tenant ID
 var ErrInvalidTenantID = errors.New("invalid tenant ID")
 
+const kbTaskCleanupTimeout = 5 * time.Second
+
+// kbWikiCleanupTimeout bounds the wiki cleanup step (pages, folders,
+// revisions, issues) in the ProcessKBDelete defer. It is deliberately much
+// longer than kbTaskCleanupTimeout: the wiki DELETE statements themselves are
+// fast once unblocked (idx_wiki_pages_kb_id covers them), but the KB's wiki
+// workers may still be holding row locks at delete time. With a 5s budget the
+// statements were killed while waiting on those locks and all asynq retries
+// landed in the same lock window, leaving thousands of wiki rows orphaned
+// after MaxRetry was exhausted (see issue #4288).
+const kbWikiCleanupTimeout = 2 * time.Minute
+
+// kbDeleteTaskMaxRetry is the asynq retry budget for the KB delete task,
+// mirrored here so the defer can detect the final attempt and escalate
+// logging when the task is about to land in the dead letter queue.
+const kbDeleteTaskMaxRetry = 3
+
 // knowledgeBaseService implements the knowledge base service interface
 type knowledgeBaseService struct {
-	repo           interfaces.KnowledgeBaseRepository
-	kgRepo         interfaces.KnowledgeRepository
-	chunkRepo      interfaces.ChunkRepository
-	shareRepo      interfaces.KBShareRepository
-	kbShareService interfaces.KBShareService
-	modelService   interfaces.ModelService
-	retrieveEngine interfaces.RetrieveEngineRegistry
-	ownership      retriever.TenantStoreOwnership
-	tenantRepo     interfaces.TenantRepository
-	fileSvc        interfaces.FileService
-	graphEngine    interfaces.RetrieveGraphRepository
-	asynqClient    interfaces.TaskEnqueuer
+	repo            interfaces.KnowledgeBaseRepository
+	kgRepo          interfaces.KnowledgeRepository
+	chunkRepo       interfaces.ChunkRepository
+	shareRepo       interfaces.KBShareRepository
+	kbShareService  interfaces.KBShareService
+	modelService    interfaces.ModelService
+	retrieveEngine  interfaces.RetrieveEngineRegistry
+	ownership       retriever.TenantStoreOwnership
+	tenantRepo      interfaces.TenantRepository
+	fileSvc         interfaces.FileService
+	storageResolver interfaces.StorageBackendResolver
+	graphEngine     interfaces.RetrieveGraphRepository
+	asynqClient     interfaces.TaskEnqueuer
+	taskInspector   interfaces.TaskInspector
+	taskPendingRepo interfaces.TaskPendingOpsRepository
+	dsRepo          interfaces.DataSourceRepository
+	syncLogRepo     interfaces.SyncLogRepository
+	dsScheduler     *datasource.Scheduler
+	audit           interfaces.AuditLogService
+	resourceCatalog interfaces.ResourceCatalog
+	wikiRepo        interfaces.WikiPageRepository
 }
 
 // NewKnowledgeBaseService creates a new knowledge base service
@@ -48,22 +80,40 @@ func NewKnowledgeBaseService(repo interfaces.KnowledgeBaseRepository,
 	ownership retriever.TenantStoreOwnership,
 	tenantRepo interfaces.TenantRepository,
 	fileSvc interfaces.FileService,
+	storageResolver interfaces.StorageBackendResolver,
 	graphEngine interfaces.RetrieveGraphRepository,
 	asynqClient interfaces.TaskEnqueuer,
+	taskInspector interfaces.TaskInspector,
+	taskPendingRepo interfaces.TaskPendingOpsRepository,
+	dsRepo interfaces.DataSourceRepository,
+	syncLogRepo interfaces.SyncLogRepository,
+	dsScheduler *datasource.Scheduler,
+	audit interfaces.AuditLogService,
+	resourceCatalog interfaces.ResourceCatalog,
+	wikiRepo interfaces.WikiPageRepository,
 ) interfaces.KnowledgeBaseService {
 	return &knowledgeBaseService{
-		repo:           repo,
-		kgRepo:         kgRepo,
-		chunkRepo:      chunkRepo,
-		shareRepo:      shareRepo,
-		kbShareService: kbShareService,
-		modelService:   modelService,
-		retrieveEngine: retrieveEngine,
-		ownership:      ownership,
-		tenantRepo:     tenantRepo,
-		fileSvc:        fileSvc,
-		graphEngine:    graphEngine,
-		asynqClient:    asynqClient,
+		repo:            repo,
+		kgRepo:          kgRepo,
+		chunkRepo:       chunkRepo,
+		shareRepo:       shareRepo,
+		kbShareService:  kbShareService,
+		modelService:    modelService,
+		retrieveEngine:  retrieveEngine,
+		ownership:       ownership,
+		tenantRepo:      tenantRepo,
+		fileSvc:         fileSvc,
+		storageResolver: storageResolver,
+		graphEngine:     graphEngine,
+		asynqClient:     asynqClient,
+		taskInspector:   taskInspector,
+		taskPendingRepo: taskPendingRepo,
+		dsRepo:          dsRepo,
+		syncLogRepo:     syncLogRepo,
+		dsScheduler:     dsScheduler,
+		audit:           audit,
+		resourceCatalog: resourceCatalog,
+		wikiRepo:        wikiRepo,
 	}
 }
 
@@ -105,6 +155,10 @@ func (s *knowledgeBaseService) CreateKnowledgeBase(ctx context.Context,
 		kb.CreatorID = uid
 	}
 	kb.EnsureDefaults()
+	applyTenantDefaultStorageProvider(ctx, kb)
+	if err := s.applyAndValidateStorageBackend(ctx, kb); err != nil {
+		return nil, err
+	}
 
 	// Fold empty-string vector_store_id into nil so this path and the
 	// retrieve-engine factory's pre-condition share a single representation.
@@ -122,6 +176,21 @@ func (s *knowledgeBaseService) CreateKnowledgeBase(ctx context.Context,
 		}
 	}
 
+	// The image settings have to survive the same check the settings panel
+	// makes: a pipeline whose every action switch is off would process images
+	// by ignoring them.
+	if err := s.validateImagePipelineConfig(ctx, kb); err != nil {
+		return nil, err
+	}
+
+	if kb.QuestionGenerationConfig != nil {
+		id, err := ValidateQuestionGenerationModel(ctx, s.modelService, kb.QuestionGenerationConfig.ModelID)
+		if err != nil {
+			return nil, err
+		}
+		kb.QuestionGenerationConfig.ModelID = id
+	}
+
 	logger.Infof(ctx, "Creating knowledge base, ID: %s, tenant ID: %d, name: %s", kb.ID, kb.TenantID, kb.Name)
 
 	if err := s.repo.CreateKnowledgeBase(ctx, kb); err != nil {
@@ -131,9 +200,65 @@ func (s *knowledgeBaseService) CreateKnowledgeBase(ctx context.Context,
 		})
 		return nil, err
 	}
+	recordKBActivity(ctx, s.audit, kb.TenantID, kb.ID, types.AuditActionKBCreated,
+		"knowledge_base", kb.ID, types.AuditOutcomeSuccess, map[string]any{
+			"name": kb.Name, "type": kb.Type,
+		})
 
 	logger.Infof(ctx, "Knowledge base created successfully, ID: %s, name: %s", kb.ID, kb.Name)
 	return kb, nil
+}
+
+func (s *knowledgeBaseService) applyAndValidateStorageBackend(ctx context.Context, kb *types.KnowledgeBase) error {
+	if s.storageResolver == nil || kb == nil {
+		return nil
+	}
+	tenant, _ := types.TenantInfoFromContext(ctx)
+	if tenant == nil {
+		return apperrors.NewBadRequestError("workspace context missing")
+	}
+	id := ""
+	if kb.StorageBackendID != nil {
+		id = strings.TrimSpace(*kb.StorageBackendID)
+	}
+	provider := kb.GetStorageProvider()
+	// A newly created KB without an explicit instance follows the concrete
+	// tenant default. The legacy provider is only a fallback for workspaces
+	// that have not been migrated yet.
+	if id == "" && tenant.DefaultStorageBackendID != nil && strings.TrimSpace(*tenant.DefaultStorageBackendID) != "" {
+		provider = ""
+	}
+	backend, err := s.storageResolver.ResolveBackend(ctx, tenant, id, provider)
+	if err != nil {
+		return apperrors.NewBadRequestError("storage backend is unavailable").WithDetails(err.Error())
+	}
+	if backend == nil {
+		return nil
+	}
+	kb.StorageBackendID = &backend.ID
+	kb.SetStorageProvider(backend.Provider)
+	return nil
+}
+
+// applyTenantDefaultStorageProvider fills an empty KB storage provider from the
+// tenant's global default (Settings → Storage engine). Frontend should send the
+// same value; this keeps API clients and legacy UIs consistent.
+func applyTenantDefaultStorageProvider(ctx context.Context, kb *types.KnowledgeBase) {
+	if kb == nil || strings.TrimSpace(kb.GetStorageProvider()) != "" {
+		return
+	}
+	tenant, _ := ctx.Value(types.TenantInfoContextKey).(*types.Tenant)
+	provider := ""
+	if tenant != nil && tenant.StorageEngineConfig != nil {
+		provider = strings.ToLower(strings.TrimSpace(tenant.StorageEngineConfig.DefaultProvider))
+	}
+	if provider == "" || !storageallowlist.IsAllowed(provider) {
+		provider = storageallowlist.FirstAllowed()
+	}
+	if provider == "" {
+		return
+	}
+	kb.SetStorageProvider(provider)
 }
 
 // validateVectorStoreBinding routes through retriever.VerifyBinding so the
@@ -174,14 +299,20 @@ func (s *knowledgeBaseService) validateVectorStoreBinding(
 			"reason":    "cross-tenant or unknown store",
 		}, "[kb.create] vector store not owned by tenant")
 		return apperrors.NewVectorStoreBindingInvalidError("vector store not found")
-	case errors.Is(err, retriever.ErrVectorStoreNotFound):
+	case errors.Is(err, retriever.ErrVectorStoreNotFound),
+		errors.Is(err, retriever.ErrVectorStoreUnavailable):
 		logger.WarnWithFields(ctx, logger.Fields{
 			"tenant_id": tenantID,
 			"store_id":  sanitized,
-			"reason":    "store registered in DB but missing in registry",
+			"reason":    "store recorded in DB but no engine could be resolved",
 		}, "[kb.create] vector store currently unavailable")
 		return apperrors.NewVectorStoreUnavailableError(
 			"vector store is currently unavailable; check its connection configuration")
+	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
+		// The caller went away or ran out of time while the binding was being
+		// verified, which can now include rebuilding the store's engine. That
+		// is not a server fault, so it must not be logged and answered as one.
+		return err
 	default:
 		logger.ErrorWithFields(ctx, err, map[string]interface{}{
 			"tenant_id": tenantID,
@@ -374,6 +505,74 @@ func (s *knowledgeBaseService) FillKnowledgeBaseCounts(ctx context.Context, kb *
 	return nil
 }
 
+// resolveUpdatedVLMConfig builds the VLM config an update request asks for.
+// Only the model-managed fields are taken from the request: the legacy
+// ModelName/BaseURL/APIKey/InterfaceType fields make the VLM client call
+// BaseURL directly, bypassing model management and its SSRF checks, so they
+// are never written from the request. A referenced model must exist and be a
+// VLM model.
+//
+// Stored legacy fields keep VLMConfig.IsEnabled() true on their own, so they
+// are cleared when the request enables a managed model, or when it disables
+// VLM without echoing back the stored model_name and base_url (the shape a
+// GET-then-PUT round trip sends). Request legacy fields are only compared.
+//
+// Only a pure legacy KB (no stored ModelID) keeps its legacy endpoint on an
+// echo or on enabled=true without a model_id. A config that carries a managed
+// ModelID next to legacy fields (CreateKnowledgeBase stores the request as
+// is) is treated as managed: clearing ModelID while keeping the legacy
+// fields would silently move image calls to the stored BaseURL.
+func (s *knowledgeBaseService) resolveUpdatedVLMConfig(
+	ctx context.Context, current, requested types.VLMConfig,
+) (types.VLMConfig, error) {
+	next := current
+	next.Enabled = requested.Enabled
+	next.ModelID = strings.TrimSpace(requested.ModelID)
+	next.DescriptionLanguage = strings.TrimSpace(requested.DescriptionLanguage)
+	next.CustomInstructions = strings.TrimSpace(requested.CustomInstructions)
+	if err := types.ValidateKnowledgeBasePromptInstructions(&types.KnowledgeBase{VLMConfig: next}); err != nil {
+		return types.VLMConfig{}, apperrors.NewBadRequestError("vlm_config: " + err.Error())
+	}
+	pureLegacy := current.ModelID == "" && current.ModelName != "" && current.BaseURL != ""
+	if !next.Enabled {
+		next.ModelID = ""
+		legacyEcho := pureLegacy &&
+			requested.ModelName == current.ModelName && requested.BaseURL == current.BaseURL
+		if !legacyEcho {
+			clearLegacyVLMFields(&next)
+		}
+		return next, nil
+	}
+	if next.ModelID == "" {
+		if !pureLegacy {
+			return types.VLMConfig{}, apperrors.NewBadRequestError(
+				"vlm_config.model_id is required when enabled")
+		}
+		return next, nil
+	}
+	model, err := s.modelService.GetModelByID(ctx, next.ModelID)
+	if errors.Is(err, ErrModelNotFound) {
+		return types.VLMConfig{}, apperrors.NewBadRequestError("vlm_config.model_id: model not found")
+	}
+	if err != nil {
+		return types.VLMConfig{}, fmt.Errorf("get vlm model %s: %w", next.ModelID, err)
+	}
+	if !model.SupportsType(types.ModelTypeVLLM) {
+		return types.VLMConfig{}, apperrors.NewBadRequestError(
+			fmt.Sprintf("vlm_config.model_id: model type is %s, want %s", model.Type, types.ModelTypeVLLM))
+	}
+	clearLegacyVLMFields(&next)
+	return next, nil
+}
+
+// clearLegacyVLMFields drops the pre-model-management inline VLM endpoint.
+func clearLegacyVLMFields(cfg *types.VLMConfig) {
+	cfg.ModelName = ""
+	cfg.BaseURL = ""
+	cfg.APIKey = ""
+	cfg.InterfaceType = ""
+}
+
 // UpdateKnowledgeBase updates a knowledge base's mutable properties.
 //
 // IMPORTANT — vector_store_id immutability contract:
@@ -396,6 +595,7 @@ func (s *knowledgeBaseService) UpdateKnowledgeBase(ctx context.Context,
 	name string,
 	description string,
 	config *types.KnowledgeBaseConfig,
+	vlmConfig *types.VLMConfig,
 ) (*types.KnowledgeBase, error) {
 	if id == "" {
 		logger.Error(ctx, "Knowledge base ID is empty")
@@ -413,17 +613,50 @@ func (s *knowledgeBaseService) UpdateKnowledgeBase(ctx context.Context,
 		return nil, err
 	}
 
+	changedFields := make([]string, 0, 3)
+	profileWasEnabled := kb.ProfileConfig.IsEnabled()
+	if kb.Name != name {
+		changedFields = append(changedFields, "name")
+	}
+	if kb.Description != description {
+		changedFields = append(changedFields, "description")
+	}
+	if config != nil {
+		changedFields = append(changedFields, "config")
+	}
+
 	// Update the knowledge base properties
 	kb.Name = name
 	kb.Description = description
 	if config != nil {
 		kb.ChunkingConfig = config.ChunkingConfig
-		kb.ImageProcessingConfig = config.ImageProcessingConfig
+		// Replaced only when the request carried one, so a caller that does not
+		// know about the image settings cannot wipe them.
+		if config.ImageProcessingConfig != nil {
+			kb.ImageProcessingConfig = *config.ImageProcessingConfig
+			// Same rule as on create: the update lands only if the pipeline the
+			// request names can actually run what it declares.
+			if err := s.validateImagePipelineConfig(ctx, kb); err != nil {
+				return nil, err
+			}
+		}
 		if config.FAQConfig != nil {
 			kb.FAQConfig = config.FAQConfig
 		}
 		if config.WikiConfig != nil {
 			kb.WikiConfig = config.WikiConfig
+		}
+		if config.AutoTagConfig != nil {
+			config.AutoTagConfig.Normalize()
+			kb.AutoTagConfig = config.AutoTagConfig
+		}
+		if config.ProfileConfig != nil {
+			profileWasEnabled = kb.ProfileConfig.IsEnabled()
+			kb.ProfileConfig = config.ProfileConfig
+		}
+		if config.ExtractConfig != nil {
+			kb.ExtractConfig = config.ExtractConfig
+			changedFields = append(changedFields, "extract_config")
 		}
 		// Update indexing strategy — syncs to ExtractConfig for backward compat
 		if config.IndexingStrategy != nil {
@@ -443,6 +676,66 @@ func (s *knowledgeBaseService) UpdateKnowledgeBase(ctx context.Context,
 				kb.ExtractConfig = &types.ExtractConfig{Enabled: true}
 			}
 		}
+		if config.EmbeddingModelID != nil {
+			next := strings.TrimSpace(*config.EmbeddingModelID)
+			if next != kb.EmbeddingModelID {
+				if err := s.rejectEmbeddingModelChange(ctx, kb, next); err != nil {
+					return nil, err
+				}
+				changedFields = append(changedFields, "embedding_model_id")
+				kb.EmbeddingModelID = next
+			}
+		}
+		if config.SummaryModelID != nil {
+			next := strings.TrimSpace(*config.SummaryModelID)
+			if err := s.requireModelType(ctx, next, types.ModelTypeKnowledgeQA, "summary_model_id"); err != nil {
+				return nil, err
+			}
+			if kb.SummaryModelID != next {
+				changedFields = append(changedFields, "summary_model_id")
+			}
+			kb.SummaryModelID = next
+		}
+		if config.StorageBackendID != nil {
+			changed, err := s.updateStorageBackend(ctx, kb, *config.StorageBackendID)
+			if err != nil {
+				return nil, err
+			}
+			if changed {
+				changedFields = append(changedFields, "storage_backend_id")
+			}
+		}
+		if config.ASRConfig != nil {
+			if config.ASRConfig.Enabled {
+				modelID := strings.TrimSpace(config.ASRConfig.ModelID)
+				if err := s.requireModelType(ctx, modelID, types.ModelTypeASR, "asr_model_id"); err != nil {
+					return nil, err
+				}
+			}
+			kb.ASRConfig = *config.ASRConfig
+			changedFields = append(changedFields, "asr_config")
+		}
+		if config.QuestionGenerationConfig != nil {
+			next := *config.QuestionGenerationConfig
+			next.ModelID, err = ValidateQuestionGenerationModel(ctx, s.modelService, next.ModelID)
+			if err != nil {
+				return nil, err
+			}
+			kb.QuestionGenerationConfig = &next
+			changedFields = append(changedFields, "question_generation_config")
+		}
+	}
+	// Apply multimodal (vision) config only when the caller provided it,
+	// mirroring the nil-means-no-change semantics used above.
+	if vlmConfig != nil {
+		next, err := s.resolveUpdatedVLMConfig(ctx, kb.VLMConfig, *vlmConfig)
+		if err != nil {
+			return nil, err
+		}
+		if kb.VLMConfig != next {
+			changedFields = append(changedFields, "vlm_config")
+		}
+		kb.VLMConfig = next
 	}
 	kb.UpdatedAt = time.Now()
 	kb.EnsureDefaults()
@@ -454,9 +747,93 @@ func (s *knowledgeBaseService) UpdateKnowledgeBase(ctx context.Context,
 		})
 		return nil, err
 	}
+	recordKBActivity(ctx, s.audit, kb.TenantID, kb.ID, types.AuditActionKBUpdated,
+		"knowledge_base", kb.ID, types.AuditOutcomeSuccess, map[string]any{
+			"name": kb.Name, "changed_fields": changedFields,
+		})
+	// Turning automatic description generation on should produce a
+	// description now, not after the next upload.
+	if !profileWasEnabled && kb.ProfileConfig.IsEnabled() {
+		_ = requestKnowledgeBaseProfileRefresh(ctx, s.asynqClient, kb, false)
+	}
 
 	logger.Infof(ctx, "Knowledge base updated successfully, ID: %s, name: %s", kb.ID, kb.Name)
 	return kb, nil
+}
+
+// updateStorageBackend preserves existing file locations. Echoing a binding is
+// a no-op, including for shared KBs whose storage belongs to another workspace.
+func (s *knowledgeBaseService) updateStorageBackend(
+	ctx context.Context, kb *types.KnowledgeBase, id string,
+) (bool, error) {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return false, apperrors.NewBadRequestError("storage_backend_id cannot be empty")
+	}
+	if kb.StorageBackendID != nil && strings.TrimSpace(*kb.StorageBackendID) == id {
+		return false, nil
+	}
+	if types.CallerFromContext(ctx).TenantID != kb.TenantID {
+		return false, apperrors.NewForbiddenError("只有知识库所属空间可以修改存储配置")
+	}
+	total, err := s.kgRepo.CountKnowledgeByKnowledgeBaseID(ctx, kb.TenantID, kb.ID)
+	if err != nil {
+		return false, fmt.Errorf("check files before changing storage backend: %w", err)
+	}
+	if total > 0 {
+		return false, apperrors.NewBadRequestError(
+			"Storage backend cannot be changed while the knowledge base contains files; migrate storage first")
+	}
+	next := *kb
+	next.StorageBackendID = &id
+	if err := s.applyAndValidateStorageBackend(ctx, &next); err != nil {
+		return false, err
+	}
+	kb.StorageBackendID = next.StorageBackendID
+	kb.StorageProviderConfig = next.StorageProviderConfig
+	return true, nil
+}
+
+func (s *knowledgeBaseService) rejectEmbeddingModelChange(
+	ctx context.Context, kb *types.KnowledgeBase, next string,
+) error {
+	if next == "" {
+		return apperrors.NewBadRequestError("embedding_model_id cannot be empty")
+	}
+	if err := s.requireModelType(ctx, next, types.ModelTypeEmbedding, "embedding_model_id"); err != nil {
+		return err
+	}
+	if kb.EmbeddingModelID == "" {
+		return nil
+	}
+	_, total, err := s.kgRepo.ListPagedKnowledgeByKnowledgeBaseID(ctx, kb.TenantID, kb.ID,
+		&types.Pagination{Page: 1, PageSize: 1}, types.KnowledgeListFilter{})
+	if err != nil {
+		return err
+	}
+	if total > 0 {
+		return apperrors.NewBadRequestError("知识库中已有文件，无法修改Embedding模型")
+	}
+	return nil
+}
+
+func (s *knowledgeBaseService) requireModelType(
+	ctx context.Context, id string, want types.ModelType, field string,
+) error {
+	if strings.TrimSpace(id) == "" {
+		return apperrors.NewBadRequestError(field + " cannot be empty")
+	}
+	if s.modelService == nil {
+		return apperrors.NewInternalServerError("model service is not configured")
+	}
+	model, err := s.modelService.GetModelByID(ctx, id)
+	if err != nil || model == nil {
+		return apperrors.NewBadRequestError(field + " does not match a model")
+	}
+	if model.Type != want {
+		return apperrors.NewBadRequestError(field + " must be a " + string(want) + " model")
+	}
+	return nil
 }
 
 // TogglePinKnowledgeBase toggles whether the calling user has pinned
@@ -605,9 +982,15 @@ func (s *knowledgeBaseService) DeleteKnowledgeBase(ctx context.Context, id strin
 		})
 		return err
 	}
-	var vectorStoreIDSnapshot *string
+	var (
+		vectorStoreIDSnapshot    *string
+		storageBackendIDSnapshot *string
+		storageProviderSnapshot  string
+	)
 	if kb != nil {
 		vectorStoreIDSnapshot = kb.VectorStoreID
+		storageBackendIDSnapshot = kb.StorageBackendID
+		storageProviderSnapshot = kb.GetStorageProvider()
 	}
 
 	// Step 1: Delete the knowledge base record first (mark as deleted)
@@ -619,18 +1002,54 @@ func (s *knowledgeBaseService) DeleteKnowledgeBase(ctx context.Context, id strin
 		})
 		return err
 	}
+	deletedName := ""
+	if kb != nil {
+		deletedName = kb.Name
+	}
+	recordKBActivity(ctx, s.audit, tenantID, id, types.AuditActionKBDeleted,
+		"knowledge_base", id, types.AuditOutcomeSuccess, map[string]any{"name": deletedName})
+
+	// Stop both ephemeral queue work and durable wiki operations that target
+	// the now-deleted KB. ProcessKBDelete repeats this with document IDs and
+	// performs one final scrub after heavy cleanup to close enqueue races.
+	//
+	// Run detached with a bounded timeout so a disconnecting API client cannot
+	// truncate this best-effort scrub mid-scan, matching ProcessKBDelete's
+	// cleanup semantics. The KB row is already soft-deleted, so the async
+	// delete task remains the durable backstop even if this pass is cut short.
+	kbCleanupCtx, cancelKBCleanup := context.WithTimeout(
+		context.WithoutCancel(ctx), kbTaskCleanupTimeout,
+	)
+	s.cleanupTasksForKnowledgeBase(kbCleanupCtx, id, nil, nil)
+	cancelKBCleanup()
 
 	// Step 1b: Remove all organization shares for this KB so org settings no longer show them
-	if delErr := s.shareRepo.DeleteByKnowledgeBaseID(ctx, id); delErr != nil {
-		logger.Warnf(ctx, "Failed to delete KB shares for knowledge base %s: %v", id, delErr)
+	if s.shareRepo != nil {
+		if delErr := s.shareRepo.DeleteByKnowledgeBaseID(ctx, id); delErr != nil {
+			logger.Warnf(ctx, "Failed to delete KB shares for knowledge base %s: %v", id, delErr)
+		}
+	}
+
+	// Step 1c: Stop and soft-delete all data sources bound to this KB so cron
+	// schedules and in-flight sync logs do not keep running against a deleted KB.
+	dataSourceIDs := s.deleteDataSourcesForKnowledgeBase(ctx, id)
+	if len(dataSourceIDs) > 0 {
+		dsCancelCtx, cancelDSCancel := context.WithTimeout(
+			context.WithoutCancel(ctx), kbTaskCleanupTimeout,
+		)
+		s.cancelTasksForKnowledgeBase(dsCancelCtx, id, nil, dataSourceIDs)
+		cancelDSCancel()
 	}
 
 	// Step 2: Enqueue async task for heavy cleanup operations
 	payload := types.KBDeletePayload{
 		TenantID:         tenantID,
 		KnowledgeBaseID:  id,
+		DataSourceIDs:    dataSourceIDs,
 		EffectiveEngines: tenantInfo.GetEffectiveEngines(),
-		VectorStoreID:    vectorStoreIDSnapshot, // snapshot taken before soft-delete
+		VectorStoreID:    vectorStoreIDSnapshot,    // snapshot taken before soft-delete
+		StorageBackendID: storageBackendIDSnapshot, // snapshot taken before soft-delete
+		StorageProvider:  storageProviderSnapshot,  // snapshot taken before soft-delete
 	}
 	langfuse.InjectTracing(ctx, &payload)
 
@@ -641,7 +1060,8 @@ func (s *knowledgeBaseService) DeleteKnowledgeBase(ctx context.Context, id strin
 		return nil
 	}
 
-	task := asynq.NewTask(types.TypeKBDelete, payloadBytes, asynq.Queue("low"), asynq.MaxRetry(3))
+	task := asynq.NewTask(types.TypeKBDelete, payloadBytes,
+		asynq.Queue(types.QueueMaintenance), asynq.MaxRetry(kbDeleteTaskMaxRetry), asynq.Timeout(2*time.Hour))
 	info, err := s.asynqClient.Enqueue(task)
 	if err != nil {
 		logger.Warnf(ctx, "Failed to enqueue KB delete task: %v", err)
@@ -656,18 +1076,61 @@ func (s *knowledgeBaseService) DeleteKnowledgeBase(ctx context.Context, id strin
 
 // ProcessKBDelete handles async knowledge base deletion task
 // This method performs heavy cleanup operations: deleting embeddings, chunks, files, and graph data
-func (s *knowledgeBaseService) ProcessKBDelete(ctx context.Context, t *asynq.Task) error {
+func (s *knowledgeBaseService) ProcessKBDelete(ctx context.Context, t *asynq.Task) (err error) {
 	var payload types.KBDeletePayload
-	if err := json.Unmarshal(t.Payload(), &payload); err != nil {
-		logger.Errorf(ctx, "Failed to unmarshal KB delete payload: %v", err)
-		return err
+	if unmarshalErr := json.Unmarshal(t.Payload(), &payload); unmarshalErr != nil {
+		logger.Errorf(ctx, "Failed to unmarshal KB delete payload: %v", unmarshalErr)
+		return unmarshalErr
 	}
 
 	tenantID := payload.TenantID
 	kbID := payload.KnowledgeBaseID
+	var knowledgeIDs []string
 
 	// Set tenant context for downstream services
 	ctx = context.WithValue(ctx, types.TenantIDContextKey, tenantID)
+	defer func() {
+		// Wiki rows are independent of the vector engine. Run this on every
+		// return path — including SkipRetry — with its own timeout so a slow
+		// Redis queue scan cannot starve the SQL deletes.
+		//
+		// The budget is kbWikiCleanupTimeout (not the shared 5s
+		// kbTaskCleanupTimeout): the wiki DELETEs are fast once unblocked,
+		// but in-flight wiki workers may hold row locks at delete time and a
+		// 5s budget was being exhausted while waiting on them, orphaning
+		// thousands of wiki rows after retries ran out (issue #4288).
+		wikiCtx, cancelWiki := context.WithTimeout(context.WithoutCancel(ctx), kbWikiCleanupTimeout)
+		wikiErr := s.cleanupWikiForKnowledgeBase(wikiCtx, tenantID, kbID)
+		cancelWiki()
+		if wikiErr != nil {
+			if retryCount, _ := asynq.GetRetryCount(ctx); retryCount >= kbDeleteTaskMaxRetry {
+				// Retries are exhausted; the returned error sends this task
+				// to the dead letter queue. Log at ERROR so the residual wiki
+				// rows are visible to operators instead of silently orphaned.
+				logger.Errorf(ctx,
+					"Wiki cleanup for KB %s failed on final retry (attempt %d): %v. "+
+						"Wiki pages/folders/revisions/issues may be orphaned — manual cleanup required.",
+					kbID, retryCount+1, wikiErr)
+			} else {
+				logger.Warnf(ctx, "Failed to clean wiki data for KB %s: %v", kbID, wikiErr)
+			}
+			// SkipRetry would otherwise drop the task while wiki orphans
+			// remain. Promote the wiki error so asynq retries; a later
+			// attempt that succeeds at wiki cleanup can still SkipRetry.
+			if err == nil || errors.Is(err, asynq.SkipRetry) {
+				err = wikiErr
+			}
+		} else if err == nil {
+			logger.Infof(ctx, "KB delete task completed successfully, knowledge base ID: %s", kbID)
+		}
+
+		// Workers may enqueue downstream work while the delete task performs
+		// heavy storage cleanup. A detached, bounded final scrub runs on every
+		// return path, including retryable failures and cancellation.
+		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), kbTaskCleanupTimeout)
+		defer cancel()
+		s.cleanupTasksForKnowledgeBase(cleanupCtx, kbID, knowledgeIDs, payload.DataSourceIDs)
+	}()
 
 	logger.Infof(ctx, "Processing KB delete task for knowledge base: %s", kbID)
 
@@ -681,14 +1144,18 @@ func (s *knowledgeBaseService) ProcessKBDelete(ctx context.Context, t *asynq.Tas
 		return err
 	}
 	logger.Infof(ctx, "Found %d knowledge entries to delete", len(knowledgeList))
+	knowledgeIDs = make([]string, 0, len(knowledgeList))
+	for _, knowledge := range knowledgeList {
+		knowledgeIDs = append(knowledgeIDs, knowledge.ID)
+	}
+
+	// Repeat the best-effort queue scrub with document IDs. Some batch tasks
+	// only carry knowledge_id(s), and active work from the first pass may have
+	// enqueued another downstream task before cancellation reached it.
+	s.cleanupTasksForKnowledgeBase(ctx, kbID, knowledgeIDs, payload.DataSourceIDs)
 
 	// Step 2: Delete all knowledge entries and their resources
 	if len(knowledgeList) > 0 {
-		knowledgeIDs := make([]string, 0, len(knowledgeList))
-		for _, knowledge := range knowledgeList {
-			knowledgeIDs = append(knowledgeIDs, knowledge.ID)
-		}
-
 		logger.Infof(ctx, "Deleting all knowledge entries and their resources")
 
 		// Delete embeddings from vector store.
@@ -713,7 +1180,11 @@ func (s *knowledgeBaseService) ProcessKBDelete(ctx context.Context, t *asynq.Tas
 			return asynq.SkipRetry
 		}
 		if err != nil {
-			logger.Warnf(ctx, "Failed to create retrieve engine: %v", err)
+			// Transient failures — store temporarily unavailable, request
+			// cancellation during resolution, or other retryable errors —
+			// must not fall through and report success while embeddings remain.
+			logger.Errorf(ctx, "KB delete task deferred: %v (tenant=%d, kb=%s)", err, payload.TenantID, payload.KnowledgeBaseID)
+			return err
 		} else {
 			// Group knowledge by embedding model and type
 			type groupKey struct {
@@ -738,40 +1209,42 @@ func (s *knowledgeBaseService) ProcessKBDelete(ctx context.Context, t *asynq.Tas
 			}
 		}
 
-		// Collect image URLs before chunks are deleted
+		// Collect image URLs and catalog bindings before physical deletion and
+		// chunk cleanup. Propagate transient DB errors so retries do not skip
+		// physical cleanup and orphan objects.
 		chunkImageInfos, imgErr := s.chunkRepo.ListImageInfoByKnowledgeIDs(ctx, tenantID, knowledgeIDs)
 		if imgErr != nil {
-			logger.Warnf(ctx, "Failed to collect image URLs for KB delete: %v", imgErr)
+			logger.Warnf(ctx, "Failed to collect image URLs for KB delete (will retry): %v", imgErr)
+			return fmt.Errorf("list chunk image info for KB delete: %w", imgErr)
 		}
-		var imageInfoStrs []string
-		for _, ci := range chunkImageInfos {
-			imageInfoStrs = append(imageInfoStrs, ci.ImageInfo)
+		fileTargets, collectErr := s.collectKBDeleteFileTargets(ctx, knowledgeList, chunkImageInfos)
+		if collectErr != nil {
+			logger.Warnf(ctx, "Failed to collect storage targets for KB delete (will retry): %v", collectErr)
+			return collectErr
 		}
-		imageURLs := collectImageURLs(ctx, imageInfoStrs)
+
+		// Delete physical files and extracted images on their bound storage
+		// backend(s) BEFORE removing chunks, knowledge rows, or tenant storage
+		// accounting so any transient storage error triggers an Asynq retry
+		// without permanently orphaning cloud objects or double-adjusting quota.
+		logger.Infof(ctx, "Deleting physical files and extracted images")
+		if fileErr := s.deleteKnowledgeBaseFiles(ctx, payload, fileTargets); fileErr != nil {
+			if retryCount, _ := asynq.GetRetryCount(ctx); retryCount >= kbDeleteTaskMaxRetry {
+				logger.Errorf(ctx,
+					"Physical file cleanup for KB %s failed on final retry (attempt %d): %v. "+
+						"Some objects may remain in storage — manual cleanup required.",
+					kbID, retryCount+1, fileErr)
+			} else {
+				logger.Warnf(ctx, "Failed to clean physical files for KB %s (will retry): %v", kbID, fileErr)
+			}
+			return fileErr
+		}
 
 		// Delete all chunks
 		logger.Infof(ctx, "Deleting all chunks in knowledge base")
 		for _, knowledgeID := range knowledgeIDs {
 			if err := s.chunkRepo.DeleteChunksByKnowledgeID(ctx, tenantID, knowledgeID); err != nil {
 				logger.Warnf(ctx, "Failed to delete chunks for knowledge %s: %v", knowledgeID, err)
-			}
-		}
-
-		// Delete physical files, extracted images, and adjust storage
-		logger.Infof(ctx, "Deleting physical files and extracted images")
-		storageAdjust := int64(0)
-		for _, knowledge := range knowledgeList {
-			if knowledge.FilePath != "" {
-				if err := s.fileSvc.DeleteFile(ctx, knowledge.FilePath); err != nil {
-					logger.Warnf(ctx, "Failed to delete file %s: %v", knowledge.FilePath, err)
-				}
-			}
-			storageAdjust -= knowledge.StorageSize
-		}
-		deleteExtractedImages(ctx, s.fileSvc, imageURLs)
-		if storageAdjust != 0 {
-			if err := s.tenantRepo.AdjustStorageUsed(ctx, tenantID, storageAdjust); err != nil {
-				logger.Warnf(ctx, "Failed to adjust tenant storage: %v", err)
 			}
 		}
 
@@ -798,10 +1271,135 @@ func (s *knowledgeBaseService) ProcessKBDelete(ctx context.Context, t *asynq.Tas
 			})
 			return err
 		}
+
+		// Adjust tenant storage after DB rows are removed so retries never
+		// subtract the same documents twice.
+		storageAdjust := int64(0)
+		for _, knowledge := range knowledgeList {
+			storageAdjust -= knowledge.StorageSize
+		}
+		if storageAdjust != 0 && s.tenantRepo != nil {
+			if err := s.tenantRepo.AdjustStorageUsed(ctx, tenantID, storageAdjust); err != nil {
+				logger.Warnf(ctx, "Failed to adjust tenant storage: %v", err)
+			}
+		}
 	}
 
-	logger.Infof(ctx, "KB delete task completed successfully, knowledge base ID: %s", kbID)
+	logger.Infof(ctx, "KB resource cleanup finished, knowledge base ID: %s", kbID)
 	return nil
+}
+
+// cleanupWikiForKnowledgeBase removes wiki pages, folders, revisions, and
+// issues for a deleted knowledge base. Pages, folders, and issues are
+// soft-deleted (they carry DeletedAt); revisions are hard-deleted (no
+// deleted_at column — they are immutable snapshots).
+//
+// nil-safe for tests that construct knowledgeBaseService without wikiRepo.
+// Failures are returned so the KB delete task can retry; the caller logs.
+func (s *knowledgeBaseService) cleanupWikiForKnowledgeBase(
+	ctx context.Context, tenantID uint64, kbID string,
+) error {
+	if s.wikiRepo == nil || kbID == "" {
+		return nil
+	}
+	logger.Infof(ctx, "Cleaning up wiki data for knowledge base")
+	var errs error
+	if err := s.wikiRepo.DeleteByKnowledgeBaseID(ctx, tenantID, kbID); err != nil {
+		logger.Warnf(ctx, "Failed to delete wiki pages for KB %s: %v", kbID, err)
+		errs = errors.Join(errs, err)
+	}
+	if err := s.wikiRepo.DeleteFoldersByKnowledgeBaseID(ctx, tenantID, kbID); err != nil {
+		logger.Warnf(ctx, "Failed to delete wiki folders for KB %s: %v", kbID, err)
+		errs = errors.Join(errs, err)
+	}
+	if err := s.wikiRepo.DeleteRevisionsByKnowledgeBaseID(ctx, tenantID, kbID); err != nil {
+		logger.Warnf(ctx, "Failed to delete wiki revisions for KB %s: %v", kbID, err)
+		errs = errors.Join(errs, err)
+	}
+	if err := s.wikiRepo.DeleteIssuesByKnowledgeBaseID(ctx, tenantID, kbID); err != nil {
+		logger.Warnf(ctx, "Failed to delete wiki issues for KB %s: %v", kbID, err)
+		errs = errors.Join(errs, err)
+	}
+	return errs
+}
+
+// cancelTasksForKnowledgeBase removes queue work for a deleted KB when the
+// configured task backend supports knowledge-base-wide inspection. Queue
+// cleanup is an optimization: the soft-deleted database row remains the
+// durable source of truth, so backend failures must not fail KB deletion.
+func (s *knowledgeBaseService) cancelTasksForKnowledgeBase(
+	ctx context.Context,
+	kbID string,
+	knowledgeIDs []string,
+	dataSourceIDs []string,
+) {
+	canceller, ok := s.taskInspector.(interfaces.KnowledgeBaseTaskCanceller)
+	if !ok || kbID == "" {
+		return
+	}
+	if _, _, err := canceller.CancelTasksForKnowledgeBase(ctx, kbID, knowledgeIDs, dataSourceIDs); err != nil {
+		logger.Warnf(ctx, "Failed to cancel queued tasks for deleted KB %s: %v", kbID, err)
+	}
+}
+
+// cleanupTasksForKnowledgeBase removes both asynq records and durable wiki
+// operations. The latter must be cleared as well or startup recovery can
+// recreate Redis triggers for a KB that no longer exists.
+func (s *knowledgeBaseService) cleanupTasksForKnowledgeBase(
+	ctx context.Context,
+	kbID string,
+	knowledgeIDs []string,
+	dataSourceIDs []string,
+) {
+	if kbID == "" {
+		return
+	}
+	cleaner, ok := s.taskPendingRepo.(interfaces.TaskPendingOpsScopeCleaner)
+	if ok {
+		// Clear durable work before scanning Redis. A large or degraded queue
+		// must not consume the caller's entire deadline and starve the database
+		// fence that prevents startup recovery from reviving this KB.
+		if err := cleaner.DeleteByScope(ctx, types.TaskScopeKnowledgeBase, kbID); err != nil {
+			logger.Warnf(ctx, "Failed to clear durable tasks for deleted KB %s: %v", kbID, err)
+		}
+	}
+	s.cancelTasksForKnowledgeBase(ctx, kbID, knowledgeIDs, dataSourceIDs)
+}
+
+// deleteDataSourcesForKnowledgeBase mirrors DataSourceService.DeleteDataSource for
+// every data source attached to the KB. Errors on individual sources are logged
+// but do not fail KB deletion — the KB record is already soft-deleted.
+func (s *knowledgeBaseService) deleteDataSourcesForKnowledgeBase(ctx context.Context, kbID string) []string {
+	if s.dsRepo == nil {
+		return nil
+	}
+
+	dataSources, err := s.dsRepo.FindByKnowledgeBase(ctx, kbID)
+	if err != nil {
+		logger.Warnf(ctx, "Failed to list data sources for deleted KB %s: %v", kbID, err)
+		return nil
+	}
+	dataSourceIDs := make([]string, 0, len(dataSources))
+	for _, ds := range dataSources {
+		if ds == nil || ds.ID == "" {
+			continue
+		}
+		dataSourceIDs = append(dataSourceIDs, ds.ID)
+		if err := s.dsRepo.Delete(ctx, ds.ID); err != nil {
+			logger.Warnf(ctx, "Failed to delete data source %s for KB %s: %v", ds.ID, kbID, err)
+			continue
+		}
+		if s.dsScheduler != nil {
+			s.dsScheduler.Remove(ds.ID)
+		}
+		if s.syncLogRepo != nil {
+			if err := s.syncLogRepo.CancelPendingByDataSource(ctx, ds.ID); err != nil {
+				logger.Warnf(ctx, "Failed to cancel pending sync logs for ds=%s (kb=%s): %v", ds.ID, kbID, err)
+			}
+		}
+		logger.Infof(ctx, "Data source deleted with knowledge base: ds=%s kb=%s", ds.ID, kbID)
+	}
+	return dataSourceIDs
 }
 
 // SetEmbeddingModel sets the embedding model for a knowledge base
@@ -853,65 +1451,72 @@ func (s *knowledgeBaseService) SetEmbeddingModel(ctx context.Context, id string,
 // CopyKnowledgeBase copies a knowledge base to a new knowledge base (shallow copy).
 // Source and target must belong to the tenant in context; cross-tenant access is rejected.
 //
-// Defensive checks:
-//
-//   - When dstKB != "" (clone into an existing target), the source's
-//     EmbeddingModelID and VectorStoreID must match the target's. Mismatched
-//     embedding models would silently mix incompatible vector spaces;
-//     mismatched vector stores would require copying physical vector data
-//     between stores, which is not yet supported.
-//   - When dstKB == "" (create a new target), VectorStoreID is copied from
-//     the source so the new KB shares the same physical vector index. GORM
-//     `<-:create` allows INSERT, so the new row is well-formed.
-//
-// The handler's CopyKnowledgeBase endpoint runs the same checks synchronously
-// before enqueueing the async clone task, so the 400 errors here are
-// defense-in-depth for the worker entry point.
+// The transfer grant fixes both resource IDs and whether a new destination
+// may be created. Existing targets must be compatible with the source. A
+// worker retry reloads the reserved target instead of creating another KB.
 func (s *knowledgeBaseService) CopyKnowledgeBase(ctx context.Context,
 	srcKB string, dstKB string,
 ) (*types.KnowledgeBase, *types.KnowledgeBase, error) {
-	tenantID := types.MustTenantIDFromContext(ctx)
-	// Load source KB with tenant scope to prevent cross-tenant cloning
-	sourceKB, err := s.repo.GetKnowledgeBaseByIDAndTenant(ctx, srcKB, tenantID)
+	destinationID, create, creatorID, err := access.CloneDestination(ctx, srcKB)
 	if err != nil {
-		logger.Errorf(ctx, "Get source knowledge base failed: %v", err)
 		return nil, nil, err
 	}
+	if dstKB != "" && dstKB != destinationID {
+		return nil, nil, access.ErrForbidden
+	}
+	tenantID := types.MustTenantIDFromContext(ctx)
+	sourceKB, err := s.repo.GetKnowledgeBaseByIDAndTenant(ctx, srcKB, tenantID)
+	if err != nil {
+		return nil, nil, err
+	}
+	if sourceKB == nil || sourceKB.ID != srcKB || sourceKB.TenantID != tenantID {
+		return nil, nil, access.ErrForbidden
+	}
+	sourceCopy := *sourceKB
+	sourceKB = &sourceCopy
 	sourceKB.EnsureDefaults()
-	var targetKB *types.KnowledgeBase
-	if dstKB != "" {
-		// Load target KB with tenant scope so we only clone into the caller's tenant
-		targetKB, err = s.repo.GetKnowledgeBaseByIDAndTenant(ctx, dstKB, tenantID)
-		if err != nil {
+	targetKB, err := s.repo.GetKnowledgeBaseByIDAndTenant(ctx, destinationID, tenantID)
+	if err != nil && (!create || !errors.Is(err, repository.ErrKnowledgeBaseNotFound)) {
+		return nil, nil, err
+	}
+	if targetKB != nil {
+		targetCopy := *targetKB
+		targetKB = &targetCopy
+		targetKB.EnsureDefaults()
+		if err := access.RequireKBTransfer(ctx, sourceKB, targetKB, access.KBTransferClone); err != nil {
 			return nil, nil, err
 		}
-
-		// Defense 1: embedding model must match. Mixing incompatible
-		// vector spaces would produce semantically broken search results.
-		if sourceKB.EmbeddingModelID != targetKB.EmbeddingModelID {
-			return nil, nil, apperrors.NewBadRequestError(
-				"source and target knowledge bases use different embedding models; " +
-					"clone into a target with the same embedding model")
-		}
-
-		// Defense 2: vector store binding must match. Cross-store cloning
-		// would require copying physical vector data between stores.
-		// (both nil → equal; both same UUID → equal; otherwise → rejected)
-		if !sourceKB.SharesStoreWith(targetKB) {
-			return nil, nil, apperrors.NewBadRequestError(
-				"source and target knowledge bases are bound to different vector stores; " +
-					"cross-store cloning is not yet supported")
+		tenant, _ := ctx.Value(types.TenantInfoContextKey).(*types.Tenant)
+		if err := access.ValidateKBTransferCompatibility(sourceKB,
+			targetKB,
+			access.KBTransferClone,
+			"",
+			tenant); err != nil {
+			return nil, nil, apperrors.NewBadRequestError(err.Error())
 		}
 	} else {
+		reserved := &types.KnowledgeBase{ID: destinationID, TenantID: tenantID}
+		if !create {
+			return nil, nil, access.ErrNotFound
+		}
+		if err := access.RequireKBTransfer(ctx, sourceKB, reserved, access.KBTransferClone); err != nil {
+			return nil, nil, err
+		}
 		var faqConfig *types.FAQConfig
 		if sourceKB.FAQConfig != nil {
 			cfg := *sourceKB.FAQConfig
 			faqConfig = &cfg
 		}
+		var profileConfig *types.KnowledgeBaseProfileConfig
+		if sourceKB.ProfileConfig != nil {
+			cfg := *sourceKB.ProfileConfig
+			profileConfig = &cfg
+		}
 		// Preserve VectorStoreID so the cloned KB lands on the same
 		// physical index. GORM `<-:create` permits the value at INSERT.
 		targetKB = &types.KnowledgeBase{
-			ID:                    uuid.New().String(),
+			ID:                    destinationID,
+			CreatorID:             creatorID,
 			Name:                  sourceKB.Name,
 			Type:                  sourceKB.Type,
 			Description:           sourceKB.Description,
@@ -922,8 +1527,10 @@ func (s *knowledgeBaseService) CopyKnowledgeBase(ctx context.Context,
 			SummaryModelID:        sourceKB.SummaryModelID,
 			VLMConfig:             sourceKB.VLMConfig,
 			StorageProviderConfig: sourceKB.StorageProviderConfig,
+			StorageBackendID:      sourceKB.StorageBackendID,
 			StorageConfig:         sourceKB.StorageConfig,
 			FAQConfig:             faqConfig,
+			ProfileConfig:         profileConfig,
 			VectorStoreID:         sourceKB.VectorStoreID,
 		}
 		// The clone is owned by the caller, not the original creator —
@@ -939,4 +1546,155 @@ func (s *knowledgeBaseService) CopyKnowledgeBase(ctx context.Context,
 		}
 	}
 	return sourceKB, targetKB, nil
+}
+
+// DuplicateKnowledgeBase creates a new KB from the source KB's settings only.
+// Runtime/content state is deliberately reset so this path never copies
+// knowledge entries, chunks, FAQ content, wiki pages, indexes, shares or pins.
+func (s *knowledgeBaseService) DuplicateKnowledgeBase(
+	ctx context.Context,
+	srcKB string,
+) (*types.KnowledgeBase, error) {
+	srcKB = strings.TrimSpace(srcKB)
+	if srcKB == "" {
+		return nil, apperrors.NewBadRequestError("source knowledge base ID cannot be empty")
+	}
+
+	tenantID := types.MustTenantIDFromContext(ctx)
+	sourceKB, err := s.repo.GetKnowledgeBaseByIDAndTenant(ctx, srcKB, tenantID)
+	if err != nil {
+		logger.Errorf(ctx, "Get source knowledge base failed: %v", err)
+		return nil, err
+	}
+	sourceKB.EnsureDefaults()
+
+	targetKB, err := cloneKnowledgeBaseConfiguration(sourceKB)
+	if err != nil {
+		return nil, err
+	}
+	// A duplicate copies settings, not content. The generated description is
+	// derived from the source's documents, so carrying it over would describe
+	// documents the copy does not have; ProfileConfig is kept so the copy
+	// produces its own once documents arrive.
+	targetKB.GeneratedProfile = nil
+	targetKB.ID = uuid.New().String()
+	targetKB.TenantID = tenantID
+	targetKB.Name = s.buildDuplicateKnowledgeBaseName(ctx, tenantID, sourceKB.Name)
+	targetKB.CreatorID = ""
+	if uid, ok := types.UserIDFromContext(ctx); ok && !types.IsSyntheticUserID(uid) {
+		targetKB.CreatorID = uid
+	}
+	now := time.Now()
+	targetKB.CreatedAt = now
+	targetKB.UpdatedAt = now
+	targetKB.DeletedAt.Valid = false
+	targetKB.DeletedAt.Time = time.Time{}
+	targetKB.IsTemporary = false
+	targetKB.IsPinned = false
+	targetKB.PinnedAt = nil
+	targetKB.KnowledgeCount = 0
+	targetKB.ChunkCount = 0
+	targetKB.IsProcessing = false
+	targetKB.ProcessingCount = 0
+	targetKB.ShareCount = 0
+	targetKB.CreatorName = ""
+	targetKB.EnsureDefaults()
+	targetKB.Normalize()
+
+	if targetKB.HasVectorStore() {
+		if err := s.validateVectorStoreBinding(ctx, tenantID, *targetKB.VectorStoreID); err != nil {
+			return nil, err
+		}
+	}
+
+	if err := s.repo.CreateKnowledgeBase(ctx, targetKB); err != nil {
+		return nil, err
+	}
+	recordKBActivity(ctx, s.audit, tenantID, targetKB.ID, types.AuditActionKBDuplicated,
+		"knowledge_base", targetKB.ID, types.AuditOutcomeSuccess, map[string]any{
+			"source_kb_id": sourceKB.ID, "name": targetKB.Name,
+		})
+	return targetKB, nil
+}
+
+func duplicateKBCopySuffix(locale string) string {
+	locale = strings.ToLower(locale)
+	switch {
+	case strings.HasPrefix(locale, "zh"):
+		return " 副本"
+	case strings.HasPrefix(locale, "ko"):
+		return " 사본"
+	case strings.HasPrefix(locale, "ru"):
+		return " копия"
+	default:
+		return " Copy"
+	}
+}
+
+func duplicateKBDefaultName(locale string) string {
+	locale = strings.ToLower(locale)
+	switch {
+	case strings.HasPrefix(locale, "zh"):
+		return "知识库"
+	case strings.HasPrefix(locale, "ko"):
+		return "지식베이스"
+	case strings.HasPrefix(locale, "ru"):
+		return "База знаний"
+	default:
+		return "Knowledge Base"
+	}
+}
+
+func (s *knowledgeBaseService) buildDuplicateKnowledgeBaseName(
+	ctx context.Context,
+	tenantID uint64,
+	sourceName string,
+) string {
+	locale := types.LanguageFromContextOrDefault(ctx)
+	suffix := duplicateKBCopySuffix(locale)
+
+	baseName := strings.TrimSpace(sourceName)
+	if baseName == "" {
+		baseName = duplicateKBDefaultName(locale)
+	}
+
+	kbs, err := s.repo.ListKnowledgeBasesByTenantID(ctx, tenantID)
+	if err != nil {
+		logger.Warnf(ctx, "List tenant knowledge bases failed while building duplicate name: %v", err)
+		return baseName + suffix
+	}
+
+	existing := make(map[string]struct{}, len(kbs))
+	for _, kb := range kbs {
+		if kb == nil {
+			continue
+		}
+		existing[kb.Name] = struct{}{}
+	}
+
+	candidate := baseName + suffix
+	if _, ok := existing[candidate]; !ok {
+		return candidate
+	}
+	for i := 2; ; i++ {
+		candidate = fmt.Sprintf("%s%s %d", baseName, suffix, i)
+		if _, ok := existing[candidate]; !ok {
+			return candidate
+		}
+	}
+}
+
+func cloneKnowledgeBaseConfiguration(sourceKB *types.KnowledgeBase) (*types.KnowledgeBase, error) {
+	if sourceKB == nil {
+		return nil, apperrors.NewBadRequestError("source knowledge base cannot be empty")
+	}
+	data, err := json.Marshal(sourceKB)
+	if err != nil {
+		return nil, err
+	}
+	var targetKB types.KnowledgeBase
+	if err := json.Unmarshal(data, &targetKB); err != nil {
+		return nil, err
+	}
+	return &targetKB, nil
 }

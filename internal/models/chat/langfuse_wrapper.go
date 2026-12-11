@@ -2,6 +2,8 @@ package chat
 
 import (
 	"context"
+	"fmt"
+	"strings"
 	"time"
 
 	"github.com/Tencent/WeKnora/internal/tracing/langfuse"
@@ -25,16 +27,13 @@ func (l *langfuseChat) Chat(ctx context.Context, messages []Message, opts *ChatO
 		return l.inner.Chat(ctx, messages, opts)
 	}
 
+	purpose, prefixFingerprint := types.LLMCallMetadataFromContext(ctx)
 	genCtx, gen := mgr.StartGeneration(ctx, langfuse.GenerationOptions{
 		Name:            "chat.completion",
 		Model:           l.inner.GetModelName(),
 		Input:           buildLangfuseMessages(messages),
 		ModelParameters: buildLangfuseModelParams(opts),
-		Metadata: map[string]interface{}{
-			"model_id":  l.inner.GetModelID(),
-			"streaming": false,
-			"has_tools": opts != nil && len(opts.Tools) > 0,
-		},
+		Metadata:        buildLangfuseChatMetadata(l.inner.GetModelID(), purpose, prefixFingerprint, false, opts),
 	})
 
 	resp, err := l.inner.Chat(genCtx, messages, opts)
@@ -43,11 +42,9 @@ func (l *langfuseChat) Chat(ctx context.Context, messages []Message, opts *ChatO
 	var output interface{}
 	if resp != nil {
 		usage = convertUsage(&resp.Usage)
-		output = map[string]interface{}{
-			"content":       resp.Content,
-			"tool_calls":    resp.ToolCalls,
-			"finish_reason": resp.FinishReason,
-		}
+		output = buildLangfuseGenerationOutput(
+			resp.Content, resp.ReasoningContent, resp.FinishReason, resp.ToolCalls,
+		)
 	}
 	gen.Finish(output, usage, err)
 	return resp, err
@@ -59,16 +56,13 @@ func (l *langfuseChat) ChatStream(ctx context.Context, messages []Message, opts 
 		return l.inner.ChatStream(ctx, messages, opts)
 	}
 
+	purpose, prefixFingerprint := types.LLMCallMetadataFromContext(ctx)
 	genCtx, gen := mgr.StartGeneration(ctx, langfuse.GenerationOptions{
 		Name:            "chat.completion.stream",
 		Model:           l.inner.GetModelName(),
 		Input:           buildLangfuseMessages(messages),
 		ModelParameters: buildLangfuseModelParams(opts),
-		Metadata: map[string]interface{}{
-			"model_id":  l.inner.GetModelID(),
-			"streaming": true,
-			"has_tools": opts != nil && len(opts.Tools) > 0,
-		},
+		Metadata:        buildLangfuseChatMetadata(l.inner.GetModelID(), purpose, prefixFingerprint, true, opts),
 	})
 
 	ch, err := l.inner.ChatStream(genCtx, messages, opts)
@@ -85,12 +79,24 @@ func (l *langfuseChat) ChatStream(ctx context.Context, messages []Message, opts 
 	go func() {
 		defer close(wrapped)
 		var contentBuf []byte
+		var reasoningBuf []byte
 		var usage *types.TokenUsage
 		var toolCalls []types.LLMToolCall
 		var finishReason string
 		var firstToken bool
+		var streamErr error
 
 		for resp := range ch {
+			if resp.ResponseType == types.ResponseTypeError {
+				streamErr = fmt.Errorf("%s", resp.Content)
+			}
+			if resp.ResponseType == types.ResponseTypeThinking && resp.Content != "" {
+				if !firstToken {
+					gen.MarkCompletionStart(time.Now())
+					firstToken = true
+				}
+				reasoningBuf = append(reasoningBuf, resp.Content...)
+			}
 			if resp.ResponseType == types.ResponseTypeAnswer && resp.Content != "" {
 				if !firstToken {
 					gen.MarkCompletionStart(time.Now())
@@ -102,7 +108,11 @@ func (l *langfuseChat) ChatStream(ctx context.Context, messages []Message, opts 
 				usage = resp.Usage
 			}
 			if len(resp.ToolCalls) > 0 {
-				toolCalls = resp.ToolCalls
+				// The downstream model-context registry decodes arguments in
+				// place before tool execution. Snapshot the provider payload so
+				// the generation observation remains the exact model output and
+				// cannot be changed through the shared slice backing array.
+				toolCalls = snapshotLangfuseToolCalls(resp.ToolCalls)
 			}
 			if resp.FinishReason != "" {
 				finishReason = resp.FinishReason
@@ -110,14 +120,58 @@ func (l *langfuseChat) ChatStream(ctx context.Context, messages []Message, opts 
 			wrapped <- resp
 		}
 
-		output := map[string]interface{}{
-			"content":       string(contentBuf),
-			"tool_calls":    toolCalls,
-			"finish_reason": finishReason,
-		}
-		gen.Finish(output, convertUsage(usage), nil)
+		output := buildLangfuseGenerationOutput(
+			string(contentBuf), string(reasoningBuf), finishReason, toolCalls,
+		)
+		gen.Finish(output, convertUsage(usage), streamErr)
 	}()
 	return wrapped, nil
+}
+
+func snapshotLangfuseToolCalls(toolCalls []types.LLMToolCall) []types.LLMToolCall {
+	return append([]types.LLMToolCall(nil), toolCalls...)
+}
+
+const (
+	langfuseDiscoverMCPTool = "discover_mcp_tools"
+	langfuseMCPCatalogRunes = 8000
+)
+
+func buildLangfuseChatMetadata(
+	modelID, purpose, prefixFingerprint string,
+	streaming bool,
+	opts *ChatOptions,
+) map[string]interface{} {
+	meta := map[string]interface{}{
+		"model_id":                  modelID,
+		"streaming":                 streaming,
+		"has_tools":                 opts != nil && len(opts.Tools) > 0,
+		"call_purpose":              purpose,
+		"prompt_prefix_fingerprint": prefixFingerprint,
+	}
+	if opts == nil || len(opts.Tools) == 0 {
+		return meta
+	}
+	names := make([]string, 0, len(opts.Tools))
+	for _, tool := range opts.Tools {
+		names = append(names, tool.Function.Name)
+		if tool.Function.Name == langfuseDiscoverMCPTool && tool.Function.Description != "" {
+			meta["mcp_catalog"] = truncateLangfuseText(tool.Function.Description, langfuseMCPCatalogRunes)
+		}
+	}
+	meta["tool_names"] = names
+	return meta
+}
+
+func truncateLangfuseText(s string, maxRunes int) string {
+	if maxRunes <= 0 {
+		return ""
+	}
+	runes := []rune(s)
+	if len(runes) <= maxRunes {
+		return s
+	}
+	return string(runes[:maxRunes]) + "…"
 }
 
 func buildLangfuseMessages(messages []Message) []map[string]interface{} {
@@ -132,6 +186,13 @@ func buildLangfuseMessages(messages []Message) []map[string]interface{} {
 		if len(m.MultiContent) > 0 {
 			entry["content"] = m.MultiContent
 		}
+		if len(m.Images) > 0 {
+			images := make([]string, len(m.Images))
+			for i, img := range m.Images {
+				images[i] = describeLangfuseImage(img)
+			}
+			entry["images"] = images
+		}
 		if m.Name != "" {
 			entry["name"] = m.Name
 		}
@@ -141,9 +202,37 @@ func buildLangfuseMessages(messages []Message) []map[string]interface{} {
 		if len(m.ToolCalls) > 0 {
 			entry["tool_calls"] = m.ToolCalls
 		}
+		if m.ReasoningContent != "" {
+			entry["reasoning_content"] = m.ReasoningContent
+		}
 		out = append(out, entry)
 	}
 	return out
+}
+
+// describeLangfuseImage keeps base64 payloads out of traces: a data URI is
+// recorded as its media type and size, a URL as itself.
+func describeLangfuseImage(img string) string {
+	if !strings.HasPrefix(img, "data:") {
+		return img
+	}
+	mediaType, _, _ := strings.Cut(strings.TrimPrefix(img, "data:"), ";")
+	return fmt.Sprintf("data:%s (%d KB)", mediaType, (len(img)+1023)/1024)
+}
+
+func buildLangfuseGenerationOutput(
+	content, reasoningContent, finishReason string,
+	toolCalls []types.LLMToolCall,
+) map[string]interface{} {
+	output := map[string]interface{}{
+		"content":       content,
+		"tool_calls":    toolCalls,
+		"finish_reason": finishReason,
+	}
+	if reasoningContent != "" {
+		output["reasoning_content"] = reasoningContent
+	}
+	return output
 }
 
 func buildLangfuseModelParams(opts *ChatOptions) map[string]interface{} {
@@ -157,11 +246,8 @@ func buildLangfuseModelParams(opts *ChatOptions) map[string]interface{} {
 	if opts.TopP != 0 {
 		params["top_p"] = opts.TopP
 	}
-	if opts.MaxTokens > 0 {
-		params["max_tokens"] = opts.MaxTokens
-	}
-	if opts.MaxCompletionTokens > 0 {
-		params["max_completion_tokens"] = opts.MaxCompletionTokens
+	if budget := opts.CompletionBudget(); budget > 0 {
+		params["max_completion_tokens"] = budget
 	}
 	if opts.FrequencyPenalty != 0 {
 		params["frequency_penalty"] = opts.FrequencyPenalty
@@ -189,10 +275,13 @@ func convertUsage(u *types.TokenUsage) *langfuse.TokenUsage {
 		return nil
 	}
 	return &langfuse.TokenUsage{
-		Input:  u.PromptTokens,
-		Output: u.CompletionTokens,
-		Total:  u.TotalTokens,
-		Unit:   "TOKENS",
+		Input:      u.PromptTokens,
+		Output:     u.CompletionTokens,
+		Total:      u.TotalTokens,
+		CacheRead:  u.CacheReadTokens,
+		CacheWrite: u.CacheWriteTokens,
+		CacheMiss:  u.CacheMissTokens,
+		Unit:       "TOKENS",
 	}
 }
 

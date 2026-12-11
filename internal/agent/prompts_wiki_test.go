@@ -3,6 +3,7 @@ package agent
 import (
 	"strings"
 	"testing"
+	"text/template"
 )
 
 func TestWikiGranularityGuidance_RoutesByKey(t *testing.T) {
@@ -16,6 +17,40 @@ func TestWikiGranularityGuidance_RoutesByKey(t *testing.T) {
 			t.Errorf("WikiGranularityGuidance(%q) returned unexpected block", key)
 			_ = got
 		}
+	}
+}
+
+func TestWikiPageModifyRemovalNoticeOnlyForPureRetraction(t *testing.T) {
+	tmpl, err := template.New("modify").Parse(WikiPageModifyUserPrompt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name        string
+		additions   string
+		retractions string
+		remaining   string
+		wantNotice  bool
+	}{
+		{name: "new contribution", additions: "1", remaining: "1"},
+		{name: "reparse swap", additions: "1", retractions: "1", remaining: "1"},
+		{name: "deleted source", retractions: "1", wantNotice: true},
+		{name: "deleted source with other sources left", retractions: "1", remaining: "1"},
+		{name: "no source changes", remaining: "1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var b strings.Builder
+			if err := tmpl.Execute(&b, map[string]string{
+				"HasAdditions": tc.additions, "HasRetractions": tc.retractions,
+				"HasRemainingSources": tc.remaining,
+			}); err != nil {
+				t.Fatal(err)
+			}
+			got := strings.Contains(b.String(), "This page's primary source document was removed.")
+			if got != tc.wantNotice {
+				t.Errorf("removal notice present = %v, want %v", got, tc.wantNotice)
+			}
+		})
 	}
 }
 
@@ -59,5 +94,124 @@ func TestWikiGranularityGuidance_BlocksAreDistinct(t *testing.T) {
 	}
 	if !strings.Contains(WikiGranularityGuidanceExhaustive, "EXHAUSTIVE") {
 		t.Error("exhaustive block should self-identify")
+	}
+}
+
+func renderWikiChunkCitation(t *testing.T, candidateSlugs, chunksXML, lang string) string {
+	t.Helper()
+	tmpl, err := template.New("cite").Parse(WikiChunkCitationPrompt)
+	if err != nil {
+		t.Fatalf("parse template: %v", err)
+	}
+	var b strings.Builder
+	if err := tmpl.Execute(&b, map[string]string{
+		"CandidateSlugs": candidateSlugs,
+		"ChunksXML":      chunksXML,
+		"Language":       lang,
+	}); err != nil {
+		t.Fatalf("execute template: %v", err)
+	}
+	return b.String()
+}
+
+// TestWikiChunkCitationPrompt_StablePrefixAcrossBatches verifies the property
+// that enables provider prefix caching (issue #1687): within one document the
+// candidate slugs and the static rules are constant and only the per-batch
+// <chunks> block changes, so everything up to <chunks> must be byte-identical
+// across batches. If the static rules trailed <chunks> they would be re-billed
+// on every batch and this prefix would diverge.
+func TestWikiChunkCitationPrompt_StablePrefixAcrossBatches(t *testing.T) {
+	const slugs = "entity/acme = Acme Corp\nconcept/rag = Retrieval-Augmented Generation"
+
+	a := renderWikiChunkCitation(t, slugs, `<c id="c001">first batch text</c>`, "English")
+	b := renderWikiChunkCitation(t, slugs, `<c id="c099">a completely different second batch</c>`, "English")
+
+	// Match the standalone <chunks> tag line (the per-batch data block), not the
+	// inline "<chunks> block" references inside the instructions prose.
+	const marker = "\n<chunks>\n"
+	ia := strings.Index(a, marker)
+	ib := strings.Index(b, marker)
+	if ia < 0 || ib < 0 {
+		t.Fatalf("rendered prompt missing %q block", marker)
+	}
+
+	if a[:ia] != b[:ib] {
+		t.Errorf("prompt prefix before <chunks> differs across batches — provider prefix cache will miss.\nA-prefix:\n%s\n---\nB-prefix:\n%s", a[:ia], b[:ib])
+	}
+
+	// The static rules and per-document candidate-slug block must live inside
+	// that shared prefix, not after the varying chunks.
+	for _, must := range []string{"### Primary task", "### JSON Formatting Rules", "\n<candidate_slugs>\n"} {
+		if idx := strings.Index(a, must); idx < 0 || idx > ia {
+			t.Errorf("%q must appear before <chunks> to be part of the cached prefix (idx=%d, chunks=%d)", must, idx, ia)
+		}
+	}
+}
+
+// TestWikiChunkCitationPrompt_PreservesPlaceholders guards against accidental
+// loss of a template field during future reorders.
+func TestWikiChunkCitationPrompt_PreservesPlaceholders(t *testing.T) {
+	for _, field := range []string{"{{.Language}}", "{{.CandidateSlugs}}", "{{.ChunksXML}}"} {
+		if !strings.Contains(WikiChunkCitationPrompt, field) {
+			t.Errorf("WikiChunkCitationPrompt lost template field %q", field)
+		}
+	}
+}
+
+func TestWikiPageModifyUserPrompt_HidesInternalChunkHandles(t *testing.T) {
+	combined := WikiPageModifySystemPrompt + "\n" + WikiPageModifyUserPrompt
+	for _, guidance := range []string{
+		"NEVER output them in the page body or summary",
+		"Source associations are stored separately by the system",
+		"clean Markdown without inline chunk IDs",
+	} {
+		if !strings.Contains(combined, guidance) {
+			t.Errorf("WikiPageModifyUserPrompt missing chunk-handle guidance %q", guidance)
+		}
+	}
+
+	for _, obsolete := range []string{"Preserve Citations", "followed by an inline citation"} {
+		if strings.Contains(combined, obsolete) {
+			t.Errorf("WikiPageModifyUserPrompt still contains obsolete inline-citation rule %q", obsolete)
+		}
+	}
+}
+
+func renderWikiPageModify(t *testing.T, sourceContexts, title string) string {
+	t.Helper()
+	tmpl, err := template.New("modify").Parse(WikiPageModifyUserPrompt)
+	if err != nil {
+		t.Fatalf("parse template: %v", err)
+	}
+	var b strings.Builder
+	if err := tmpl.Execute(&b, map[string]string{
+		"HasAdditions":         "1",
+		"SharedSourceContexts": sourceContexts,
+		"PageSlug":             "concept/" + strings.ToLower(title),
+		"PageTitle":            title,
+		"PageType":             "concept",
+		"ExistingContent":      "(New page)",
+		"NewContent":           "page-specific chunks for " + title,
+		"Language":             "English",
+	}); err != nil {
+		t.Fatalf("execute template: %v", err)
+	}
+	return b.String()
+}
+
+func TestWikiPageModifyUserPrompt_SharedSourceContextPrecedesPageVariables(t *testing.T) {
+	const shared = "<document><title>Same Source</title><context>long shared summary</context></document>"
+	a := renderWikiPageModify(t, shared, "Alpha")
+	b := renderWikiPageModify(t, shared, "Beta")
+	marker := "\n<page_metadata>\n"
+	ia, ib := strings.Index(a, marker), strings.Index(b, marker)
+	if ia < 0 || ib < 0 {
+		t.Fatalf("rendered prompt missing page metadata marker")
+	}
+	if a[:ia] != b[:ib] {
+		t.Fatalf("shared source prefix differs across pages\nA: %s\nB: %s", a[:ia], b[:ib])
+	}
+	if !strings.Contains(a[:ia], shared) {
+		t.Fatalf("shared source context is not part of the cacheable prefix: %s", a[:ia])
 	}
 }

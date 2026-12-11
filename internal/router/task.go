@@ -1,13 +1,21 @@
 package router
 
 import (
+	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"log"
 	"os"
 	"strconv"
+	"strings"
+	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/Tencent/WeKnora/internal/application/service"
+	"github.com/Tencent/WeKnora/internal/common"
+	"github.com/Tencent/WeKnora/internal/logger"
 	"github.com/Tencent/WeKnora/internal/middleware/asynqdl"
 	"github.com/Tencent/WeKnora/internal/tracing/langfuse"
 	"github.com/Tencent/WeKnora/internal/types"
@@ -19,7 +27,16 @@ import (
 type AsynqTaskParams struct {
 	dig.In
 
-	Server               *asynq.Server
+	// Dedicated servers provide minimum capacity for parse, post-process,
+	// enrichment, maintenance, and Wiki work. SharedServer is the elastic tier:
+	// it also subscribes to core/enrichment queues so either stage can borrow
+	// otherwise-idle capacity without consuming the other stage's guarantee.
+	CoreServer           *asynq.Server `name:"coreAsynqServer"`
+	PostProcessServer    *asynq.Server `name:"postProcessAsynqServer"`
+	EnrichmentServer     *asynq.Server `name:"enrichmentAsynqServer"`
+	MaintenanceServer    *asynq.Server `name:"maintenanceAsynqServer"`
+	SharedServer         *asynq.Server `name:"sharedAsynqServer"`
+	WikiServer           *asynq.Server `name:"wikiAsynqServer"`
 	KnowledgeService     interfaces.KnowledgeService
 	KnowledgeBaseService interfaces.KnowledgeBaseService
 	TagService           interfaces.KnowledgeTagService
@@ -28,8 +45,88 @@ type AsynqTaskParams struct {
 	DataTableSummary     interfaces.TaskHandler `name:"dataTableSummary"`
 	ImageMultimodal      interfaces.TaskHandler `name:"imageMultimodal"`
 	KnowledgePostProcess interfaces.TaskHandler `name:"knowledgePostProcess"`
+	KnowledgeAutoTag     interfaces.TaskHandler `name:"knowledgeAutoTag"`
+	KnowledgeBaseProfile interfaces.TaskHandler `name:"knowledgeBaseProfile"`
 	WikiIngest           interfaces.TaskHandler `name:"wikiIngest"`
+	WikiLearningGraph    interfaces.WikiLearningGraphService
+	TemporaryDocument    interfaces.TemporaryDocumentService
+	MemoryService        interfaces.MemoryService
 	DeadLetterRepo       interfaces.TaskDeadLetterRepository
+	SpanTracker          service.SpanTracker
+	ResourceCleaner      interfaces.ResourceCleaner `optional:"true"`
+	Controller           *AsynqController           `optional:"true"`
+}
+
+// AsynqController coordinates non-blocking dequeue stop (called immediately on
+// SIGTERM so workers stop claiming new Redis tasks during HTTP drain) with
+// parallel graceful Shutdown during ResourceCleaner execution.
+type AsynqController struct {
+	mu      sync.Mutex
+	pools   []namedAsynqServer
+	stopped bool
+}
+
+// NewAsynqController returns an empty controller ready to bind started pools.
+func NewAsynqController() *AsynqController {
+	return &AsynqController{}
+}
+
+func (c *AsynqController) setPools(pools []namedAsynqServer) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.pools = append([]namedAsynqServer(nil), pools...)
+	c.mu.Unlock()
+}
+
+// Stop signals every started Asynq pool in parallel to stop pulling new tasks
+// from Redis while allowing currently active tasks to finish during the HTTP
+// drain window. Safe to call when no pools were started (e.g. Lite mode) or
+// multiple times.
+func (c *AsynqController) Stop() {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	if c.stopped {
+		c.mu.Unlock()
+		return
+	}
+	c.stopped = true
+	pools := append([]namedAsynqServer(nil), c.pools...)
+	c.mu.Unlock()
+
+	var wg sync.WaitGroup
+	for _, p := range pools {
+		if p.srv == nil {
+			continue
+		}
+		wg.Add(1)
+		go func(srv *asynq.Server) {
+			defer wg.Done()
+			srv.Stop()
+		}(p.srv)
+	}
+	wg.Wait()
+}
+
+// defaultRedisOpTimeout is the previous hard-coded read timeout. The 100ms
+// floor was tight enough to cause spurious i/o timeout errors during bursty
+// workloads (large batch uploads, multimodal counter DECRs under load), so we
+// raise the default to 500ms while still allowing operators to tune via env.
+const defaultRedisOpTimeoutMs = 500
+
+// readRedisOpTimeoutMs reads WEKNORA_REDIS_OP_TIMEOUT_MS, falling back to
+// defaultRedisOpTimeoutMs on missing/invalid input. Kept as a separate helper
+// so both ReadTimeout and WriteTimeout share the same source of truth.
+func readRedisOpTimeoutMs() int {
+	if v := strings.TrimSpace(os.Getenv("WEKNORA_REDIS_OP_TIMEOUT_MS")); v != "" {
+		if parsed, err := strconv.Atoi(v); err == nil && parsed > 0 {
+			return parsed
+		}
+	}
+	return defaultRedisOpTimeoutMs
 }
 
 func getAsynqRedisClientOpt() *asynq.RedisClientOpt {
@@ -39,13 +136,18 @@ func getAsynqRedisClientOpt() *asynq.RedisClientOpt {
 			db = parsed
 		}
 	}
+	timeoutMs := readRedisOpTimeoutMs()
 	opt := &asynq.RedisClientOpt{
-		Addr:         os.Getenv("REDIS_ADDR"),
-		Username:     os.Getenv("REDIS_USERNAME"),
-		Password:     os.Getenv("REDIS_PASSWORD"),
-		ReadTimeout:  100 * time.Millisecond,
-		WriteTimeout: 200 * time.Millisecond,
+		Addr:        os.Getenv("REDIS_ADDR"),
+		Username:    os.Getenv("REDIS_USERNAME"),
+		Password:    os.Getenv("REDIS_PASSWORD"),
+		ReadTimeout: time.Duration(timeoutMs) * time.Millisecond,
+		// Writes are typically more sensitive to congestion than reads
+		// (RESP pipelining, BRPOPLPUSH on Asynq dequeue), so we keep
+		// WriteTimeout slightly larger to absorb head-of-line stalls.
+		WriteTimeout: time.Duration(timeoutMs*2) * time.Millisecond,
 		DB:           db,
+		TLSConfig:    common.RedisTLSConfig(),
 	}
 	return opt
 }
@@ -83,23 +185,118 @@ func asynqRetryDelayFunc(n int, e error, t *asynq.Task) time.Duration {
 	return asynq.DefaultRetryDelayFunc(n, e, t)
 }
 
-func NewAsynqServer() *asynq.Server {
+// Worker defaults live in types so server construction and runtime reporting
+// cannot drift. The upstream budget is divided without increasing historical
+// total capacity; Wiki remains separate because its model-heavy workload has a
+// different provider-capacity profile.
+
+// asynqShutdownTimeout bounds how long each Asynq worker pool waits for
+// active tasks during Shutdown before returning unfinished tasks to Redis for
+// another replica to pick up. Matched to ResourceCleaner's step budget (5s)
+// so all 6 pools drain in parallel within a single termination grace slice.
+const asynqShutdownTimeout = 5 * time.Second
+
+// newAsynqServer builds an asynq server bound to a specific queue set and
+// concurrency. Every worker pool uses it so Redis options and retry-delay
+// policy stay consistent across the topology.
+func newAsynqServer(concurrency int, queues map[string]int) *asynq.Server {
 	opt := getAsynqRedisClientOpt()
-	srv := asynq.NewServer(
+	return asynq.NewServer(
 		opt,
 		asynq.Config{
-			Queues: map[string]int{
-				"critical": 6, // Highest priority queue
-				"default":  3, // Default priority queue
-				"low":      1, // Lowest priority queue
-			},
-			RetryDelayFunc: asynqRetryDelayFunc,
+			Concurrency:     concurrency,
+			Queues:          queues,
+			RetryDelayFunc:  asynqRetryDelayFunc,
+			ShutdownTimeout: asynqShutdownTimeout,
 		},
 	)
-	return srv
 }
 
-func RunAsynqServer(params AsynqTaskParams) *asynq.ServeMux {
+// backgroundTaskMiddleware tags every task's context as a background worker
+// execution (types.WithBackgroundTask) so the per-model chat concurrency
+// governor applies to ingestion/enrichment LLM calls but not to interactive
+// user-facing chat.
+func backgroundTaskMiddleware() asynq.MiddlewareFunc {
+	return func(next asynq.Handler) asynq.Handler {
+		return asynq.HandlerFunc(func(ctx context.Context, t *asynq.Task) error {
+			return next.ProcessTask(types.WithBackgroundTask(ctx), t)
+		})
+	}
+}
+
+func resolveWorkerPoolConcurrency(svc interfaces.SystemSettingService) types.WorkerPoolConcurrency {
+	if svc == nil {
+		return types.DefaultWorkerPoolConcurrency()
+	}
+	ctx := context.Background()
+	return types.ResolveWorkerPoolConcurrency(func(key, env string, fallback int) int {
+		value := svc.GetInt(ctx, key, env, int64(fallback))
+		return int(value)
+	})
+}
+
+// NewCoreAsynqServer runs document and manual parsing with guaranteed capacity.
+func NewCoreAsynqServer(svc interfaces.SystemSettingService) *asynq.Server {
+	allocation := resolveWorkerPoolConcurrency(svc)
+	log.Printf("asynq core-pool server starting with concurrency=%d total_upstream=%d redis_op_timeout=%dms",
+		allocation.Core, allocation.UpstreamTotal(), readRedisOpTimeoutMs())
+	return newAsynqServer(allocation.Core, types.QueueWeightsForPool(types.WorkerPoolCore))
+}
+
+// NewPostProcessAsynqServer reserves capacity for the lightweight but
+// latency-sensitive fan-out stage. It cannot be trapped behind a burst of
+// long-running document parses in QueueDefault.
+func NewPostProcessAsynqServer(svc interfaces.SystemSettingService) *asynq.Server {
+	allocation := resolveWorkerPoolConcurrency(svc)
+	log.Printf("asynq postprocess-pool server starting with concurrency=%d total_upstream=%d",
+		allocation.PostProcess, allocation.UpstreamTotal())
+	return newAsynqServer(allocation.PostProcess, types.QueueWeightsForPool(types.WorkerPoolPostProcess))
+}
+
+// NewEnrichmentAsynqServer runs high-fanout summary, multimodal, graph, and
+// question generation without consuming core parsing capacity.
+func NewEnrichmentAsynqServer(svc interfaces.SystemSettingService) *asynq.Server {
+	allocation := resolveWorkerPoolConcurrency(svc)
+	log.Printf("asynq enrichment-pool server starting with concurrency=%d total_upstream=%d",
+		allocation.Enrichment, allocation.UpstreamTotal())
+	return newAsynqServer(allocation.Enrichment, types.QueueWeightsForPool(types.WorkerPoolEnrichment))
+}
+
+// NewMaintenanceAsynqServer runs connector sync, cleanup, deletion, and batch
+// dispatch work. QueueMaintenance keeps the legacy Redis name "low", so old
+// tasks are drained safely during rolling upgrades.
+func NewMaintenanceAsynqServer(svc interfaces.SystemSettingService) *asynq.Server {
+	allocation := resolveWorkerPoolConcurrency(svc)
+	log.Printf("asynq maintenance-pool server starting with concurrency=%d total_upstream=%d",
+		allocation.Maintenance, allocation.UpstreamTotal())
+	return newAsynqServer(allocation.Maintenance, types.QueueWeightsForPool(types.WorkerPoolMaintenance))
+}
+
+// NewSharedAsynqServer is the elastic tier. Asynq dequeue is atomic, so it is
+// safe for this server and the dedicated servers to subscribe to the same
+// queues: every task is still executed by exactly one worker.
+func NewSharedAsynqServer(svc interfaces.SystemSettingService) *asynq.Server {
+	allocation := resolveWorkerPoolConcurrency(svc)
+	log.Printf("asynq shared-pool server starting with concurrency=%d total_upstream=%d",
+		allocation.Shared, allocation.UpstreamTotal())
+	return newAsynqServer(allocation.Shared, types.QueueWeightsForSharedPool())
+}
+
+// NewWikiAsynqServer builds the dedicated wiki pool: QueueWiki only. It runs
+// the shared handler mux but only ever pulls wiki tasks, so its concurrency
+// budget (WEKNORA_WIKI_ASYNQ_CONCURRENCY, default 8) is spent exclusively on
+// wiki generation. This is the hard capacity isolation that prevents the parse
+// pipeline from starving wiki (and vice-versa) during concurrent uploads.
+func NewWikiAsynqServer(svc interfaces.SystemSettingService) *asynq.Server {
+	concurrency := resolveWorkerPoolConcurrency(svc).Wiki
+	log.Printf("asynq wiki-pool server starting with concurrency=%d", concurrency)
+	return newAsynqServer(concurrency, types.QueueWeightsForPool(types.WorkerPoolWiki))
+}
+
+// RunAsynqServer registers all background task handlers on a shared ServeMux,
+// starts every configured Asynq worker pool non-blockingly, binds them to the
+// controller, and registers a parallel shutdown hook with ResourceCleaner.
+func RunAsynqServer(params AsynqTaskParams) (*asynq.ServeMux, error) {
 	// Create a new mux and register all handlers
 	mux := asynq.NewServeMux()
 
@@ -110,7 +307,21 @@ func RunAsynqServer(params AsynqTaskParams) *asynq.ServeMux {
 	// failures by task type, scope, or tenant without scraping logs.
 	// Best-effort: a DB failure is logged and swallowed; the original task
 	// error always propagates upstream to asynq for retry/archival.
-	mux.Use(asynqdl.Middleware(params.DeadLetterRepo))
+	//
+	// The callback flips Knowledge.parse_status to "failed" the moment a
+	// document-related task exhausts its retry budget. Without this hook,
+	// a permanently-failing task left its parent knowledge stranded in
+	// "processing" until housekeeping cron caught it minutes later — the
+	// UI signal users actually see.
+	knowledgeFailer := newDeadLetterKnowledgeFailer(params.KnowledgeService, params.SpanTracker)
+	mux.Use(asynqdl.MiddlewareWithCallback(params.DeadLetterRepo, knowledgeFailer))
+	mux.Use(asynqdl.RecoverMiddleware())
+
+	// Mark every asynq worker execution as a background task so the chat
+	// concurrency governor throttles ingestion/enrichment LLM traffic while
+	// leaving user-facing interactive chat ungated. Installed early so all
+	// downstream handlers (and their model calls) inherit the flag.
+	mux.Use(backgroundTaskMiddleware())
 
 	// Install Langfuse middleware BEFORE handler registration so every task
 	// type is automatically wrapped. When Langfuse is disabled the middleware
@@ -126,6 +337,7 @@ func RunAsynqServer(params AsynqTaskParams) *asynq.ServeMux {
 
 	// Register document processing handler
 	mux.HandleFunc(types.TypeDocumentProcess, params.KnowledgeService.ProcessDocument)
+	mux.HandleFunc(types.TypeTemporaryDocumentProcess, params.TemporaryDocument.Process)
 
 	// Register manual knowledge processing handler (cleanup + re-indexing)
 	mux.HandleFunc(types.TypeManualProcess, params.KnowledgeService.ProcessManualUpdate)
@@ -148,6 +360,10 @@ func RunAsynqServer(params AsynqTaskParams) *asynq.ServeMux {
 	// Register knowledge list delete handler
 	mux.HandleFunc(types.TypeKnowledgeListDelete, params.KnowledgeService.ProcessKnowledgeListDelete)
 
+	// Register knowledge list reparse handler
+	mux.HandleFunc(types.TypeKnowledgeListReparse, params.KnowledgeService.ProcessKnowledgeListReparse)
+	mux.HandleFunc(types.TypeKnowledgeListReembed, params.KnowledgeService.ProcessKnowledgeListReembed)
+
 	// Register index delete handler
 	mux.HandleFunc(types.TypeIndexDelete, params.TagService.ProcessIndexDelete)
 
@@ -159,18 +375,256 @@ func RunAsynqServer(params AsynqTaskParams) *asynq.ServeMux {
 
 	// Register knowledge post process handler
 	mux.HandleFunc(types.TypeKnowledgePostProcess, params.KnowledgePostProcess.Handle)
+	mux.HandleFunc(types.TypeKnowledgeAutoTag, params.KnowledgeAutoTag.Handle)
+	mux.HandleFunc(types.TypeKnowledgeBaseProfile, params.KnowledgeBaseProfile.Handle)
 
 	// Register data source sync handler
 	mux.HandleFunc(types.TypeDataSourceSync, params.DataSourceService.ProcessSync)
 
-	// Register wiki ingest handler
-	mux.HandleFunc(types.TypeWikiIngest, params.WikiIngest.Handle)
+	// Register the wiki's tasks: ingest, finalize and the learning graph.
+	registerWikiHandlers(mux.HandleFunc, wikiTaskParams{params.WikiIngest, params.WikiLearningGraph})
 
-	go func() {
-		// Start the server
-		if err := params.Server.Run(mux); err != nil {
-			log.Fatalf("could not run server: %v", err)
+	// Register long-term memory distillation handler
+	mux.HandleFunc(types.TypeMemoryExtract, params.MemoryService.Handle)
+
+	// Start every pool non-blockingly via Start (not Run, which installs a
+	// competing OS signal handler and races cmd/server/main.go on SIGTERM).
+	// Shared and dedicated servers intentionally overlap; Redis dequeue is
+	// atomic, so each task still executes once.
+	pools := []namedAsynqServer{
+		{name: "core-pool", srv: params.CoreServer},
+		{name: "postprocess-pool", srv: params.PostProcessServer},
+		{name: "enrichment-pool", srv: params.EnrichmentServer},
+		{name: "maintenance-pool", srv: params.MaintenanceServer},
+		{name: "shared-pool", srv: params.SharedServer},
+		{name: "wiki-pool", srv: params.WikiServer},
+	}
+	started := make([]namedAsynqServer, 0, len(pools))
+	for _, p := range pools {
+		if p.srv == nil {
+			continue
 		}
-	}()
-	return mux
+		if err := p.srv.Start(mux); err != nil {
+			shutdownAsynqServers(started)
+			return nil, fmt.Errorf("start %s asynq server: %w", p.name, err)
+		}
+		started = append(started, p)
+	}
+	if params.Controller != nil {
+		params.Controller.setPools(started)
+	}
+	if params.ResourceCleaner != nil && len(started) > 0 {
+		params.ResourceCleaner.RegisterWithName("AsynqServers", func() error {
+			shutdownAsynqServers(started)
+			return nil
+		})
+	}
+	return mux, nil
+}
+
+type namedAsynqServer struct {
+	name string
+	srv  *asynq.Server
+}
+
+// shutdownAsynqServers drains all started worker pools concurrently so their
+// ShutdownTimeout budgets overlap rather than stacking sequentially.
+func shutdownAsynqServers(pools []namedAsynqServer) {
+	var wg sync.WaitGroup
+	for _, p := range pools {
+		if p.srv == nil {
+			continue
+		}
+		wg.Add(1)
+		go func(srv *asynq.Server) {
+			defer wg.Done()
+			srv.Shutdown()
+		}(p.srv)
+	}
+	wg.Wait()
+}
+
+// deadLetterKnowledgePayload extracts only the field we need from any
+// document-related asynq payload. Kept narrow so we don't accidentally
+// depend on the full payload schema and survive future field churn.
+type deadLetterKnowledgePayload struct {
+	TenantID        uint64 `json:"tenant_id"`
+	KnowledgeBaseID string `json:"knowledge_base_id"`
+	KnowledgeID     string `json:"knowledge_id,omitempty"`
+	// Attempt threads through DocumentProcess / ManualProcess /
+	// KnowledgePostProcess payloads (added when span tracking shipped)
+	// — extracted here so the dead-letter callback can also close the
+	// matching root span as failed. Older in-flight payloads without
+	// this field decode as 0 and the tracker call no-ops.
+	Attempt int `json:"attempt,omitempty"`
+}
+
+// taskTypesAffectingKnowledgeStatus enumerates the asynq task types whose
+// dead-letter event should flip the parent Knowledge to "failed". Only
+// terminal task types are listed here:
+//
+//   - TypeDocumentProcess: the entry point of the parsing pipeline.
+//   - TypeImageMultimodal: a single image hitting dead-letter would have
+//     been counted by isFinalAsynqAttempt (see image_multimodal.go), so
+//     the parent might still complete via remaining images. We DO NOT mark
+//     the parent failed for this case — finalize-on-last-attempt already
+//     ensures progress.
+//   - TypeKnowledgePostProcess: terminal stage; failure here strands the
+//     knowledge in "processing".
+//   - TypeManualProcess: same shape as DocumentProcess for re-indexing.
+//
+// Question/Summary generation are NOT included: they run after parse_status
+// has already become "completed" and have their own status fields.
+var taskTypesAffectingKnowledgeStatus = map[string]struct{}{
+	types.TypeDocumentProcess:      {},
+	types.TypeKnowledgePostProcess: {},
+	types.TypeManualProcess:        {},
+}
+
+// newDeadLetterKnowledgeFailer returns the callback wired into the asynq
+// dead-letter middleware. When a document-related task exhausts its retry
+// budget, this callback marks the corresponding Knowledge row as failed so
+// the UI surfaces the error instead of a perpetual spinner.
+//
+// All work is best-effort: missing payload, missing knowledge_id, or DB
+// errors are logged and swallowed. The dead-letter record is the source of
+// truth — this is purely a UX shortcut so users don't wait for the
+// housekeeping cron's next sweep.
+func newDeadLetterKnowledgeFailer(ks interfaces.KnowledgeService, tracker service.SpanTracker) asynqdl.OnDeadLetter {
+	if ks == nil {
+		return nil
+	}
+	repo := ks.GetRepository()
+	if repo == nil {
+		return nil
+	}
+	return func(ctx context.Context, t *asynq.Task, taskErr error) {
+		if t == nil || taskErr == nil || errors.Is(taskErr, asynq.SkipRetry) {
+			return
+		}
+		if t.Type() == types.TypeKnowledgeListDelete {
+			markKnowledgeListDeleteFailed(ctx, repo, t, taskErr)
+			return
+		}
+		if _, ok := taskTypesAffectingKnowledgeStatus[t.Type()]; !ok {
+			return
+		}
+		var probe deadLetterKnowledgePayload
+		if err := json.Unmarshal(t.Payload(), &probe); err != nil || probe.KnowledgeID == "" ||
+			probe.KnowledgeBaseID == "" ||
+			probe.TenantID == 0 {
+			return
+		}
+		row, err := repo.GetKnowledgeByID(ctx, probe.TenantID, probe.KnowledgeID)
+		if err != nil || row == nil || row.ID != probe.KnowledgeID || row.TenantID != probe.TenantID ||
+			row.KnowledgeBaseID != probe.KnowledgeBaseID {
+			return
+		}
+		switch row.ParseStatus {
+		case types.ParseStatusPending, types.ParseStatusProcessing, types.ParseStatusFinalizing:
+		default:
+			return
+		}
+		// The row belongs to a newer run (a reparse cancelled this task or
+		// raced it): failing it would kill a run that is still healthy.
+		if tracker != nil && probe.Attempt > 0 &&
+			tracker.LatestAttempt(ctx, probe.KnowledgeID) > probe.Attempt {
+			logger.Infof(ctx, "dead-letter callback: attempt %d of knowledge %s superseded, leaving row alone",
+				probe.Attempt, probe.KnowledgeID)
+			return
+		}
+		errMsg := truncateKnowledgeErrorMessage("task " + t.Type() + " exhausted retries: " + taskErr.Error())
+		before, after := *row, *row
+		after.ParseStatus = types.ParseStatusFailed
+		after.ErrorMessage = errMsg
+		if err := repo.UpdateKnowledgeForTransfer(ctx, &before, &after); err != nil {
+			logger.Warnf(
+				ctx,
+				"dead-letter callback: knowledge %s changed or failed to update: %v",
+				probe.KnowledgeID,
+				err,
+			)
+			return
+		}
+		// Close the matching root span so the timeline stops showing
+		// "进行中" after dead-letter exhaustion. Best-effort: nil
+		// tracker / missing attempt / missing root all no-op cleanly.
+		if tracker != nil && probe.Attempt > 0 {
+			tracker.FinalizeAttempt(ctx, probe.KnowledgeID, probe.Attempt,
+				types.SpanStatusFailed, nil, "TASK_TIMEOUT", errMsg)
+		}
+		logger.Infof(ctx, "dead-letter callback: marked knowledge %s as failed (task=%s)", probe.KnowledgeID, t.Type())
+	}
+}
+
+// truncateKnowledgeErrorMessage caps msg at 8KB, the same cap the dead-letter
+// row uses for last_error. The cut backs off to a rune boundary because a
+// partial multi-byte rune is invalid UTF-8, which PostgreSQL rejects, leaving
+// the knowledge stuck in its in-flight status.
+func truncateKnowledgeErrorMessage(msg string) string {
+	const maxLen = 8192
+	if len(msg) <= maxLen {
+		return msg
+	}
+	cut := maxLen
+	for cut > 0 && !utf8.RuneStart(msg[cut]) {
+		cut--
+	}
+	return msg[:cut]
+}
+
+func markKnowledgeListDeleteFailed(
+	ctx context.Context,
+	repo interfaces.KnowledgeRepository,
+	t *asynq.Task,
+	taskErr error,
+) {
+	// A rejected scope must not gain a side effect through the failure path.
+	if errors.Is(taskErr, asynq.SkipRetry) {
+		return
+	}
+	var payload types.KnowledgeListDeletePayload
+	if err := json.Unmarshal(t.Payload(), &payload); err != nil || payload.TenantID == 0 ||
+		len(payload.KnowledgeIDs) == 0 {
+		return
+	}
+	if payload.KnowledgeBaseID == "" {
+		rows, err := repo.GetKnowledgeBatch(ctx, payload.TenantID, payload.KnowledgeIDs)
+		if err != nil || len(rows) == 0 {
+			return
+		}
+		for _, row := range rows {
+			if row == nil || row.TenantID != payload.TenantID || row.KnowledgeBaseID == "" ||
+				(payload.KnowledgeBaseID != "" && payload.KnowledgeBaseID != row.KnowledgeBaseID) {
+				return
+			}
+			payload.KnowledgeBaseID = row.KnowledgeBaseID
+		}
+	}
+
+	errMsg := truncateKnowledgeErrorMessage("delete task exhausted retries: " + taskErr.Error())
+	for _, knowledgeID := range payload.KnowledgeIDs {
+		if knowledgeID == "" {
+			continue
+		}
+		updated, err := repo.UpdateActiveDeletingKnowledgeColumns(
+			ctx,
+			payload.TenantID,
+			payload.KnowledgeBaseID,
+			knowledgeID,
+			map[string]interface{}{
+				"parse_status":  types.ParseStatusFailed,
+				"error_message": errMsg,
+			},
+		)
+		if err != nil {
+			logger.Warnf(ctx, "dead-letter callback: failed to mark delete failure for knowledge %s: %v", knowledgeID, err)
+			continue
+		}
+		if !updated {
+			logger.Infof(ctx, "dead-letter callback: skipped marking knowledge %s after delete task exhaustion because it is no longer active deleting", knowledgeID)
+			continue
+		}
+		logger.Infof(ctx, "dead-letter callback: marked knowledge %s as failed after delete task exhausted retries", knowledgeID)
+	}
 }

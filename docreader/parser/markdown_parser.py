@@ -16,7 +16,7 @@ import logging
 import os
 import re
 import uuid
-from typing import Dict, List, Match, Optional, Tuple
+from typing import Callable, Dict, List, Match, Optional, Tuple
 
 from docreader.models.document import Document
 from docreader.parser.base_parser import BaseParser
@@ -25,6 +25,107 @@ from docreader.utils import endecode
 
 # Get logger object
 logger = logging.getLogger(__name__)
+
+_SEPARATOR_CELL = re.compile(r"^:?-{3,}:?$")
+# A backslash escape, or a bare pipe. Scanning both keeps an escaped pipe
+# (``\|``) out of the cell delimiters without a lookbehind, in linear time.
+_ESCAPE_OR_PIPE = re.compile(r"\\.|\|", re.DOTALL)
+# Cells of a GFM alignment row as matched by the previous ``align_pattern``.
+# Looser than ``_SEPARATOR_CELL``: any non-empty run of ``:``/``-`` qualifies.
+_ALIGNMENT_CELL = re.compile(r"^[:-]+$")
+_CODE_FENCE = re.compile(r" {0,3}(`{3,}|~{3,})(.*)$")
+_BLOCK_QUOTE_MARKER = re.compile(r" {0,3}>[ \t]?")
+# shortcut: explicit ATX and paragraph-interrupting list markers, use a
+# source-position-aware Markdown parser if broader block handling is needed.
+_INLINE_BLOCK_START = re.compile(
+    r"^ {0,3}(?:>[ \t]{0,4})*"
+    r"(?:(?P<heading>#{1,6}(?=[ \t]|\r?$)[^\n]*)|(?:[-+*]|1[.)])[ \t]+(?=\S))",
+    re.MULTILINE,
+)
+
+
+def _transform_outside_fences(content: str, transform: Callable[[str], str]) -> str:
+    """Transform prose while leaving fenced code and its line endings intact."""
+    out: List[str] = []
+    pending: List[str] = []
+    fence: Optional[str] = None
+    fence_depth = 0
+
+    def flush_pending() -> None:
+        if pending:
+            out.append(transform("\n".join(pending)))
+            pending.clear()
+
+    for line in content.split("\n"):
+        prefix_end = 0
+        quote_depth = 0
+        while quote := _BLOCK_QUOTE_MARKER.match(line, prefix_end):
+            prefix_end = quote.end()
+            quote_depth += 1
+        marker = _CODE_FENCE.fullmatch(line[prefix_end:].removesuffix("\r"))
+
+        # An unclosed fence ends when its block quote ends.
+        if fence is not None and quote_depth < fence_depth:
+            fence = None
+        if fence is not None:
+            out.append(line)
+            if (
+                quote_depth == fence_depth
+                and marker
+                and marker[1][0] == fence[0]
+                and len(marker[1]) >= len(fence)
+                and not marker[2].strip(" \t")
+            ):
+                fence = None
+        elif marker and (marker[1][0] != "`" or "`" not in marker[2]):
+            flush_pending()
+            fence = marker[1]
+            fence_depth = quote_depth
+            out.append(line)
+        else:
+            pending.append(line)
+    flush_pending()
+    return "\n".join(out)
+
+
+def _inline_code_spans(content: str) -> list[tuple[int, int]]:
+    """Find paired backtick runs without rescanning unmatched suffixes."""
+    tokens = list(re.finditer(r"`+|\n[ \t\r]*\n", content))
+    boundaries = []
+    for block in _INLINE_BLOCK_START.finditer(content):
+        boundaries.append(block.start())
+        if block["heading"] is not None:
+            boundaries.append(block.end())  # A heading has its own inline content.
+
+    following: dict[int, int] = {}
+    closers: dict[int, int] = {}
+    for i in range(len(tokens) - 1, -1, -1):
+        token = tokens[i]
+        while boundaries and boundaries[-1] > token.start():
+            following.clear()
+            boundaries.pop()
+        if token[0].startswith("\n"):
+            following.clear()  # Inline code cannot cross a blank paragraph.
+            continue
+        start = token.start()
+        while start > 0 and content[start - 1] == "\\":
+            start -= 1
+        # Outside code, an odd backslash run escapes the first backtick.
+        length = len(token[0]) - (token.start() - start) % 2
+        if length in following:
+            closers[i] = following[length]
+        following[len(token[0])] = i
+
+    spans: list[tuple[int, int]] = []
+    i = 0
+    while i < len(tokens):
+        closing = closers.get(i)
+        if closing is None:
+            i += 1
+        else:
+            spans.append((tokens[i].start(), tokens[closing].end()))
+            i = closing + 1
+    return spans
 
 
 class MarkdownTableUtil:
@@ -46,20 +147,105 @@ class MarkdownTableUtil:
                 | 张三 | 25 | 北京 |
     """
 
-    def __init__(self):
-        # Pattern to match alignment row (e.g., |:---|---:|:---:|)
-        self.align_pattern = re.compile(
-            r"^([\t ]*)\|[\t ]*[:-]+(?:[\t ]*\|[\t ]*[:-]+)*[\t ]*\|[\t ]*$",
-            re.MULTILINE,
-        )
-        # Pattern to match regular table rows (header or data)
-        self.line_pattern = re.compile(
-            r"^([\t ]*)\|[\t ]*[^|\r\n]*(?:[\t ]*\|[^|\r\n]*)*\|[\t ]*$",
-            re.MULTILINE,
-        )
+    @staticmethod
+    def _split_row_cells(row_line: str) -> List[str]:
+        """Split a markdown table row into cells, preserving empty cells.
+
+        As in GFM, a pipe escaped as ``\\|`` is text inside its cell rather
+        than a cell delimiter.
+        """
+        inner = row_line.strip()
+        if not inner.startswith("|"):
+            return []
+        parts: List[str] = []
+        start = 0
+        for match in _ESCAPE_OR_PIPE.finditer(inner):
+            if match.group() == "|":
+                parts.append(inner[start:match.start()])
+                start = match.end()
+        parts.append(inner[start:])
+        if parts and parts[0].strip() == "":
+            parts = parts[1:]
+        if parts and parts[-1].strip() == "":
+            parts = parts[:-1]
+        return [part.strip() for part in parts]
+
+    @staticmethod
+    def _is_table_row(line: str) -> bool:
+        stripped = line.strip()
+        return stripped.startswith("|") and "|" in stripped[1:]
+
+    @classmethod
+    def _is_separator_row(cls, line: str) -> bool:
+        cells = cls._split_row_cells(line)
+        return bool(cells) and all(_SEPARATOR_CELL.match(cell) for cell in cells)
+
+    @classmethod
+    def _is_alignment_row(cls, line: str) -> bool:
+        """Detect a GFM alignment row, matching the previous ``align_pattern``.
+
+        Deliberately looser than :meth:`_is_separator_row` (which needs three
+        or more dashes per cell) so formatting output is unchanged for rows
+        like ``| - | - |``.
+        """
+        cells = cls._split_row_cells(line)
+        return bool(cells) and all(_ALIGNMENT_CELL.match(cell) for cell in cells)
+
+    @classmethod
+    def _is_empty_row(cls, line: str) -> bool:
+        cells = cls._split_row_cells(line)
+        return bool(cells) and all(cell == "" for cell in cells)
+
+    @classmethod
+    def _separator_row_for(cls, header_line: str) -> str:
+        cells = cls._split_row_cells(header_line)
+        return "| " + " | ".join("---" for _ in cells) + " |"
+
+    @classmethod
+    def _normalize_table_block(cls, block: List[str]) -> List[str]:
+        """Fix MarkItDown-style tables: drop bogus prefix rows, ensure GFM delimiter."""
+        while block and cls._is_empty_row(block[0]):
+            block.pop(0)
+        if block and cls._is_separator_row(block[0]):
+            block.pop(0)
+        # GFM/marked need "| --- |" after the first row. Headerless Word tables
+        # only have data rows after we strip the fake empty+separator prefix.
+        if len(block) >= 2 and not cls._is_separator_row(block[1]):
+            sep = cls._separator_row_for(block[0])
+            block = [block[0], sep] + block[1:]
+        return block
+
+    def normalize_spurious_table_prefixes(self, content: str) -> str:
+        """Remove bogus empty/separator prefix rows from MarkItDown table output."""
+        lines = content.split("\n")
+        out: List[str] = []
+        i = 0
+        while i < len(lines):
+            line = lines[i]
+            if not self._is_table_row(line):
+                out.append(line)
+                i += 1
+                continue
+            block: List[str] = []
+            while i < len(lines) and self._is_table_row(lines[i]):
+                block.append(lines[i])
+                i += 1
+            out.extend(self._normalize_table_block(block))
+        return "\n".join(out)
 
     def format_table(self, content: str) -> str:
+        """Normalize tables outside fenced code blocks, preserving code examples."""
+        unified = content.replace("\r\n", "\n").replace("\r", "\n")
+        return _transform_outside_fences(unified, self._format_table_block)
+
+    def _format_table_block(self, content: str) -> str:
         """Format all Markdown tables in the content.
+
+        Line-based and regex-free: only well-formed rows (leading *and*
+        trailing ``|``, with at least one cell) are treated as tables, so a
+        malformed row can never trigger the catastrophic backtracking
+        described in https://github.com/Tencent/WeKnora/issues/2768.
+        CRLF/CR input is normalized to LF before scanning.
 
         Args:
             content: Raw Markdown text containing tables
@@ -68,11 +254,8 @@ class MarkdownTableUtil:
             Formatted Markdown text with standardized table formatting
         """
 
-        def process_align(match: Match[str]) -> str:
-            """Process alignment row to standardize format."""
-            # Split by | and remove empty strings
-            columns = [col.strip() for col in match.group(0).split("|") if col.strip()]
-
+        def format_alignment_row(prefix: str, columns: List[str]) -> str:
+            """Standardize an alignment row, preserving ``:`` markers."""
             processed = []
             for col in columns:
                 # Preserve left alignment marker (:---)
@@ -80,27 +263,39 @@ class MarkdownTableUtil:
                 # Preserve right alignment marker (---:)
                 right_colon = ":" if col.endswith(":") else ""
                 processed.append(left_colon + "---" + right_colon)
-
-            # Preserve original indentation
-            prefix = match.group(1)
             return prefix + "| " + " | ".join(processed) + " |"
 
-        def process_line(match: Match[str]) -> str:
-            """Process regular table row to standardize format."""
-            # Split by | and remove empty strings
-            columns = [col.strip() for col in match.group(0).split("|") if col.strip()]
-
-            # Preserve original indentation
-            prefix = match.group(1)
+        def format_data_row(prefix: str, columns: List[str]) -> str:
+            """Standardize a header or data row."""
             return prefix + "| " + " | ".join(columns) + " |"
 
-        formatted_content = content
-        # First format regular rows (header and data)
-        formatted_content = self.line_pattern.sub(process_line, formatted_content)
-        # Then format alignment rows (must be done after to avoid conflicts)
-        formatted_content = self.align_pattern.sub(process_align, formatted_content)
-
-        return formatted_content
+        # Unify CRLF/CR first so a trailing ``\r`` left by split("\n") cannot
+        # be mistaken for "ends with |" via str.rstrip(), and so we do not
+        # emit mixed line endings. Trailing newlines are preserved.
+        unified = content.replace("\r\n", "\n").replace("\r", "\n")
+        lines = unified.split("\n")
+        out: List[str] = []
+        for line in lines:
+            stripped = line.lstrip(" \t")
+            # A row must both begin and end with a pipe to be a table row;
+            # anything else is passed through unchanged. This also keeps
+            # unclosed rows (the old regex's exponential worst case) cheap.
+            # rstrip only spaces/tabs (old ``\|[\t ]*$``), not all whitespace.
+            if stripped.startswith("|") and line.rstrip(" \t").endswith("|"):
+                prefix = line[: len(line) - len(stripped)]
+                columns = self._split_row_cells(line)
+                # Lone "|" is not a table row: the old line_pattern required
+                # opening *and* closing pipes. Formatting it to "|  |" would
+                # let normalize_spurious_table_prefixes drop the line.
+                if not columns:
+                    out.append(line)
+                elif self._is_alignment_row(line):
+                    out.append(format_alignment_row(prefix, columns))
+                else:
+                    out.append(format_data_row(prefix, columns))
+            else:
+                out.append(line)
+        return self.normalize_spurious_table_prefixes("\n".join(out))
 
     @staticmethod
     def _self_test():
@@ -176,11 +371,17 @@ class MarkdownImageUtil:
 
     def __init__(self):
         # Pattern to match base64 embedded images
-        # Captures: (1) alt text, (2) image format, (3) base64 data
-        # Alt text uses .*? (non-greedy) to allow literal ] (e.g. Windows paths).
+        # Captures alt text, image format, base64 data, and an optional title.
+        # Keep literal ] in alt text, but stop at a preceding image's own
+        # destination or reference label so its opener cannot claim this image.
         # MIME subtype uses [^;]+ to handle types with hyphens like x-emf.
+        # Match the base64 run atomically to avoid backtracking on long images.
         self.b64_pattern = re.compile(
-            r"!\[(.*?)\]\(data:image/([^;]+);base64,([^\)]+)\)"
+            r"!\[((?:\\[^\n]|[^]\\\n]|\](?![\[(]))*)\]\(data:image/([^;]+);base64,"
+            r"(?:(?=(?P<data>[A-Za-z0-9+/= \t\r\n]+))(?P=data)"
+            r"(?:(?<=[ \t\r\n])(?P<title>"
+            r"\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*'|\((?:\\.|[^()\\])*\)))?"
+            r"[ \t\r\n]*|(?P<raw>[^)]+))\)"
         )
         # Pattern to match regular image syntax (alt text allows ])
         self.image_pattern = re.compile(r"!\[(.*?)\]\(([^)]+)\)")
@@ -240,7 +441,7 @@ class MarkdownImageUtil:
         path_prefix: Optional[str] = None,
         replace: bool = True,
     ) -> Tuple[str, Dict[str, bytes]]:
-        """Extract and decode base64 embedded images from Markdown.
+        """Extract and decode base64 images outside fenced and inline code.
 
         This method finds all base64-encoded images in the Markdown content,
         decodes them to binary format, generates unique filenames, and
@@ -270,7 +471,8 @@ class MarkdownImageUtil:
             """Replacement function for each base64 image match."""
             title = match.group(1)  # Alt text
             img_ext = match.group(2)  # Image format (png, jpg, etc.)
-            img_b64 = match.group(3)  # Base64 encoded data
+            img_b64 = match.group("data") or match.group("raw")
+            image_title = match.group("title")
 
             # Decode base64 string to bytes
             image_byte = endecode.encode_image(img_b64, errors="ignore")
@@ -289,9 +491,33 @@ class MarkdownImageUtil:
                 return match.group(0)
 
             # Replace base64 data with file path reference
-            return f"![{title}]({image_path})"
+            suffix = f" {image_title}" if image_title else ""
+            return f"![{title}]({image_path}{suffix})"
 
-        text = self.b64_pattern.sub(repl, content)
+        def extract_prose(prose: str) -> str:
+            spans = iter(_inline_code_spans(prose))
+            span = next(spans, None)
+
+            def replace_image(match: Match[str]) -> str:
+                nonlocal span
+                escapes = 0
+                index = match.start() - 1
+                while index >= 0 and match.string[index] == "\\":
+                    escapes += 1
+                    index -= 1
+                if escapes % 2:
+                    # An odd backslash run escapes the marker, so Markdown
+                    # renders text here rather than an image.
+                    return match.group(0)
+                while span is not None and span[1] <= match.start():
+                    span = next(spans, None)
+                if span is not None and span[0] <= match.start() < span[1]:
+                    return match.group(0)
+                return repl(match)
+
+            return self.b64_pattern.sub(replace_image, prose)
+
+        text = _transform_outside_fences(content, extract_prose)
         logger.debug(f"Extracted {len(images)} base64 images from markdown")
         return text, images
 

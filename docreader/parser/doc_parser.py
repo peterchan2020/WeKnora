@@ -1,93 +1,17 @@
 import logging
 import os
 import subprocess
+import time
+from pathlib import Path
 from typing import List, Optional
 
 import textract
 
-from docreader.config import CONFIG
 from docreader.models.document import Document
 from docreader.parser.docx2_parser import Docx2Parser
+from docreader.parser.docx_merge import fill_vertical_merged_cells_docx
+from docreader.parser.office_process import SandboxExecutor
 from docreader.utils.tempfile import TempDirContext, TempFileContext
-
-logger = logging.getLogger(__name__)
-
-
-class SandboxExecutor:
-    """Sandbox executor for running commands with proxy configuration"""
-
-    def __init__(self, proxy: Optional[str] = None, default_timeout: int = 60):
-        """Initialize sandbox executor with configuration
-
-        Args:
-            proxy: Proxy URL to use for network access. If None, will use WEB_PROXY environment variable
-            default_timeout: Default timeout in seconds for command execution
-        """
-        # Get proxy from parameter, environment variable, or use default blocking proxy
-        # Use 'or None' to convert empty string to None, then apply default value
-        self.proxy = proxy or CONFIG.external_https_proxy or "http://128.0.0.1:1"
-        self.default_timeout = default_timeout
-
-    def execute_in_sandbox(self, cmd: List[str]) -> tuple:
-        """Execute command in sandbox with proxy configuration
-
-        Args:
-            cmd: Command to execute
-
-        Returns:
-            Tuple of (stdout, stderr, returncode)
-        """
-        # Try different sandbox methods in order of preference
-        sandbox_methods = [
-            self._execute_with_proxy,
-        ]
-
-        for method in sandbox_methods:
-            try:
-                return method(cmd)
-            except Exception as e:
-                logger.warning(f"Sandbox method {method.__name__} failed: {e}")
-                continue
-
-        raise RuntimeError("All sandbox methods failed")
-
-    def _execute_with_proxy(self, cmd: List[str]) -> tuple:
-        """Execute command with proxy configuration
-
-        Args:
-            cmd: Command to execute
-
-        Returns:
-            Tuple of (stdout, stderr, returncode)
-        """
-        # Set up environment with proxy configuration
-        env = os.environ.copy()
-        if self.proxy:
-            env["http_proxy"] = self.proxy
-            env["https_proxy"] = self.proxy
-            env["HTTP_PROXY"] = self.proxy
-            env["HTTPS_PROXY"] = self.proxy
-
-        logger.info(f"Executing command with proxy: {' '.join(cmd)}")
-        if self.proxy:
-            logger.info(f"Using proxy: {self.proxy}")
-
-        process = subprocess.Popen(
-            cmd,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            env=env,
-        )
-
-        try:
-            stdout, stderr = process.communicate(timeout=self.default_timeout)
-            return stdout, stderr, process.returncode
-        except subprocess.TimeoutExpired:
-            process.kill()
-            raise RuntimeError(
-                f"Command execution timeout after {self.default_timeout} seconds"
-            )
-
 
 logger = logging.getLogger(__name__)
 
@@ -114,8 +38,11 @@ class DocParser(Docx2Parser):
             # self._parse_with_textract,
         ]
 
-        # Save byte content as a temporary file
-        with TempFileContext(content, ".doc") as temp_file_path:
+        # Save byte content as a temporary file, preserving .wps so LibreOffice
+        # can match both MS Word 97-2003 (Kingsoft WPS) and libwps filters.
+        ft = (self.file_type or "doc").lower().lstrip(".")
+        suffix = ".wps" if ft == "wps" else ".doc"
+        with TempFileContext(content, suffix) as temp_file_path:
             for handle in handle_chain:
                 try:
                     document = handle(temp_file_path)
@@ -126,6 +53,13 @@ class DocParser(Docx2Parser):
 
             return Document(content="")
 
+    def convert_bytes_to_docx(self, content: bytes) -> Optional[bytes]:
+        """Convert legacy DOC/WPS bytes to DOCX via LibreOffice."""
+        ft = (self.file_type or "doc").lower().lstrip(".")
+        suffix = ".wps" if ft == "wps" else ".doc"
+        with TempFileContext(content, suffix) as temp_file_path:
+            return self._try_convert_doc_to_docx(temp_file_path)
+
     def _parse_with_docx(self, temp_file_path: str) -> Document:
         logger.info("Multimodal enabled, attempting to extract images from DOC")
 
@@ -133,6 +67,9 @@ class DocParser(Docx2Parser):
         if not docx_content:
             raise RuntimeError("Failed to convert DOC to DOCX")
 
+        # The child parsers retain the DOC type, so their DOCX-only merge
+        # preprocessing does not run for these converted bytes.
+        docx_content = fill_vertical_merged_cells_docx(docx_content)
         logger.info("Successfully converted DOC to DOCX, using DocxParser")
         # Use existing DocxParser to parse the converted docx
         document = super(Docx2Parser, self).parse_into_text(docx_content)
@@ -149,7 +86,7 @@ class DocParser(Docx2Parser):
 
         # Use antiword to extract text directly in sandbox
         cmd = [antiword_path, temp_file_path]
-        logger.info("Executing antiword in sandbox with proxy configuration")
+        logger.info("Executing antiword with networking disabled")
 
         stdout, stderr, returncode = self.sandbox_executor.execute_in_sandbox(cmd)
 
@@ -178,6 +115,9 @@ class DocParser(Docx2Parser):
         Returns:
             Byte stream of DOCX file content, or None if conversion fails
         """
+        with open(doc_path, "rb") as source:
+            if source.read(8) != bytes.fromhex("d0cf11e0a1b11ae1"):
+                return None
         logger.info(f"Converting DOC to DOCX: {doc_path}")
 
         # Check if LibreOffice or OpenOffice is installed
@@ -188,44 +128,74 @@ class DocParser(Docx2Parser):
         # Execute conversion command
         logger.info(f"Using {soffice_path} to convert DOC to DOCX")
 
-        # Create a temporary directory to store the converted file
-        with TempDirContext() as temp_dir:
-            cmd = [
-                soffice_path,
-                "--headless",
-                "--convert-to",
-                "docx",
-                "--outdir",
-                temp_dir,
-                doc_path,
-            ]
-            logger.info(f"Running command in sandbox: {' '.join(cmd)}")
-
-            # Execute in sandbox with proxy configuration
-            stdout, stderr, returncode = self.sandbox_executor.execute_in_sandbox(cmd)
-
-            if returncode != 0:
-                logger.warning(
-                    f"Error converting DOC to DOCX: {stderr.decode('utf-8')}"
+        # LibreOffice shares a single user profile by default, so concurrent
+        # `soffice` invocations contend for the same profile lock and the loser
+        # silently fails to convert. Give each attempt a dedicated profile dir
+        # and retry a few times so concurrent requests don't fall back to the
+        # lower-fidelity antiword path.
+        max_attempts = 3
+        for attempt in range(1, max_attempts + 1):
+            # Create a temporary directory to store the converted file
+            with TempDirContext() as temp_dir, TempDirContext() as profile_dir:
+                user_installation = Path(profile_dir).as_uri()
+                cmd = [
+                    soffice_path,
+                    "--headless",
+                    f"-env:UserInstallation={user_installation}",
+                    "--convert-to",
+                    "docx",
+                    "--outdir",
+                    temp_dir,
+                    doc_path,
+                ]
+                logger.info(
+                    f"Running command in sandbox (attempt {attempt}/{max_attempts}): "
+                    f"{' '.join(cmd)}"
                 )
-                return None
 
-            # Find the converted file
-            docx_file = [
-                file for file in os.listdir(temp_dir) if file.endswith(".docx")
-            ]
-            logger.info(f"Found {len(docx_file)} DOCX file(s) in temporary directory")
-            for file in docx_file:
-                converted_file = os.path.join(temp_dir, file)
-                logger.info(f"Found converted file: {converted_file}")
+                # Run with the same offline policy as spreadsheet and slide conversion
+                stdout, stderr, returncode = self.sandbox_executor.execute_in_sandbox(
+                    cmd
+                )
 
-                # Read the converted file content
-                with open(converted_file, "rb") as f:
-                    docx_content = f.read()
-                    logger.info(
-                        f"Successfully read DOCX file, size: {len(docx_content)}"
+                if returncode != 0:
+                    logger.warning(
+                        f"Error converting DOC to DOCX (attempt {attempt}/"
+                        f"{max_attempts}): {stderr.decode('utf-8', errors='ignore')}"
                     )
-                    return docx_content
+                    if attempt < max_attempts:
+                        time.sleep(0.5 * attempt)
+                        continue
+                    return None
+
+                # Find the converted file
+                docx_file = [
+                    file for file in os.listdir(temp_dir) if file.endswith(".docx")
+                ]
+                logger.info(
+                    f"Found {len(docx_file)} DOCX file(s) in temporary directory"
+                )
+                for file in docx_file:
+                    converted_file = os.path.join(temp_dir, file)
+                    logger.info(f"Found converted file: {converted_file}")
+
+                    # Read the converted file content
+                    from docreader.parser.archive_limits import read_converted
+
+                    with open(converted_file, "rb") as f:
+                        docx_content = read_converted(f)
+                        logger.info(
+                            f"Successfully read DOCX file, size: {len(docx_content)}"
+                        )
+                        return docx_content
+
+                # Conversion reported success but produced no docx; retry.
+                logger.warning(
+                    f"No DOCX produced despite success (attempt {attempt}/"
+                    f"{max_attempts})"
+                )
+                if attempt < max_attempts:
+                    time.sleep(0.5 * attempt)
         return None
 
     def _try_find_executable_path(

@@ -1,14 +1,18 @@
 package types
 
-import "maps"
+import (
+	"context"
+	"maps"
+	"slices"
+	"strings"
+)
 
 // PipelineRequest holds immutable configuration set once at the request entry point.
 type PipelineRequest struct {
-	SessionID    string `json:"session_id"`
-	UserID       string `json:"user_id"`
-	Query        string `json:"query,omitempty"`
-	EnableMemory bool   `json:"enable_memory"`
-	MaxRounds    int    `json:"max_rounds"`
+	SessionID string `json:"session_id"`
+	UserID    string `json:"user_id"`
+	Query     string `json:"query,omitempty"`
+	MaxRounds int    `json:"max_rounds"`
 
 	// Knowledge base retrieval parameters
 	KnowledgeBaseIDs []string      `json:"knowledge_base_ids"`
@@ -18,11 +22,30 @@ type PipelineRequest struct {
 	KeywordThreshold float64       `json:"keyword_threshold"`
 	EmbeddingTopK    int           `json:"embedding_top_k"`
 	VectorDatabase   string        `json:"vector_database"`
+	// DisableVectorMatch / DisableKeywordsMatch turn off one recall path for
+	// every search target. Set by the knowledge-search API.
+	DisableVectorMatch   bool `json:"disable_vector_match,omitempty"`
+	DisableKeywordsMatch bool `json:"disable_keywords_match,omitempty"`
+	// ParentSlotAggregation collapses hits that share a ParentChunkID into one
+	// top-k slot, so sibling children of the same parent cannot crowd out other
+	// pages. Set by the knowledge-search API; off by default.
+	ParentSlotAggregation bool `json:"parent_slot_aggregation,omitempty"`
+
+	// QueryImage is set when the caller submits an image to search by
+	// similarity instead of by text. Vector recall then embeds the image with
+	// the KB's image-capable embedding model; Query text still feeds keyword
+	// recall and rerank. Runtime only — never persisted or echoed.
+	QueryImage          []byte `json:"-"`
+	QueryImageMediaType string `json:"-"`
 
 	// Rerank parameters
 	RerankModelID   string  `json:"rerank_model_id"`
 	RerankTopK      int     `json:"rerank_top_k"`
 	RerankThreshold float64 `json:"rerank_threshold"`
+
+	// ChatModelTenantID is set internally after authorizing the source KB.
+	// It scopes only ChatModelID lookups, never retrieval or message storage.
+	ChatModelTenantID uint64 `json:"-"`
 
 	// Chat model parameters
 	ChatModelID      string           `json:"chat_model_id"`
@@ -30,6 +53,9 @@ type PipelineRequest struct {
 	FallbackStrategy FallbackStrategy `json:"fallback_strategy"`
 	FallbackResponse string           `json:"fallback_response"`
 	FallbackPrompt   string           `json:"fallback_prompt"`
+	// CitationEnabled controls only final knowledge/web source citations. Nil
+	// defaults to true for requests and agents created before this option existed.
+	CitationEnabled *bool `json:"citation_enabled,omitempty"`
 
 	// Rewrite parameters
 	EnableRewrite        bool   `json:"enable_rewrite"`
@@ -59,6 +85,10 @@ type PipelineRequest struct {
 	// File attachments support
 	Attachments MessageAttachments `json:"-"`
 
+	// IntentPromptOverrides holds agent-level intent prompt overrides for the
+	// query-understanding stage. Empty values fall back to tenant/global defaults.
+	IntentPromptOverrides map[string]string `json:"-"`
+
 	// Misc request-scoped config
 	TenantID            uint64 `json:"-"`
 	WebSearchEnabled    bool   `json:"-"`
@@ -67,6 +97,20 @@ type PipelineRequest struct {
 	WebFetchEnabled     bool   `json:"-"` // Auto-fetch full page content for web search results after rerank
 	WebFetchTopN        int    `json:"-"` // Max pages to fetch (default 3)
 	Language            string `json:"-"`
+}
+
+// ChatModelContext scopes initialization of the selected chat model only.
+// Dedicated query-understanding and vision models retain their own request scope.
+func (c *PipelineRequest) ChatModelContext(ctx context.Context) context.Context {
+	if c.ChatModelTenantID == 0 {
+		return ctx
+	}
+	return WithExecutionTenant(ctx, c.ChatModelTenantID)
+}
+
+// CitationsEnabled returns the effective citation setting for this request.
+func (c *PipelineRequest) CitationsEnabled() bool {
+	return c == nil || c.CitationEnabled == nil || *c.CitationEnabled
 }
 
 // QueryIntent represents the classified intent of a user query.
@@ -90,11 +134,65 @@ const (
 // which also considers the WebSearchEnabled flag.
 func (i QueryIntent) NeedsKBRetrieval() bool {
 	switch i {
-	case IntentKBSearch, IntentClarification, IntentSummarize, "":
+	case IntentKBSearch, IntentClarification, "":
 		return true
 	default:
 		return false
 	}
+}
+
+// Retrieval stage names recorded on RetrievalTruncation.Stage, in pipeline
+// order.
+const (
+	// RetrievalStageRerank is the CHUNK_RERANK stage, which drops candidates
+	// through threshold rejection, its candidate cap or its MMR top-k.
+	RetrievalStageRerank = "rerank"
+	// RetrievalStageMerge is the CHUNK_MERGE fallback cut to RerankTopK, taken
+	// when rerank produced nothing to merge.
+	RetrievalStageMerge = "merge"
+	// RetrievalStageFilterTopK is the FILTER_TOP_K stage.
+	RetrievalStageFilterTopK = "filter_top_k"
+)
+
+// DataAnalysisFailure records that automated SQL data analysis on a retrieved
+// tabular document was attempted and failed, so the answer prompt can warn the
+// model not to manually calculate exact aggregates from partial text excerpts.
+type DataAnalysisFailure struct {
+	FileName string
+	Reason   string
+}
+
+// RetrievalTruncation records that the passages in the model context are a
+// subset of this turn's ranked candidates.
+//
+// Stage is the first pipeline stage that dropped candidates and Candidates is
+// the number of candidate passages that stage received, so the pair always
+// describes one population: the retrieval set that entered the ranked filter
+// chain (rerank → merge → FILTER_TOP_K). Candidates is a pipeline-local count
+// of retrieved passages — never the number of matches in the knowledge base,
+// which retrieval never computes — and a later, narrower cut never replaces
+// it. How many of those candidates the prompt actually shows is counted where
+// the prompt is built, so the caveat is only emitted when the context really
+// is a subset.
+type RetrievalTruncation struct {
+	Stage      string `json:"stage"`
+	Candidates int    `json:"candidates"`
+}
+
+// RecordRetrievalCut notes that a ranked-list stage dropped candidate passages
+// before the model context was built. candidates is the population that stage
+// received, read before the cut; it must never be a knowledge-base match count,
+// which retrieval does not compute at this depth.
+//
+// The first cut wins. Later stages only see an equal or narrower population
+// (FILTER_TOP_K cuts merge output, merge's fallback cuts the search output), so
+// letting them overwrite the record would restate the candidate pool as
+// something smaller than what retrieval produced and hide how much was dropped.
+func (c *ChatManage) RecordRetrievalCut(stage string, candidates int) {
+	if c == nil || c.Truncation != nil || candidates <= 0 {
+		return
+	}
+	c.Truncation = &RetrievalTruncation{Stage: stage, Candidates: candidates}
 }
 
 // PipelineState holds mutable intermediate data that plugins read and write
@@ -103,20 +201,44 @@ type PipelineState struct {
 	RewriteQuery string      `json:"rewrite_query,omitempty"`
 	Intent       QueryIntent `json:"intent,omitempty"`
 	History      []*History  `json:"history,omitempty"`
+	// HistoryLoaded records that History was fetched this turn, so an empty
+	// History (a first turn) is not fetched again by a later stage.
+	HistoryLoaded bool `json:"-"`
 
-	SearchResult         []*SearchResult   `json:"-"`
-	RerankResult         []*SearchResult   `json:"-"`
-	MergeResult          []*SearchResult   `json:"-"`
-	Entity               []string          `json:"-"`
-	EntityKBIDs          []string          `json:"-"`
-	EntityKnowledge      map[string]string `json:"-"`
-	GraphResult          *GraphData        `json:"-"`
-	UserContent          string            `json:"-"`
-	RenderedContexts     string            `json:"-"`
-	ChatResponse         *ChatResponse     `json:"-"`
-	ImageDescription     string            `json:"-"`
-	QuotedContext        string            `json:"-"` // Quoted message text, injected at LLM prompt stage
-	SystemPromptOverride string            `json:"-"`
+	SearchResult     []*SearchResult `json:"-"`
+	RerankResult     []*SearchResult `json:"-"`
+	MergeResult      []*SearchResult `json:"-"`
+	Entity           []string        `json:"-"`
+	EntityKBIDs      []string        `json:"-"`
+	GraphResult      *GraphData      `json:"-"`
+	UserContent      string          `json:"-"`
+	RenderedContexts string          `json:"-"`
+	// ContextImages are retrieved images, as data URIs, shown to a vision
+	// chat model beside the contexts they belong to; see INTO_CHAT_MESSAGE.
+	ContextImages []string `json:"-"`
+	// ContextImageChunkIDs identifies the source of each image for final model handle rendering.
+	ContextImageChunkIDs []string      `json:"-"`
+	ChatResponse         *ChatResponse `json:"-"`
+	ImageDescription     string        `json:"-"`
+	QuotedContext        string        `json:"-"` // Quoted message text, injected at LLM prompt stage
+	SystemPromptOverride string        `json:"-"`
+	// Truncation records the first ranked-list cut this turn: the stage that
+	// dropped candidates and the size of the candidate pool it cut. Nil when
+	// no stage dropped anything, so a prompt only carries the caveat when its
+	// context really is a subset.
+	Truncation *RetrievalTruncation `json:"-"`
+
+	// MemoryPrompt is the long-term memory envelope appended to the system
+	// prompt for this turn, empty when memory is off or nothing matched.
+	MemoryPrompt string `json:"-"`
+	// UsedMemories mirrors MemoryPrompt in structured form so the answer can
+	// tell the user which memories it saw.
+	UsedMemories UsedMemories `json:"-"`
+	// RerankDiagnostics records what the rerank stage did this turn.
+	RerankDiagnostics *RerankDiagnostics `json:"-"`
+	// DataAnalysisFailure is non-nil when DATA_ANALYSIS attempted to load or
+	// query a tabular document and failed.
+	DataAnalysisFailure *DataAnalysisFailure `json:"-"`
 }
 
 // PipelineContext holds runtime context for the current pipeline execution.
@@ -138,12 +260,31 @@ type ChatManage struct {
 // NeedsRetrieval returns true when the current pipeline execution should
 // run the retrieval stages (search, rerank, merge, etc.).
 // For IntentWebSearch, retrieval is only needed if web search is enabled;
-// for all other intents it delegates to QueryIntent.NeedsKBRetrieval().
+// otherwise the intent prompt (intent_prompts.yaml "web_search") tells the
+// user web search is unavailable. All other intents delegate to
+// QueryIntent.NeedsKBRetrieval().
 func (c *ChatManage) NeedsRetrieval() bool {
 	if c.Intent == IntentWebSearch {
 		return c.WebSearchEnabled
 	}
 	return c.Intent.NeedsKBRetrieval()
+}
+
+// NormalizeQueryIntent maps a model-produced intent label onto a known
+// intent. Case and separators are forgiven ("KB-Search" → kb_search); an
+// unknown label becomes the empty intent, which retrieves. Taking the label
+// verbatim turned any unexpected value into "no retrieval", so the answer
+// was generated without the knowledge base and without an error.
+func NormalizeQueryIntent(raw string) QueryIntent {
+	label := strings.ToLower(strings.TrimSpace(raw))
+	label = strings.NewReplacer("-", "_", " ", "_").Replace(label)
+	switch intent := QueryIntent(label); intent {
+	case IntentKBSearch, IntentWebSearch, IntentGreeting, IntentChitchat, IntentFollowUp,
+		IntentImageOnly, IntentDocOnly, IntentSummarize, IntentClarification:
+		return intent
+	default:
+		return ""
+	}
 }
 
 // Clone creates a deep copy of the ChatManage object.
@@ -161,10 +302,18 @@ func (c *ChatManage) Clone() *ChatManage {
 		if t != nil {
 			kidsCopy := make([]string, len(t.KnowledgeIDs))
 			copy(kidsCopy, t.KnowledgeIDs)
+			tagIDsCopy := make([]string, len(t.TagIDs))
+			copy(tagIDsCopy, t.TagIDs)
+			scopeTagIDsCopy := make([]string, len(t.ScopeTagIDs))
+			copy(scopeTagIDsCopy, t.ScopeTagIDs)
 			searchTargets[i] = &SearchTarget{
-				Type:            t.Type,
-				KnowledgeBaseID: t.KnowledgeBaseID,
-				KnowledgeIDs:    kidsCopy,
+				Type:                    t.Type,
+				KnowledgeBaseID:         t.KnowledgeBaseID,
+				TenantID:                t.TenantID,
+				KnowledgeIDs:            kidsCopy,
+				TagIDs:                  tagIDsCopy,
+				ScopeTagIDs:             scopeTagIDsCopy,
+				DisableRecallThresholds: t.DisableRecallThresholds,
 			}
 		}
 	}
@@ -176,15 +325,11 @@ func (c *ChatManage) Clone() *ChatManage {
 	entityKBIDs := make([]string, len(c.EntityKBIDs))
 	copy(entityKBIDs, c.EntityKBIDs)
 
-	entityKnowledge := make(map[string]string)
-	maps.Copy(entityKnowledge, c.EntityKnowledge)
-
 	return &ChatManage{
 		PipelineRequest: PipelineRequest{
 			Query:                    c.Query,
 			SessionID:                c.SessionID,
 			UserID:                   c.UserID,
-			EnableMemory:             c.EnableMemory,
 			MaxRounds:                c.MaxRounds,
 			KnowledgeBaseIDs:         knowledgeBaseIDs,
 			KnowledgeIDs:             knowledgeIDs,
@@ -193,14 +338,19 @@ func (c *ChatManage) Clone() *ChatManage {
 			KeywordThreshold:         c.KeywordThreshold,
 			EmbeddingTopK:            c.EmbeddingTopK,
 			VectorDatabase:           c.VectorDatabase,
+			DisableVectorMatch:       c.DisableVectorMatch,
+			DisableKeywordsMatch:     c.DisableKeywordsMatch,
+			ParentSlotAggregation:    c.ParentSlotAggregation,
 			RerankModelID:            c.RerankModelID,
 			RerankTopK:               c.RerankTopK,
 			RerankThreshold:          c.RerankThreshold,
 			ChatModelID:              c.ChatModelID,
+			ChatModelTenantID:        c.ChatModelTenantID,
 			SummaryConfig:            c.SummaryConfig,
 			FallbackStrategy:         c.FallbackStrategy,
 			FallbackResponse:         c.FallbackResponse,
 			FallbackPrompt:           c.FallbackPrompt,
+			CitationEnabled:          c.CitationEnabled,
 			EnableRewrite:            c.EnableRewrite,
 			EnableQueryExpansion:     c.EnableQueryExpansion,
 			RewritePromptSystem:      c.RewritePromptSystem,
@@ -221,6 +371,7 @@ func (c *ChatManage) Clone() *ChatManage {
 			WebFetchEnabled:          c.WebFetchEnabled,
 			WebFetchTopN:             c.WebFetchTopN,
 			Language:                 c.Language,
+			IntentPromptOverrides:    maps.Clone(c.IntentPromptOverrides),
 		},
 		PipelineState: PipelineState{
 			RewriteQuery:         c.RewriteQuery,
@@ -228,10 +379,13 @@ func (c *ChatManage) Clone() *ChatManage {
 			ImageDescription:     c.ImageDescription,
 			QuotedContext:        c.QuotedContext,
 			SystemPromptOverride: c.SystemPromptOverride,
+			MemoryPrompt:         c.MemoryPrompt,
+			UsedMemories:         append(UsedMemories(nil), c.UsedMemories...),
 			RenderedContexts:     c.RenderedContexts,
+			ContextImages:        slices.Clone(c.ContextImages),
+			ContextImageChunkIDs: slices.Clone(c.ContextImageChunkIDs),
 			Entity:               entity,
 			EntityKBIDs:          entityKBIDs,
-			EntityKnowledge:      entityKnowledge,
 		},
 	}
 }
@@ -241,6 +395,7 @@ type EventType string
 
 const (
 	LOAD_HISTORY           EventType = "load_history"
+	MEMORY_RECALL          EventType = "memory_recall"
 	QUERY_UNDERSTAND       EventType = "query_understand"
 	CHUNK_SEARCH           EventType = "chunk_search"
 	CHUNK_SEARCH_PARALLEL  EventType = "chunk_search_parallel"
@@ -253,8 +408,6 @@ const (
 	CHAT_COMPLETION        EventType = "chat_completion"
 	CHAT_COMPLETION_STREAM EventType = "chat_completion_stream"
 	FILTER_TOP_K           EventType = "filter_top_k"
-	MEMORY_RETRIEVAL       EventType = "memory_retrieval"
-	MEMORY_STORAGE         EventType = "memory_storage"
 )
 
 // PipelineBuilder dynamically assembles a pipeline as an ordered list of EventTypes.
@@ -299,9 +452,7 @@ var Pipeline = map[string][]EventType{
 	},
 	"chat_history_stream": {
 		LOAD_HISTORY,
-		MEMORY_RETRIEVAL,
 		CHAT_COMPLETION_STREAM,
-		MEMORY_STORAGE,
 	},
 	"rag": {
 		CHUNK_SEARCH,

@@ -9,7 +9,7 @@ const (
 	// DefaultMaxToolOutput is the default maximum character (rune) count for tool output.
 	// Outputs exceeding this limit are truncated with head + tail preservation.
 	// This counts Unicode characters (runes), not bytes, so CJK text is treated fairly.
-	DefaultMaxToolOutput = 16000
+	DefaultMaxToolOutput = 24000
 
 	// headRatio controls the head/tail split when truncating (70% head, 30% tail).
 	headRatio = 0.7
@@ -54,4 +54,22 @@ func TruncateToolOutput(output string, maxChars int) string {
 		return string(runes[:headSize]) + marker
 	}
 	return string(runes[:headSize]) + marker + string(runes[len(runes)-tailSize:])
+}
+
+// truncatedOutputKeptRanges returns the half-open rune intervals [start, end)
+// of output preserved by TruncateToolOutput(output, maxChars).
+func truncatedOutputKeptRanges(runeCount, maxChars int) [][2]int {
+	if maxChars <= 0 || runeCount <= maxChars {
+		return [][2]int{{0, runeCount}}
+	}
+	usable := maxChars - truncationMarkerReserve
+	if usable <= 0 {
+		return [][2]int{{0, maxChars}}
+	}
+	headSize := int(float64(usable) * headRatio)
+	tailSize := max(usable-headSize, 0)
+	if tailSize == 0 {
+		return [][2]int{{0, headSize}}
+	}
+	return [][2]int{{0, headSize}, {runeCount - tailSize, runeCount}}
 }

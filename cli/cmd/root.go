@@ -4,6 +4,8 @@ package cmd
 import (
 	"context"
 	"fmt"
+	"os"
+	"sort"
 	"strings"
 
 	"github.com/spf13/cobra"
@@ -13,24 +15,69 @@ import (
 	"github.com/Tencent/WeKnora/cli/cmd/auth"
 	chatcmd "github.com/Tencent/WeKnora/cli/cmd/chat"
 	chunkcmd "github.com/Tencent/WeKnora/cli/cmd/chunk"
-	contextcmd "github.com/Tencent/WeKnora/cli/cmd/context"
+	configcmd "github.com/Tencent/WeKnora/cli/cmd/config"
 	"github.com/Tencent/WeKnora/cli/cmd/doc"
 	"github.com/Tencent/WeKnora/cli/cmd/doctor"
 	"github.com/Tencent/WeKnora/cli/cmd/kb"
 	linkcmd "github.com/Tencent/WeKnora/cli/cmd/link"
+	messagecmd "github.com/Tencent/WeKnora/cli/cmd/message"
 	mcpcmd "github.com/Tencent/WeKnora/cli/cmd/mcp"
+	modelcmd "github.com/Tencent/WeKnora/cli/cmd/model"
+	profilecmd "github.com/Tencent/WeKnora/cli/cmd/profile"
 	"github.com/Tencent/WeKnora/cli/cmd/search"
 	sessioncmd "github.com/Tencent/WeKnora/cli/cmd/session"
+	skillscmd "github.com/Tencent/WeKnora/cli/cmd/skills"
 	"github.com/Tencent/WeKnora/cli/internal/build"
 	"github.com/Tencent/WeKnora/cli/internal/cmdutil"
-	"github.com/Tencent/WeKnora/cli/internal/format"
 	"github.com/Tencent/WeKnora/cli/internal/iostreams"
 )
+
+// resolveFormatEarly scans raw argv for --format before cobra's command
+// dispatch. This ensures globalFormatMode is set before any cobra-side
+// validator fires (unknown flag, arg count, etc.), so PrintError routes
+// those errors through the JSON envelope when --format json is in effect.
+//
+// Call order: resolveFormatEarly → cobra Execute → PersistentPreRunE (which
+// re-runs CheckFormatFlag and calls SetFormatMode again with the same value).
+func resolveFormatEarly(args []string) {
+	var mode string
+	for i, a := range args {
+		if a == "--format" && i+1 < len(args) {
+			mode = strings.ToLower(args[i+1])
+			break
+		}
+		if strings.HasPrefix(a, "--format=") {
+			mode = strings.ToLower(strings.TrimPrefix(a, "--format="))
+			break
+		}
+	}
+	if mode == "" {
+		if v := os.Getenv("WEKNORA_FORMAT"); v != "" {
+			mode = strings.ToLower(v)
+		}
+	}
+	switch mode {
+	case "ndjson", "text":
+		cmdutil.SetFormatMode(mode)
+	default:
+		// "json", "" (no flag/env), or an invalid value all route the cobra-side
+		// error through the JSON envelope. Cobra parse errors fire before
+		// PersistentPreRunE runs ResolveDefault, so we apply the same default
+		// here (DefaultFormatMode) — otherwise the error path would emit prose
+		// while the success path emits the envelope.
+		cmdutil.SetFormatMode(string(cmdutil.DefaultFormatMode))
+	}
+}
 
 // Execute is the entry point invoked by main(). Returns the process exit code.
 // The passed context is wired to OS signals (SIGINT / SIGTERM) by main so
 // commands that respect cmd.Context() can run their cancellation cleanup.
 func Execute(ctx context.Context) int {
+	// Resolve --format early so cobra-side errors (unknown flag, arg-count
+	// violations) still route through PrintError's JSON envelope path when
+	// --format json is in effect. PersistentPreRunE will call SetFormatMode
+	// again after full flag parse - idempotent when the value matches.
+	resolveFormatEarly(os.Args[1:])
 	root := NewRootCmd(cmdutil.New())
 	if err := root.ExecuteContext(ctx); err != nil {
 		// Errors go to stderr. Stdout stays
@@ -78,7 +125,7 @@ var cobraFlagErrorPrefixes = []string{
 	"requires at least", // MinimumNArgs
 	"requires at most",  // MaximumNArgs
 	"unknown flag",
-	"invalid argument", // pflag type-coercion failure (e.g. --limit=foo)
+	"invalid argument \"", // pflag type-coercion: `invalid argument "foo" for "--flag" flag`
 }
 
 // NewRootCmd builds the cobra tree. Splitting it from Execute() lets tests
@@ -92,7 +139,8 @@ func NewRootCmd(f *cmdutil.Factory) *cobra.Command {
 		Long: `Command-line client for the WeKnora RAG server. Manage knowledge bases
 and documents, run hybrid search, chat with grounded answers, or expose
 a curated read-only MCP tool surface for AI agents.`,
-		Example: `  weknora auth login --host=https://kb.example.com
+		Example: `  weknora profile add prod --host=https://kb.example.com --use
+  weknora auth login
   weknora kb list
   weknora chat "summarise the design doc"
   weknora doctor --format json`,
@@ -104,11 +152,32 @@ a curated read-only MCP tool surface for AI agents.`,
 		// (build commit + date).
 		Version: fmt.Sprintf("%s (commit %s, built %s)", v, commit, date),
 		PersistentPreRunE: func(c *cobra.Command, args []string) error {
-			// Propagate the global --context flag into the Factory for this
-			// invocation only - single-shot override, no disk write.
-			if v, _ := c.Flags().GetString("context"); v != "" {
-				f.ContextOverride = v
+			// Input hygiene: reject control / ANSI-escape / Bidi / zero-width
+			// characters in positional args and supplied flag values before any
+			// work. CLI inputs are untrusted (agent- or content-sourced), and a
+			// smuggled escape stored in a resource name would fire in a human's
+			// terminal on a later list/view. Returns input.invalid_argument (exit 5).
+			if err := cmdutil.CheckSafeArgs(args, c.Flags()); err != nil {
+				return err
 			}
+			// Propagate the global --profile flag (or WEKNORA_PROFILE env) into
+			// the Factory for this invocation only - single-shot override, no disk write.
+			// Flag takes precedence over env; env takes precedence over config file.
+			if v, _ := c.Flags().GetString("profile"); v != "" {
+				f.ProfileOverride = v
+			} else if v := os.Getenv("WEKNORA_PROFILE"); v != "" {
+				f.ProfileOverride = v
+			}
+			// Pin --format mode for cmdutil.PrintError envelope vs prose decision.
+			// Safe on commands that don't register --format: CheckFormatFlag returns
+			// {Mode:""}, ResolveDefault falls back to TTY detection.
+			if fopts, err := cmdutil.CheckFormatFlag(c); err == nil && fopts != nil {
+				fopts.FromEnv()
+				fopts.ResolveDefault(iostreams.IO.IsStdoutTTY())
+				cmdutil.SetFormatMode(string(fopts.Mode))
+			}
+			// Record the resolved profile for envelope.profile and NDJSON init.profile.
+			cmdutil.SetProfile(f.ActiveProfile())
 			// Resolve --log-level / WEKNORA_LOG_LEVEL and apply to the SDK
 			// debug logger before any SDK call is made. Returns a typed error
 			// when --log-level was passed explicitly with an invalid value
@@ -131,16 +200,23 @@ a curated read-only MCP tool surface for AI agents.`,
 	cmd.AddCommand(search.NewCmdSearch(f))
 	cmd.AddCommand(doctor.NewCmd(f))
 	cmd.AddCommand(kb.NewCmd(f))
-	cmd.AddCommand(contextcmd.NewCmd(f))
+	cmd.AddCommand(profilecmd.NewCmd(f))
+	cmd.AddCommand(configcmd.NewCmd(f))
 	cmd.AddCommand(linkcmd.NewCmd(f))
 	cmd.AddCommand(linkcmd.NewCmdUnlink())
 	cmd.AddCommand(doc.NewCmd(f))
 	cmd.AddCommand(apicmd.NewCmd(f))
 	cmd.AddCommand(chatcmd.NewCmd(f))
 	cmd.AddCommand(sessioncmd.NewCmd(f))
+	cmd.AddCommand(messagecmd.NewCmd(f))
 	cmd.AddCommand(agentcmd.NewCmd(f))
+	cmd.AddCommand(modelcmd.NewCmd(f))
 	cmd.AddCommand(chunkcmd.NewCmdChunk(f))
 	cmd.AddCommand(mcpcmd.NewCmd(f))
+	cmd.AddCommand(skillscmd.NewCmd(f))
+	cmd.AddCommand(newCmdExitCodes())
+	cmd.AddCommand(newCmdSchema())
+	installUnknownSubcommandGuard(cmd)
 	return cmd
 }
 
@@ -150,17 +226,20 @@ a curated read-only MCP tool surface for AI agents.`,
 func addGlobalFlags(cmd *cobra.Command) {
 	pf := cmd.PersistentFlags()
 	pf.BoolP("yes", "y", false, "Skip confirmation prompts on destructive operations")
-	pf.String("context", "", "Override the active context for this invocation (no disk write)")
+	pf.String("profile", "", "Override the active profile for this invocation (no disk write)")
 	// --log-level is registered as a persistent (global) flag because the SDK
 	// debug logger is initialised once at factory time before any command runs,
 	// so the flag must be visible on all subcommands. Unlike --format (which
 	// only some commands honour and is registered per-command, Method D),
 	// --log-level applies uniformly to all SDK calls.
 	cmdutil.AddLogLevelFlag(cmd)
-	// NOTE: --format is registered per-command (cmdutil.AddFormatFlag in each
-	// command's NewCmd). Only commands that actually honor --format register
-	// it; cobra rejects --format on others with "unknown flag" rather than
-	// silently ignoring it.
+	// --format and --jq are persistent globals so unknown-subcommand paths
+	// (e.g. `weknora fooo --format json`) reach the typed-envelope guard
+	// instead of being rejected as "unknown flag" exit 2 by cobra. Commands
+	// that don't produce JSON output (e.g. `completion bash`) ignore the flag
+	// rather than error — the unified agent contract is worth the trade.
+	pf.String("format", "", "Output format: text | json | ndjson (default: json; env: WEKNORA_FORMAT)")
+	pf.StringP("jq", "q", "", "Filter JSON output using a jq `expression` (requires --format json|ndjson)")
 }
 
 // versionFields enumerates the fields surfaced for `--format json` discovery on
@@ -182,20 +261,85 @@ func newVersionCmd(f *cmdutil.Factory) *cobra.Command {
 			fopts.ResolveDefault(iostreams.IO.IsStdoutTTY())
 			v, commit, date := build.Info()
 			if fopts.WantsJSON() {
-				return format.WriteJSONFiltered(
-					c.OutOrStdout(),
-					map[string]string{
-						"version": v,
-						"commit":  commit,
-						"date":    date,
-					},
-					nil, fopts.JQ,
-				)
+				return fopts.Emit(c.OutOrStdout(), map[string]string{
+					"version": v,
+					"commit":  commit,
+					"date":    date,
+				}, nil)
 			}
 			fmt.Fprintf(c.OutOrStdout(), "weknora %s (commit %s, built %s)\n", v, commit, date)
 			return nil
 		},
 	}
 	cmdutil.AddFormatFlag(cmd, versionFields...)
+	cmdutil.SetAgentHelp(cmd, cmdutil.AgentHelp{
+		UsedFor:  "show CLI build metadata (version, commit, build date)",
+		Examples: []string{"weknora version --format json"},
+		Output:   "envelope.data is {version, commit, date}",
+	})
 	return cmd
+}
+
+// installUnknownSubcommandGuard recursively attaches a RunE that emits a typed
+// envelope error when a parent command is invoked with no matching subcommand
+// (e.g. `weknora kb bogus`). Without this, cobra falls back to a free-form
+// "unknown command" string error via legacyArgs validation.
+//
+// cobra's legacyArgs (args.go) fires at Find() time when Args == nil:
+// for root commands it rejects any unrecognised positional before RunE runs.
+// Setting cobra.ArbitraryArgs bypasses that check so our RunE receives the
+// unknown arg and can emit the typed envelope instead.
+func installUnknownSubcommandGuard(cmd *cobra.Command) {
+	if cmd.HasSubCommands() && cmd.Run == nil && cmd.RunE == nil {
+		cmd.RunE = unknownSubcommandRunE
+		cmd.Args = cobra.ArbitraryArgs
+	}
+	for _, c := range cmd.Commands() {
+		installUnknownSubcommandGuard(c)
+	}
+}
+
+func unknownSubcommandRunE(cmd *cobra.Command, args []string) error {
+	// Group command invoked with no subcommand (e.g. `weknora kb`):
+	// show help rather than emit a confusing `unknown ""` error.
+	if len(args) == 0 {
+		return cmd.Help()
+	}
+	unknown := args[0]
+	available := availableSubcommandNames(cmd)
+	// Lead with a "did you mean" when there's a plausible typo, so an agent
+	// gets a single actionable fix instead of scanning the whole list.
+	hint := fmt.Sprintf("available subcommands: %s", strings.Join(available, ", "))
+	suggestions := cmdutil.SuggestClosest(unknown, available)
+	if len(suggestions) > 0 {
+		hint = fmt.Sprintf("did you mean: %s? (available: %s)",
+			strings.Join(suggestions, ", "), strings.Join(available, ", "))
+	}
+	detail := map[string]any{
+		"unknown":      unknown,
+		"command_path": cmd.CommandPath(),
+		"available":    available,
+	}
+	if len(suggestions) > 0 {
+		detail["suggestions"] = suggestions
+	}
+	return cmdutil.NewError(
+		cmdutil.CodeInputUnknownSubcommand,
+		fmt.Sprintf("unknown subcommand %q for %q", unknown, cmd.CommandPath()),
+	).
+		WithHint(hint).
+		WithRetryArgv(append(strings.Fields(cmd.CommandPath()), "--help")).
+		WithDetail(detail)
+}
+
+func availableSubcommandNames(cmd *cobra.Command) []string {
+	var names []string
+	for _, c := range cmd.Commands() {
+		if c.Hidden || c.Name() == "help" || c.Name() == "completion" {
+			continue
+		}
+		names = append(names, c.Name())
+	}
+	sort.Strings(names)
+	return names
 }

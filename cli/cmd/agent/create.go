@@ -42,6 +42,7 @@ type CreateOptions struct {
 	ConfigFileBody     io.Reader
 	ConfigFileKind     string // "yaml" or "json"
 	GenerateSkeleton   bool
+	DryRun             bool
 
 	flags createFlagSet // populated in PreRunE for *Set bits
 }
@@ -58,14 +59,15 @@ type createFlagSet struct {
 }
 
 const agentCreateExample = `  weknora agent create "Support Bot" --model <model-id>
-  weknora agent create "Code Reviewer" --model <model-id> --system-prompt-file ./prompt.md --kb kb_eng --kb kb_arch
+  weknora agent create "Code Reviewer" --model <model-id> --system-prompt-file ./prompt.md --attach-kb kb_eng --attach-kb kb_arch
   weknora agent create "From Template" --model <model-id> --from ag_existing
   weknora agent create --generate-skeleton > my-agent.yaml
   weknora agent create "Tuned" --model <model-id> --config-file ./my-agent.yaml`
 
 const agentCreateLong = `Create a new custom agent.
 
---model is required (an agent without a model cannot invoke). The 7
+--model is required (an agent without a model cannot invoke); discover a
+valid model id with 'weknora model list'. The 7
 optional hot-path flags cover the most frequently set AgentConfig fields;
 for the remaining 27 use --config-file with a YAML or JSON document
 matching the AgentConfig schema (run --generate-skeleton to get a
@@ -75,7 +77,7 @@ Precedence when both a config file and hot-path flags are supplied:
   hot-path flag > config-file value > server default
 
 --from <id> copies an existing agent (SDK CopyAgent) then applies any
-hot-path overrides via UpdateAgent. --kb on --from REPLACES the copied
+hot-path overrides via UpdateAgent. --attach-kb on --from REPLACES the copied
 agent's KB list (not merge) — matches surgical-flag semantics.
 
 AI agents: writes a new resource server-side. Failure surfaces as a
@@ -111,7 +113,7 @@ func NewCmdCreate(f *cmdutil.Factory) *cobra.Command {
 			opts.flags.rerankModelSet = cmd.Flags().Changed("rerank-model")
 			opts.flags.temperatureSet = cmd.Flags().Changed("temperature")
 			opts.flags.kbSelectionModeSet = cmd.Flags().Changed("kb-selection-mode")
-			opts.flags.kbsSet = cmd.Flags().Changed("kb")
+			opts.flags.kbsSet = cmd.Flags().Changed("attach-kb")
 
 			// --temperature is bounded 0.0..2.0. Reject out-of-range
 			// early with a typed input.invalid_argument so users don't
@@ -119,6 +121,12 @@ func NewCmdCreate(f *cmdutil.Factory) *cobra.Command {
 			if opts.flags.temperatureSet && (opts.Temperature < 0.0 || opts.Temperature > 2.0) {
 				return cmdutil.NewError(cmdutil.CodeInputInvalidArgument,
 					fmt.Sprintf("--temperature must be in 0.0..2.0, got %g", opts.Temperature))
+			}
+
+			// Reject an unknown --agent-mode / --kb-selection-mode up front
+			// (typed exit 5) rather than letting the server fail the create.
+			if err := validateAgentModeFlags(&opts.AgentMode, &opts.KBSelectionMode); err != nil {
+				return err
 			}
 
 			if systemPromptFile != "" {
@@ -144,9 +152,44 @@ func NewCmdCreate(f *cmdutil.Factory) *cobra.Command {
 				return err
 			}
 			fopts.ResolveDefault(iostreams.IO.IsStdoutTTY())
+			planArgs := map[string]any{"name": opts.Name}
+			if configFile != "" {
+				planArgs["config"] = configFile
+			}
+			if handled, err := cmdutil.HandleDryRun(cmd, opts.DryRun, cmdutil.DryRunPlan{
+				Action: "agent.create",
+				Args:   planArgs,
+			}); handled {
+				return err
+			}
 			cli, err := f.Client()
 			if err != nil {
 				return err
+			}
+			// Resolve --model / --rerank-model (id or name) and validate they
+			// exist, matching the id-or-name policy of `kb config set`. A bogus name
+			// fails fast here instead of creating an agent whose model never
+			// resolves at run time.
+			if opts.Model, err = cmdutil.ResolveModelRef(cmd.Context(), cli, opts.Model, "KnowledgeQA"); err != nil {
+				return err
+			}
+			if opts.RerankModel, err = cmdutil.ResolveModelRef(cmd.Context(), cli, opts.RerankModel, "Rerank"); err != nil {
+				return err
+			}
+			// Resolve --attach-kb values (id or name) to canonical ids,
+			// matching the --kb flag's id-or-name policy. Without this a raw
+			// name is stored verbatim as a kb_id, silently creating an agent
+			// whose KB reference never resolves at run time.
+			if len(opts.KBs) > 0 {
+				resolved := make([]string, 0, len(opts.KBs))
+				for _, raw := range opts.KBs {
+					id, rerr := cmdutil.ResolveKBFlag(cmd.Context(), cli, raw)
+					if rerr != nil {
+						return rerr
+					}
+					resolved = append(resolved, id)
+				}
+				opts.KBs = resolved
 			}
 			return runCreate(cmd.Context(), opts, fopts, cli)
 		},
@@ -155,17 +198,17 @@ func NewCmdCreate(f *cmdutil.Factory) *cobra.Command {
 	// Required (enforced in PreRunE rather than cmd.MarkFlagRequired so
 	// --generate-skeleton can bypass it — cobra's MarkFlagRequired runs
 	// before PreRunE and would otherwise block the skeleton path).
-	cmd.Flags().StringVar(&opts.Model, "model", "", "LLM model id (required, except with --generate-skeleton)")
+	cmd.Flags().StringVar(&opts.Model, "model", "", "LLM model id or name (required, except with --generate-skeleton)")
 
 	// Hot-path (8 flag names, 7 distinct config fields)
 	cmd.Flags().StringVar(&opts.Description, "description", "", "Agent description")
 	cmd.Flags().StringVar(&opts.SystemPrompt, "system-prompt", "", "System prompt text (mutex with --system-prompt-file)")
 	cmd.Flags().StringVar(&systemPromptFile, "system-prompt-file", "", "Read system prompt from FILE, or '-' for stdin")
 	cmd.MarkFlagsMutuallyExclusive("system-prompt", "system-prompt-file")
-	cmd.Flags().StringVar(&opts.AgentMode, "agent-mode", "", "Agent operating mode: quick-answer | smart-reasoning")
-	cmd.Flags().StringSliceVar(&opts.KBs, "kb", nil, "Attach knowledge base id (repeatable)")
-	cmd.Flags().StringVar(&opts.KBSelectionMode, "kb-selection-mode", "", "KB selection mode: all | selected | none")
-	cmd.Flags().StringVar(&opts.RerankModel, "rerank-model", "", "Rerank model id")
+	cmd.Flags().StringVar(&opts.AgentMode, "agent-mode", "", "Agent operating mode: "+strings.Join(agentModeValues, " | "))
+	cmd.Flags().StringSliceVar(&opts.KBs, "attach-kb", nil, "Attach a knowledge base id (repeatable); aligns with 'agent update --add-kb'")
+	cmd.Flags().StringVar(&opts.KBSelectionMode, "kb-selection-mode", "", "KB selection mode: "+strings.Join(kbSelectionModeValues, " | "))
+	cmd.Flags().StringVar(&opts.RerankModel, "rerank-model", "", "Rerank model id or name")
 	cmd.Flags().Float64Var(&opts.Temperature, "temperature", 0.0, "Generation temperature (0.0..2.0)")
 
 	// Power-user / utility
@@ -174,6 +217,17 @@ func NewCmdCreate(f *cmdutil.Factory) *cobra.Command {
 	cmd.Flags().BoolVar(&opts.GenerateSkeleton, "generate-skeleton", false, "Emit blank AgentConfig YAML to stdout and exit")
 
 	cmdutil.AddFormatFlag(cmd, agentViewFields...)
+	cmdutil.AddDryRunFlag(cmd, &opts.DryRun)
+	cmdutil.SetAgentHelp(cmd, cmdutil.AgentHelp{
+		UsedFor:       "Create a new custom agent. --model is required and accepts a model id or name; --attach-kb (repeatable) accepts KB ids or names. Emits the created Agent object.",
+		RequiredFlags: []string{"<name> (positional)", "--model"},
+		Examples: []string{
+			`weknora agent create "Support Bot" --model gpt-4o`,
+			`weknora agent create "Support Bot" --model gpt-4o --attach-kb kb_eng --system-prompt "You are a support assistant."`,
+			`weknora agent create --generate-skeleton   # print a blank config to fill in (no --model needed)`,
+		},
+		Output: "envelope.data is the created Agent object with id, name, config",
+	})
 	return cmd
 }
 
@@ -218,7 +272,7 @@ func runCreate(ctx context.Context, opts *CreateOptions, fopts *cmdutil.FormatOp
 			base = *copied.Config
 		}
 
-		// --kb on --from REPLACES the copied KB list; when --kb
+		// --attach-kb on --from REPLACES the copied KB list; when --attach-kb
 		// is not set, KnowledgeBasesSet stays false inside applyCreateOverrides
 		// and the copy's KB list passes through unchanged.
 		cfg := applyCreateOverrides(&base, opts)
@@ -253,8 +307,35 @@ func runCreate(ctx context.Context, opts *CreateOptions, fopts *cmdutil.FormatOp
 	return emitAgent(fopts, created)
 }
 
+// agentModeValues / kbSelectionModeValues are the closed server enums for the
+// --agent-mode / --kb-selection-mode flags, sourced from the SDK enumerators so
+// the CLI can't drift from the server vocabulary.
+var (
+	agentModeValues       = cmdutil.EnumStrings(sdk.AllAgentModes())
+	kbSelectionModeValues = cmdutil.EnumStrings(sdk.AllKBSelectionModes())
+)
+
+// validateAgentModeFlags validates and canonicalises --agent-mode and
+// --kb-selection-mode in place against the SDK enums. An empty value passes
+// through (flag unset → no override). Rejecting a typo here gives a fast,
+// typed input.invalid_argument instead of a confusing server-side failure.
+// Shared by `agent create` and `agent update`.
+func validateAgentModeFlags(agentMode, kbSelectionMode *string) error {
+	v, err := cmdutil.ValidateEnum("agent-mode", *agentMode, agentModeValues)
+	if err != nil {
+		return err
+	}
+	*agentMode = v
+	v, err = cmdutil.ValidateEnum("kb-selection-mode", *kbSelectionMode, kbSelectionModeValues)
+	if err != nil {
+		return err
+	}
+	*kbSelectionMode = v
+	return nil
+}
+
 // applyCreateOverrides merges hot-path flag overrides into the base config,
-// then applies the "--kb implies --kb-selection-mode=selected" fallback.
+// then applies the "--attach-kb implies --kb-selection-mode=selected" fallback.
 // Shared by the --from path (base=copied agent's config) and the plain
 // create path (base=zero or --config-file). Keeping both paths on one
 // helper prevents silent divergence when future flags are added.
@@ -270,7 +351,7 @@ func applyCreateOverrides(base *sdk.AgentConfig, opts *CreateOptions) *sdk.Agent
 	}
 	cfg := cmdutil.MergeAgentConfig(base, overrides)
 
-	// --kb without explicit --kb-selection-mode implies "selected".
+	// --attach-kb without explicit --kb-selection-mode implies "selected".
 	if opts.flags.kbsSet && !opts.flags.kbSelectionModeSet && cfg.KBSelectionMode == "" {
 		cfg.KBSelectionMode = "selected"
 	}
@@ -291,12 +372,12 @@ func openConfigFile(path string) (io.Reader, string, error) {
 	return r, kind, nil
 }
 
-// emitAgent writes the Agent to stdout per the v0.4 wire contract (bare
-// SDK shape for --format json, human KV otherwise). Shared by create and edit;
-// defined here for proximity to the create flow.
+// emitAgent writes the Agent to stdout (bare SDK shape for --format json,
+// text KV otherwise). Shared by create and edit; defined here for proximity
+// to the create flow.
 func emitAgent(fopts *cmdutil.FormatOptions, ag *sdk.Agent) error {
 	if fopts.WantsJSON() {
-		return fopts.Emit(iostreams.IO.Out, ag)
+		return fopts.Emit(iostreams.IO.Out, ag, nil)
 	}
 	renderAgent(iostreams.IO.Out, ag)
 	return nil

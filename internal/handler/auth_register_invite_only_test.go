@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/Tencent/WeKnora/internal/config"
@@ -71,7 +72,7 @@ func validRegisterBody() map[string]string {
 	return map[string]string{
 		"username": "alice",
 		"email":    "alice@example.com",
-		"password": "supersecret",
+		"password": "supersecret1",
 	}
 }
 
@@ -89,7 +90,7 @@ func TestRegister_InviteOnlyRejects(t *testing.T) {
 	}
 	h := NewAuthHandler(&config.Config{
 		Auth: &config.AuthConfig{RegistrationMode: config.AuthRegistrationModeInviteOnly},
-	}, us, nil)
+	}, us, nil, nil, nil)
 
 	w := doRegister(t, newRegisterTestRouter(h), validRegisterBody())
 	if w.Code != http.StatusForbidden {
@@ -107,14 +108,17 @@ func TestRegister_SelfServeAllowsRegistration(t *testing.T) {
 	// through by observing the stub being invoked.
 	called := false
 	us := &stubRegisterUserService{
-		register: func(_ context.Context, _ *types.RegisterRequest) (*types.User, error) {
+		register: func(_ context.Context, req *types.RegisterRequest) (*types.User, error) {
 			called = true
+			if req.TenantProvisioning != types.TenantProvisioningCreatePersonal {
+				t.Fatalf("default provisioning = %q, want create_personal", req.TenantProvisioning)
+			}
 			return &types.User{ID: "u1", Email: "alice@example.com"}, nil
 		},
 	}
 	h := NewAuthHandler(&config.Config{
 		Auth: &config.AuthConfig{RegistrationMode: config.AuthRegistrationModeSelfServe},
-	}, us, nil)
+	}, us, nil, nil, nil)
 
 	w := doRegister(t, newRegisterTestRouter(h), validRegisterBody())
 	if w.Code != http.StatusCreated {
@@ -122,6 +126,49 @@ func TestRegister_SelfServeAllowsRegistration(t *testing.T) {
 	}
 	if !called {
 		t.Fatalf("UserService.Register should have been invoked")
+	}
+}
+
+func TestRegister_TenantlessProvisioningFromConfig(t *testing.T) {
+	us := &stubRegisterUserService{
+		register: func(_ context.Context, req *types.RegisterRequest) (*types.User, error) {
+			if req.TenantProvisioning != types.TenantProvisioningTenantless {
+				t.Fatalf("provisioning = %q, want tenantless", req.TenantProvisioning)
+			}
+			return &types.User{ID: "u1", Email: "alice@example.com"}, nil
+		},
+	}
+	h := NewAuthHandler(&config.Config{
+		Auth: &config.AuthConfig{
+			RegistrationMode:  config.AuthRegistrationModeSelfServe,
+			DefaultTenantMode: config.AuthDefaultTenantModeTenantless,
+		},
+	}, us, nil, nil, nil)
+
+	w := doRegister(t, newRegisterTestRouter(h), validRegisterBody())
+	if w.Code != http.StatusCreated {
+		t.Fatalf("tenantless self-serve registration got %d body=%s", w.Code, w.Body.String())
+	}
+}
+
+func TestGetAuthConfigExposesComplexPassword(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	h := &AuthHandler{
+		configInfo: &config.Config{Auth: &config.AuthConfig{
+			RegistrationMode: config.AuthRegistrationModeSelfServe,
+		}},
+		systemSettingSvc: &tenantPolicySettingService{enabled: true},
+	}
+	r := gin.New()
+	r.GET("/auth/config", h.GetAuthConfig)
+	req := httptest.NewRequest(http.MethodGet, "/auth/config", nil)
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", w.Code, w.Body.String())
+	}
+	if !strings.Contains(w.Body.String(), `"complex_password_enabled":true`) {
+		t.Fatalf("body=%s, want complex_password_enabled true", w.Body.String())
 	}
 }
 
@@ -135,10 +182,109 @@ func TestRegister_NilAuthConfigDoesNotPanic(t *testing.T) {
 			return &types.User{ID: "u1", Email: "alice@example.com"}, nil
 		},
 	}
-	h := NewAuthHandler(&config.Config{}, us, nil)
+	h := NewAuthHandler(&config.Config{}, us, nil, nil, nil)
 
 	w := doRegister(t, newRegisterTestRouter(h), validRegisterBody())
 	if w.Code != http.StatusCreated {
 		t.Fatalf("nil Auth config must fall back to allow, got %d body=%s", w.Code, w.Body.String())
+	}
+}
+
+// TestRegister_PreservesPasswordBytes is the regression for #2521.
+// SanitizeForLog is for log output only; applying it to credentials
+// rewrites tabs/newlines/control chars before hashing, so a password
+// that registers successfully cannot be used at login.
+func TestRegister_PreservesPasswordBytes(t *testing.T) {
+	// Password contains a tab and a newline — both are rewritten by
+	// SanitizeForLog (tab → space, newline → space). The handler must
+	// pass the exact original string to UserService.Register.
+	const originalPassword = "abc\t123!\nX"
+
+	var gotPassword string
+	us := &stubRegisterUserService{
+		register: func(_ context.Context, req *types.RegisterRequest) (*types.User, error) {
+			gotPassword = req.Password
+			return &types.User{ID: "u1", Email: "alice@example.com"}, nil
+		},
+	}
+	h := NewAuthHandler(&config.Config{
+		Auth: &config.AuthConfig{RegistrationMode: config.AuthRegistrationModeSelfServe},
+	}, us, nil, nil, nil)
+
+	body := validRegisterBody()
+	body["password"] = originalPassword
+	w := doRegister(t, newRegisterTestRouter(h), body)
+	if w.Code != http.StatusCreated {
+		t.Fatalf("registration with control chars in password must succeed, got %d body=%s",
+			w.Code, w.Body.String())
+	}
+	if gotPassword != originalPassword {
+		t.Fatalf("password mutated before UserService.Register:\n  got  %q\n  want %q",
+			gotPassword, originalPassword)
+	}
+}
+
+// Settings are resolved on every request, for the UI and both registration APIs.
+type registrationModeSettings struct {
+	interfaces.SystemSettingService
+	mode string
+}
+
+func (s *registrationModeSettings) GetString(_ context.Context, key, _, fallback string) string {
+	if key == "auth.registration_mode" {
+		return s.mode
+	}
+	return fallback
+}
+
+func (s *registrationModeSettings) GetBool(_ context.Context, _, _ string, fallback bool) bool {
+	return fallback
+}
+
+func TestRegistrationModeChangesApplyImmediately(t *testing.T) {
+	settings := &registrationModeSettings{}
+	h := &AuthHandler{
+		configInfo: &config.Config{
+			Auth: &config.AuthConfig{RegistrationMode: config.AuthRegistrationModeInviteOnly},
+		},
+		systemSettingSvc: settings,
+		userService:      &invitedRegistrationUserService{},
+		tenantService:    &invitedRegistrationTenantService{},
+		invitationSvc:    &invitedRegistrationInvitationService{},
+	}
+	r := newRegisterTestRouter(h)
+	r.POST("/auth/register-by-invite", h.RegisterByInvite)
+	r.GET("/auth/config", h.GetAuthConfig)
+	for _, mode := range []string{
+		config.AuthRegistrationModeInviteRegister,
+		config.AuthRegistrationModeSelfServe,
+		config.AuthRegistrationModeInviteOnly,
+	} {
+		settings.mode = mode
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/auth/config", nil))
+		var cfg struct {
+			RegistrationMode string `json:"registration_mode"`
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &cfg); err != nil || cfg.RegistrationMode != mode {
+			t.Fatalf("config must expose live mode %q: %s", mode, w.Body.String())
+		}
+		for _, path := range []string{"/auth/register", "/auth/register-by-invite"} {
+			body := validRegisterBody()
+			body["token"] = "valid-token"
+			data, _ := json.Marshal(body)
+			req := httptest.NewRequest(http.MethodPost, path, bytes.NewReader(data))
+			req.Header.Set("Content-Type", "application/json")
+			w := httptest.NewRecorder()
+			r.ServeHTTP(w, req)
+			want := http.StatusForbidden
+			if mode == config.AuthRegistrationModeSelfServe ||
+				(mode == config.AuthRegistrationModeInviteRegister && path == "/auth/register-by-invite") {
+				want = http.StatusCreated
+			}
+			if w.Code != want {
+				t.Fatalf("mode=%s path=%s status=%d want=%d body=%s", mode, path, w.Code, want, w.Body.String())
+			}
+		}
 	}
 }

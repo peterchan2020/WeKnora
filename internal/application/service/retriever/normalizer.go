@@ -25,20 +25,32 @@ type ScoreNormalizer interface {
 	) float64
 }
 
-// EngineAwareNormalizer applies the documented per-engine cosine-score
-// formula. The caller (HybridSearch) enforces a same-embedding-model
-// precondition via ResolveEmbeddingModelKeys, so post-normalization values
-// are semantically comparable across engines.
+// EngineAwareNormalizer maps vector scores onto [0, 1]. Every driver reports
+// vector scores as cosine similarity: pgvector and sqlite-vec compute
+// 1 - cosine distance, Qdrant, TencentVectorDB, Doris and Milvus (IP or
+// COSINE over L2-normalized embeddings) return the similarity itself, the
+// Milvus L2 path converts the squared distance, Elasticsearch v8 runs a
+// cosineSimilarity script_score, and OpenSearch and Weaviate convert the
+// (1 + cos) / 2 their APIs return (k-NN cosinesimil score, certainty). The
+// caller (HybridSearch) enforces a same-embedding-model precondition via
+// ResolveEmbeddingModelKeys, so the values are comparable across engines,
+// and the same scale holds on single-store searches, which skip this step.
 //
-// Source formulas (verified against repository implementations on
-// upstream/main 3214e3d9):
+// Cosine similarity is theoretically [-1, 1], but the L2-normalized,
+// positive-component IR embeddings WeKnora targets (sentence-transformers,
+// BGE, OpenAI text-embedding-3, Cohere, E5, ...) keep it in [0, 1] in
+// practice; clamp01 floors the rare negative value at 0.
 //
-//   - Elasticsearch v8 / ElasticFaiss / Milvus (cosine mode):
-//     raw cosine in [-1, 1]
-//   - Postgres pgvector: (1 - cosine_distance) in [0, 1]
-//   - SQLite sqlite-vec: (1 - cosine_distance) in [0, 1]
-//   - Weaviate: raw score in [0, 1]
-//   - Qdrant / Infinity / TencentVectorDB / Doris: raw score in [0, 1]
+// Milvus used to be mapped through (score + 1) / 2 here, which put its hits
+// on a different scale from every other engine in a multi-store search, and
+// from its own single-store results.
+//
+// Dead enum references (kept as RetrieverEngineType constants but
+// without a driver implementation — see internal/types/vectorstore.go
+// near the GetVectorStoreTypes definition, where they are flagged
+// "legacy/experimental, no standalone deployable instance"):
+//   - InfinityRetrieverEngineType
+//   - ElasticFaissRetrieverEngineType
 //
 // Unknown engines clamp to [0, 1]; the fan-out caller emits a single WARN
 // per request via warnIfUnknownEngine so Normalize itself stays lock-free
@@ -53,7 +65,7 @@ func (EngineAwareNormalizer) Normalize(
 	_ context.Context,
 	score float64,
 	retrieverType types.RetrieverType,
-	engineType types.RetrieverEngineType,
+	_ types.RetrieverEngineType,
 ) float64 {
 	if retrieverType != types.VectorRetrieverType {
 		// BM25 and other non-vector retrievers: passthrough. RRF rank-based
@@ -61,27 +73,9 @@ func (EngineAwareNormalizer) Normalize(
 		return score
 	}
 
-	switch engineType {
-	case types.ElasticsearchRetrieverEngineType,
-		types.ElasticFaissRetrieverEngineType,
-		types.MilvusRetrieverEngineType:
-		// Raw cosine in [-1, 1] → [0, 1]. Pass through clamp01 once more so
-		// that a misbehaving engine returning 1.0000002 does not leak past
-		// the [0, 1] envelope (caller sorts by score afterwards).
-		return clamp01((score + 1) / 2)
-	case types.PostgresRetrieverEngineType,
-		types.QdrantRetrieverEngineType,
-		types.WeaviateRetrieverEngineType,
-		types.SQLiteRetrieverEngineType,
-		types.InfinityRetrieverEngineType,
-		types.TencentVectorDBRetrieverEngineType,
-		types.DorisRetrieverEngineType:
-		// Already in [0, 1] by repository contract.
-		return clamp01(score)
-	default:
-		// Unknown engine. Clamp defensively; the caller emits WARN with ctx.
-		return clamp01(score)
-	}
+	// Every engine reports cosine similarity (see the type comment); the
+	// clamp only guards the [0, 1] envelope and NaN/Inf.
+	return clamp01(score)
 }
 
 // clamp01 maps any float64 into [0, 1] safely, including NaN/Inf inputs that

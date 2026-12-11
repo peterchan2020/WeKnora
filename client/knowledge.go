@@ -16,7 +16,9 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -26,6 +28,7 @@ type Knowledge struct {
 	TenantID         uint64          `json:"tenant_id"`
 	KnowledgeBaseID  string          `json:"knowledge_base_id"`
 	TagID            string          `json:"tag_id"`
+	Tags             []Tag           `json:"tags"`
 	Type             string          `json:"type"`
 	Title            string          `json:"title"`
 	Description      string          `json:"description"`
@@ -36,12 +39,14 @@ type Knowledge struct {
 	EnableStatus     string          `json:"enable_status"`
 	EmbeddingModelID string          `json:"embedding_model_id"`
 	FileName         string          `json:"file_name"`
+	FolderPath       string          `json:"folder_path"`
 	FileType         string          `json:"file_type"`
 	FileSize         int64           `json:"file_size"`
 	FileHash         string          `json:"file_hash"`
 	FilePath         string          `json:"file_path"`
 	StorageSize      int64           `json:"storage_size"`
 	Metadata         json.RawMessage `json:"metadata"` // Extensible metadata for storing machine information, paths, etc.
+	CustomMetadata   json.RawMessage `json:"custom_metadata"`
 	CreatedAt        time.Time       `json:"created_at"`
 	UpdatedAt        time.Time       `json:"updated_at"`
 	ProcessedAt      *time.Time      `json:"processed_at"`
@@ -83,6 +88,24 @@ var ErrDuplicateFile = errors.New("file already exists")
 // ErrDuplicateURL is returned when attempting to create a knowledge entry with a URL that already exists
 var ErrDuplicateURL = errors.New("URL already exists")
 
+// KnowledgeProcessOverrides stores per-upload parse config overrides sent as process_config.
+// When nil, the server uses the knowledge base defaults only.
+type KnowledgeProcessOverrides struct {
+	ParserEngineOverrides map[string]string `json:"parser_engine_overrides,omitempty"`
+	SummaryEnabled        *bool             `json:"summary_enabled,omitempty"`
+
+	// ParserEngineRules inherits when nil and resets to the server's
+	// type-level defaults when explicitly empty.
+	ParserEngineRules        []ParserEngineRule        `json:"parser_engine_rules,omitzero"`
+	ChunkingConfig           *ChunkingConfig           `json:"chunking_config,omitempty"`
+	EnableMultimodel         *bool                     `json:"enable_multimodel,omitempty"`
+	VLMConfig                *VLMConfig                `json:"vlm_config,omitempty"`
+	ASRConfig                *ASRConfig                `json:"asr_config,omitempty"`
+	QuestionGenerationConfig *QuestionGenerationConfig `json:"question_generation_config,omitempty"`
+	GraphEnabled             *bool                     `json:"graph_enabled,omitempty"`
+	ExtractConfig            *ExtractConfig            `json:"extract_config,omitempty"`
+}
+
 // CreateKnowledgeFromFile creates a knowledge entry from a local file path
 // Parameters:
 //   - knowledgeBaseID: The ID of the knowledge base
@@ -91,8 +114,10 @@ var ErrDuplicateURL = errors.New("URL already exists")
 //   - enableMultimodel: Optional flag to enable multimodal processing
 //   - customFileName: Optional custom file name (useful for folder uploads with path)
 //   - channel: Optional ingestion channel (e.g. "web", "api", "wechat"); empty defaults to "web"
+//   - processConfig: Optional parse config overrides (serialized as process_config form field)
 func (c *Client) CreateKnowledgeFromFile(ctx context.Context,
 	knowledgeBaseID string, filePath string, metadata map[string]string, enableMultimodel *bool, customFileName string, channel string,
+	processConfig *KnowledgeProcessOverrides,
 ) (*Knowledge, error) {
 	// Open the local file
 	file, err := os.Open(filePath)
@@ -105,13 +130,6 @@ func (c *Client) CreateKnowledgeFromFile(ctx context.Context,
 	fileInfo, err := file.Stat()
 	if err != nil {
 		return nil, fmt.Errorf("failed to get file information: %w", err)
-	}
-
-	// Create the HTTP request
-	path := fmt.Sprintf("/api/v1/knowledge-bases/%s/knowledge/file", knowledgeBaseID)
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+path, nil)
-	if err != nil {
-		return nil, fmt.Errorf("failed to create request: %w", err)
 	}
 
 	// Create a multipart form writer
@@ -159,17 +177,31 @@ func (c *Client) CreateKnowledgeFromFile(ctx context.Context,
 		}
 	}
 
+	if processConfig != nil {
+		processConfigBytes, err := json.Marshal(processConfig)
+		if err != nil {
+			return nil, fmt.Errorf("failed to serialize process_config: %w", err)
+		}
+		if err := writer.WriteField("process_config", string(processConfigBytes)); err != nil {
+			return nil, fmt.Errorf("failed to write process_config field: %w", err)
+		}
+	}
+
 	// Close the multipart writer
 	err = writer.Close()
 	if err != nil {
 		return nil, fmt.Errorf("failed to close writer: %w", err)
 	}
 
+	// Construct the request with its completed buffer so net/http can replay it
+	// after an authentication refresh or a redirect.
+	path := fmt.Sprintf("/api/v1/knowledge-bases/%s/knowledge/file", knowledgeBaseID)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+path, body)
+	if err != nil {
+		return nil, fmt.Errorf("failed to create request: %w", err)
+	}
 	req.Header.Set("Content-Type", writer.FormDataContentType())
 	c.applyAuthHeaders(ctx, req)
-
-	// Set the request body
-	req.Body = io.NopCloser(body)
 
 	// Send the request
 	resp, err := c.httpClient.Do(req)
@@ -181,7 +213,7 @@ func (c *Client) CreateKnowledgeFromFile(ctx context.Context,
 	// Parse the response
 	var response KnowledgeResponse
 	if resp.StatusCode == http.StatusConflict {
-		if err := json.NewDecoder(resp.Body).Decode(&response); err != nil {
+		if err := decodeResponseBody(resp.Body, &response); err != nil {
 			return nil, fmt.Errorf("failed to parse response: %w", err)
 		}
 		return &response.Data, ErrDuplicateFile
@@ -195,6 +227,8 @@ func (c *Client) CreateKnowledgeFromFile(ctx context.Context,
 // When FileName or FileType is provided (or the URL path has a known file extension such as .pdf/.docx/.doc/.txt/.md),
 // the server automatically switches to file-download mode instead of web-page crawling.
 type CreateKnowledgeFromURLRequest struct {
+	TagIDs []string `json:"tag_ids,omitempty"`
+
 	// URL is the target URL (required)
 	URL string `json:"url"`
 	// FileName is the optional file name; used to hint file-download mode when URL has no extension
@@ -209,6 +243,8 @@ type CreateKnowledgeFromURLRequest struct {
 	TagID string `json:"tag_id,omitempty"`
 	// Channel identifies the ingestion channel (e.g. "web", "browser_extension", "api")
 	Channel string `json:"channel,omitempty"`
+	// ProcessConfig is optional per-upload parse config overrides (KnowledgeProcessOverrides).
+	ProcessConfig *KnowledgeProcessOverrides `json:"process_config,omitempty"`
 }
 
 // CreateKnowledgeFromURL creates a knowledge entry from a URL.
@@ -222,15 +258,19 @@ func (c *Client) CreateKnowledgeFromURL(
 	path := fmt.Sprintf("/api/v1/knowledge-bases/%s/knowledge/url", knowledgeBaseID)
 
 	reqBody := req
+	if len(reqBody.TagIDs) == 0 && req.TagID != "" {
+		reqBody.TagIDs = []string{req.TagID}
+	}
 
 	resp, err := c.doRequest(ctx, http.MethodPost, path, reqBody, nil)
 	if err != nil {
 		return nil, err
 	}
+	defer func() { _ = resp.Body.Close() }()
 
 	var response KnowledgeResponse
 	if resp.StatusCode == http.StatusConflict {
-		if err := json.NewDecoder(resp.Body).Decode(&response); err != nil {
+		if err := decodeResponseBody(resp.Body, &response); err != nil {
 			return nil, fmt.Errorf("failed to parse response: %w", err)
 		}
 		return &response.Data, ErrDuplicateURL
@@ -293,8 +333,12 @@ func (c *Client) ListKnowledge(ctx context.Context,
 
 // KnowledgeListFilter mirrors the server-side filters accepted by GET
 // /api/v1/knowledge-bases/{id}/knowledge. Empty / zero fields are omitted from
-// the request.
+// the request. FolderPath, when non-nil, selects a folder scope; the empty
+// string means the knowledge base root. Omit FolderPath entirely for a flat
+// listing across every folder.
 type KnowledgeListFilter struct {
+	// TagIDs matches any listed tag. When empty, TagID selects a single tag.
+	TagIDs      []string
 	TagID       string
 	Keyword     string
 	FileType    string
@@ -302,8 +346,10 @@ type KnowledgeListFilter struct {
 	Source      string
 	// StartTime / EndTime filter on knowledge updated_at. Zero values are skipped.
 	// They are serialized in RFC3339 format.
-	StartTime time.Time
-	EndTime   time.Time
+	StartTime       time.Time
+	EndTime         time.Time
+	FolderPath      *string
+	FolderRecursive bool
 }
 
 // ListKnowledgeWithFilter lists knowledge entries with the full filter surface.
@@ -318,8 +364,11 @@ func (c *Client) ListKnowledgeWithFilter(ctx context.Context,
 	queryParams := url.Values{}
 	queryParams.Add("page", strconv.Itoa(page))
 	queryParams.Add("page_size", strconv.Itoa(pageSize))
-	if filter.TagID != "" {
-		queryParams.Add("tag_id", filter.TagID)
+	if len(filter.TagIDs) > 0 {
+		queryParams.Set("tag_ids", strings.Join(filter.TagIDs, ","))
+	} else if filter.TagID != "" {
+		queryParams.Set("tag_ids", filter.TagID)
+		queryParams.Set("tag_id", filter.TagID) // Older servers accept the singular filter.
 	}
 	if filter.Keyword != "" {
 		queryParams.Add("keyword", filter.Keyword)
@@ -334,10 +383,16 @@ func (c *Client) ListKnowledgeWithFilter(ctx context.Context,
 		queryParams.Add("source", filter.Source)
 	}
 	if !filter.StartTime.IsZero() {
-		queryParams.Add("start_time", filter.StartTime.Format(time.RFC3339))
+		queryParams.Add("start_time", filter.StartTime.Format(time.RFC3339Nano))
 	}
 	if !filter.EndTime.IsZero() {
-		queryParams.Add("end_time", filter.EndTime.Format(time.RFC3339))
+		queryParams.Add("end_time", filter.EndTime.Format(time.RFC3339Nano))
+	}
+	if filter.FolderPath != nil {
+		queryParams.Add("folder_path", *filter.FolderPath)
+		if filter.FolderRecursive {
+			queryParams.Add("folder_recursive", "true")
+		}
 	}
 
 	resp, err := c.doRequest(ctx, http.MethodGet, path, nil, queryParams)
@@ -353,7 +408,108 @@ func (c *Client) ListKnowledgeWithFilter(ctx context.Context,
 	return response.Data, response.Total, nil
 }
 
-// DeleteKnowledge deletes a knowledge entry by its ID
+// KnowledgeFolderNode is one node of the knowledge base folder tree.
+type KnowledgeFolderNode struct {
+	Path          string                 `json:"path"`
+	Name          string                 `json:"name"`
+	DocumentCount int64                  `json:"document_count"`
+	TotalCount    int64                  `json:"total_count"`
+	Children      []*KnowledgeFolderNode `json:"children,omitempty"`
+}
+
+// KnowledgeFolderTree is returned by ListKnowledgeFolders.
+type KnowledgeFolderTree struct {
+	RootDocumentCount  int64                  `json:"root_document_count"`
+	TotalDocumentCount int64                  `json:"total_document_count"`
+	Folders            []*KnowledgeFolderNode `json:"folders"`
+}
+
+// ListKnowledgeFolders returns the folder hierarchy of a knowledge base.
+func (c *Client) ListKnowledgeFolders(ctx context.Context, knowledgeBaseID string) (*KnowledgeFolderTree, error) {
+	path := fmt.Sprintf("/api/v1/knowledge-bases/%s/knowledge/folders", knowledgeBaseID)
+	resp, err := c.doRequest(ctx, http.MethodGet, path, nil, nil)
+	if err != nil {
+		return nil, err
+	}
+
+	var response struct {
+		Success bool                 `json:"success"`
+		Data    *KnowledgeFolderTree `json:"data"`
+	}
+	if err := parseResponse(resp, &response); err != nil {
+		return nil, err
+	}
+	return response.Data, nil
+}
+
+// MoveKnowledgeToFolderRequest re-files knowledge entries under a folder path.
+type MoveKnowledgeToFolderRequest struct {
+	KBID       string   `json:"kb_id"`
+	IDs        []string `json:"knowledge_ids"`
+	FolderPath string   `json:"folder_path"`
+}
+
+// MoveKnowledgeToFolderResponse is the payload of POST /knowledge/folder.
+type MoveKnowledgeToFolderResponse struct {
+	MovedCount int64  `json:"moved_count"`
+	FolderPath string `json:"folder_path"`
+}
+
+// MoveKnowledgeToFolder updates folder_path for the given knowledge entries.
+// An empty FolderPath moves documents back to the knowledge base root.
+func (c *Client) MoveKnowledgeToFolder(ctx context.Context, req *MoveKnowledgeToFolderRequest) (*MoveKnowledgeToFolderResponse, error) {
+	resp, err := c.doRequest(ctx, http.MethodPost, "/api/v1/knowledge/folder", req, nil)
+	if err != nil {
+		return nil, err
+	}
+
+	var response struct {
+		Success bool                           `json:"success"`
+		Data    *MoveKnowledgeToFolderResponse `json:"data"`
+	}
+	if err := parseResponse(resp, &response); err != nil {
+		return nil, err
+	}
+	return response.Data, nil
+}
+
+// RenameKnowledgeFolderRequest moves a folder and its subtree to a new path.
+type RenameKnowledgeFolderRequest struct {
+	From string `json:"from"`
+	To   string `json:"to"`
+}
+
+// RenameKnowledgeFolderResponse is the payload of PUT .../knowledge/folders.
+type RenameKnowledgeFolderResponse struct {
+	MovedCount int64  `json:"moved_count"`
+	FolderPath string `json:"folder_path"`
+}
+
+// RenameKnowledgeFolder rewrites folder_path for a folder and every descendant.
+func (c *Client) RenameKnowledgeFolder(
+	ctx context.Context,
+	knowledgeBaseID string,
+	req *RenameKnowledgeFolderRequest,
+) (*RenameKnowledgeFolderResponse, error) {
+	path := fmt.Sprintf("/api/v1/knowledge-bases/%s/knowledge/folders", knowledgeBaseID)
+	resp, err := c.doRequest(ctx, http.MethodPut, path, req, nil)
+	if err != nil {
+		return nil, err
+	}
+
+	var response struct {
+		Success bool                           `json:"success"`
+		Data    *RenameKnowledgeFolderResponse `json:"data"`
+	}
+	if err := parseResponse(resp, &response); err != nil {
+		return nil, err
+	}
+	return response.Data, nil
+}
+
+// DeleteKnowledge enqueues an asynchronous delete for the given knowledge entry.
+// The server returns 200 once the task has been submitted; the actual deletion is
+// performed by a background worker (same pipeline as BatchDeleteKnowledge).
 func (c *Client) DeleteKnowledge(ctx context.Context, knowledgeID string) error {
 	path := fmt.Sprintf("/api/v1/knowledge/%s", knowledgeID)
 	resp, err := c.doRequest(ctx, http.MethodDelete, path, nil, nil)
@@ -370,8 +526,8 @@ func (c *Client) DeleteKnowledge(ctx context.Context, knowledgeID string) error 
 }
 
 // DownloadKnowledgeFile downloads a knowledge file to the specified local path.
-// On any error after the file is opened, the partial file is removed so a
-// failed download doesn't leave a corrupt artifact at destPath.
+// The destination is replaced only after the download completes successfully.
+// Failed downloads preserve an existing file and remove temporary data.
 //
 // Callers wanting more control (stream to stdout, validate filename before
 // touching disk) should use OpenKnowledgeFile and io.Copy directly.
@@ -382,22 +538,14 @@ func (c *Client) DownloadKnowledgeFile(ctx context.Context, knowledgeID string, 
 	}
 	defer body.Close()
 
-	out, err := os.Create(destPath)
-	if err != nil {
-		return fmt.Errorf("failed to create file: %w", err)
-	}
-	if _, err := io.Copy(out, body); err != nil {
-		_ = out.Close()
-		_ = os.Remove(destPath)
-		return fmt.Errorf("failed to copy response body: %w", err)
-	}
-	return out.Close()
+	return saveDownloadedFile(body, destPath)
 }
 
 // OpenKnowledgeFile starts a download for the given knowledge entry and
 // returns the server-suggested filename (parsed from Content-Disposition;
 // empty when the server didn't send one) and a streaming reader for the
-// body. Callers MUST Close the returned reader.
+// body. Callers MUST Close the returned reader. The default ordinary-request
+// timeout does not cut off the transfer; WithTimeout and context deadlines apply.
 //
 // Used by `weknora doc download` so the CLI can inspect the filename
 // before opening the destination file — avoids streaming the full body
@@ -405,14 +553,51 @@ func (c *Client) DownloadKnowledgeFile(ctx context.Context, knowledgeID string, 
 // (overwrite without --force, missing --out for unnamed downloads, etc.).
 func (c *Client) OpenKnowledgeFile(ctx context.Context, knowledgeID string) (string, io.ReadCloser, error) {
 	path := fmt.Sprintf("/api/v1/knowledge/%s/download", knowledgeID)
-	resp, err := c.doRequest(ctx, http.MethodGet, path, nil, nil)
+	resp, err := c.doRequestStream(ctx, http.MethodGet, path, nil, nil)
 	if err != nil {
 		return "", nil, err
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		body, _ := io.ReadAll(resp.Body)
+		body := readErrorBody(resp.Body)
 		_ = resp.Body.Close()
-		return "", nil, fmt.Errorf("HTTP error %d: %s", resp.StatusCode, string(body))
+		return "", nil, newAPIError(resp.StatusCode, body)
+	}
+	filename := filenameFromContentDisposition(resp.Header.Get("Content-Disposition"))
+	return filename, resp.Body, nil
+}
+
+// BatchDownloadKnowledgeRequest selects documents in one knowledge base for ZIP download.
+type BatchDownloadKnowledgeRequest struct {
+	IDs []string `json:"ids"`
+}
+
+// DownloadKnowledgeFiles downloads a ZIP of original files for the given
+// knowledge IDs to destPath. Failed downloads preserve an existing file and
+// remove temporary data.
+func (c *Client) DownloadKnowledgeFiles(ctx context.Context, knowledgeBaseID string, ids []string, destPath string) error {
+	_, body, err := c.OpenKnowledgeFilesArchive(ctx, knowledgeBaseID, ids)
+	if err != nil {
+		return err
+	}
+	defer body.Close()
+
+	return saveDownloadedFile(body, destPath)
+}
+
+// OpenKnowledgeFilesArchive starts a batch download and returns the
+// server-suggested ZIP filename and a streaming reader. Callers MUST Close
+// the returned reader. The request uses the streaming HTTP client so the
+// default 30s timeout does not cut off large archives.
+func (c *Client) OpenKnowledgeFilesArchive(ctx context.Context, knowledgeBaseID string, ids []string) (string, io.ReadCloser, error) {
+	path := fmt.Sprintf("/api/v1/knowledge-bases/%s/knowledge/batch-download", knowledgeBaseID)
+	resp, err := c.doRequestStream(ctx, http.MethodPost, path, BatchDownloadKnowledgeRequest{IDs: ids}, nil)
+	if err != nil {
+		return "", nil, err
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		body := readErrorBody(resp.Body)
+		_ = resp.Body.Close()
+		return "", nil, newAPIError(resp.StatusCode, body)
 	}
 	filename := filenameFromContentDisposition(resp.Header.Get("Content-Disposition"))
 	return filename, resp.Body, nil
@@ -487,6 +672,153 @@ func (c *Client) ReparseKnowledge(ctx context.Context, knowledgeID string) (*Kno
 	return &response.Data, nil
 }
 
+// CancelKnowledgeParse cancels an in-progress knowledge parse.
+// The server marks the knowledge as cancelled and best-effort dequeues
+// any pending downstream tasks (multimodal, post-process, summary,
+// question generation, graph extract) for the same knowledge ID. Any
+// chunks/index already written are preserved; the user can re-trigger
+// parsing later via ReparseKnowledge.
+//
+// Cancellable parse_status values:
+//   - pending      — task has not started
+//   - processing   — DocReader / chunking / embedding stage
+//   - finalizing   — primary parse done, enrichment subtasks (summary,
+//     question generation, graph extract) still running
+//
+// Returns an error when the knowledge is in a terminal state
+// (completed, failed) or already being deleted.
+//
+// Parameters:
+//   - ctx: Context for the request
+//   - knowledgeID: The ID of the knowledge entry whose parse should be cancelled
+//
+// Returns:
+//   - *Knowledge: The updated knowledge entry with status set to "cancelled"
+//   - error: Error information if the request fails
+//
+// Example:
+//
+//	knowledge, err := client.CancelKnowledgeParse(ctx, "knowledge-id-123")
+//	if err != nil {
+//	    log.Fatalf("Failed to cancel parse: %v", err)
+//	}
+//	fmt.Printf("Knowledge parse cancelled, status: %s\n", knowledge.ParseStatus)
+func (c *Client) CancelKnowledgeParse(ctx context.Context, knowledgeID string) (*Knowledge, error) {
+	if knowledgeID == "" {
+		return nil, fmt.Errorf("knowledge ID cannot be empty")
+	}
+
+	path := fmt.Sprintf("/api/v1/knowledge/%s/cancel-parse", knowledgeID)
+	resp, err := c.doRequest(ctx, http.MethodPost, path, nil, nil)
+	if err != nil {
+		return nil, err
+	}
+
+	var response KnowledgeResponse
+	if err := parseResponse(resp, &response); err != nil {
+		return nil, err
+	}
+
+	return &response.Data, nil
+}
+
+// KnowledgeSpanNode mirrors one node of the server's document-parsing trace
+// tree (root → stage → subspan). Children carries nested subspans such as
+// per-image multimodal calls or LLM generations under a stage.
+type KnowledgeSpanNode struct {
+	KnowledgeID  string                 `json:"knowledge_id"`
+	Attempt      int                    `json:"attempt"`
+	SpanID       string                 `json:"span_id"`
+	ParentSpanID string                 `json:"parent_span_id,omitempty"`
+	Name         string                 `json:"name"`
+	Kind         string                 `json:"kind"`   // root / stage / subspan / generation
+	Status       string                 `json:"status"` // pending / running / done / failed / skipped / cancelled
+	Input        map[string]interface{} `json:"input,omitempty"`
+	Output       map[string]interface{} `json:"output,omitempty"`
+	Metadata     map[string]interface{} `json:"metadata,omitempty"`
+	ErrorCode    string                 `json:"error_code,omitempty"`
+	ErrorMessage string                 `json:"error_message,omitempty"`
+	StartedAt    *time.Time             `json:"started_at,omitempty"`
+	FinishedAt   *time.Time             `json:"finished_at,omitempty"`
+	DurationMs   int64                  `json:"duration_ms,omitempty"`
+	CreatedAt    time.Time              `json:"created_at"`
+	UpdatedAt    time.Time              `json:"updated_at"`
+	Children     []*KnowledgeSpanNode   `json:"children,omitempty"`
+}
+
+// KnowledgeSpanError describes the most recent failed span in a trace.
+type KnowledgeSpanError struct {
+	Stage      string     `json:"stage"`
+	Code       string     `json:"code"`
+	Message    string     `json:"message"`
+	FinishedAt *time.Time `json:"finished_at,omitempty"`
+}
+
+// KnowledgeProcessingTrace is the document-parsing trace for one parse
+// attempt: a five-segment stage timeline (docreader, chunking, embedding,
+// multimodal, postprocess) plus any subspans, with the current stage and
+// last error surfaced for convenience.
+type KnowledgeProcessingTrace struct {
+	KnowledgeID    string              `json:"knowledge_id"`
+	ParseStatus    string              `json:"parse_status"`
+	CurrentAttempt int                 `json:"current_attempt"`
+	CurrentStage   string              `json:"current_stage"`
+	Trace          *KnowledgeSpanNode  `json:"trace"`
+	LastError      *KnowledgeSpanError `json:"last_error,omitempty"`
+}
+
+type knowledgeProcessingTraceResponse struct {
+	Success bool                     `json:"success"`
+	Data    KnowledgeProcessingTrace `json:"data"`
+}
+
+// GetKnowledgeProcessingSpans fetches the document-parsing trace tree for a
+// knowledge entry. The response always contains the five canonical stages;
+// stages that have not produced rows yet are synthesized as "pending"
+// placeholders so the timeline is stable to render.
+//
+// Parameters:
+//   - ctx: Context for the request
+//   - knowledgeID: The ID of the knowledge entry
+//   - attempt: A specific parse attempt number; pass 0 for the latest attempt
+//
+// Returns:
+//   - *KnowledgeProcessingTrace: The trace for the selected attempt
+//   - error: Error information if the request fails
+//
+// Example:
+//
+//	trace, err := client.GetKnowledgeProcessingSpans(ctx, "knowledge-id-123", 0)
+//	if err != nil {
+//	    log.Fatalf("Failed to get parsing trace: %v", err)
+//	}
+//	fmt.Printf("parse_status=%s current_stage=%s\n", trace.ParseStatus, trace.CurrentStage)
+func (c *Client) GetKnowledgeProcessingSpans(
+	ctx context.Context, knowledgeID string, attempt int,
+) (*KnowledgeProcessingTrace, error) {
+	if knowledgeID == "" {
+		return nil, fmt.Errorf("knowledge ID cannot be empty")
+	}
+
+	queryParams := url.Values{}
+	if attempt > 0 {
+		queryParams.Add("attempt", strconv.Itoa(attempt))
+	}
+
+	path := fmt.Sprintf("/api/v1/knowledge/%s/spans", knowledgeID)
+	resp, err := c.doRequest(ctx, http.MethodGet, path, nil, queryParams)
+	if err != nil {
+		return nil, err
+	}
+
+	var response knowledgeProcessingTraceResponse
+	if err := parseResponse(resp, &response); err != nil {
+		return nil, err
+	}
+
+	return &response.Data, nil
+}
+
 // UpdateChunk updates a chunk's information
 // Updates information for a specific chunk under a knowledge document
 // Parameters:
@@ -517,10 +849,12 @@ func (c *Client) UpdateImageInfo(ctx context.Context,
 
 // CreateManualKnowledgeRequest contains the parameters for creating a manual Markdown knowledge entry.
 type CreateManualKnowledgeRequest struct {
-	Title   string `json:"title"`
-	Content string `json:"content"`
-	TagID   string `json:"tag_id,omitempty"`
-	Channel string `json:"channel,omitempty"`
+	// TagIDs replaces TagID when nonempty. TagID remains supported for single-tag callers.
+	TagIDs  []string `json:"tag_ids,omitempty"`
+	Title   string   `json:"title"`
+	Content string   `json:"content"`
+	TagID   string   `json:"tag_id,omitempty"`
+	Channel string   `json:"channel,omitempty"`
 }
 
 // UpdateManualKnowledgeRequest contains the parameters for updating a manual Markdown knowledge entry.
@@ -529,14 +863,43 @@ type UpdateManualKnowledgeRequest struct {
 	Content string `json:"content,omitempty"`
 }
 
-// BatchUpdateKnowledgeTagsRequest contains the mapping of knowledge IDs to tag IDs.
+// BatchUpdateKnowledgeTagsRequest sets tags on documents.
+// Send Updates, or KnowledgeIDs together with TagIDs. An empty TagIDs clears
+// the tags; omitting it while KnowledgeIDs is set is rejected.
 type BatchUpdateKnowledgeTagsRequest struct {
-	Updates map[string]*string `json:"updates"` // knowledge_id -> tag_id (nil to clear)
+	Updates      map[string]*string `json:"updates,omitempty"` // knowledge_id -> tag_id (nil to clear)
+	KBID         string             `json:"kb_id,omitempty"`
+	KnowledgeIDs []string           `json:"knowledge_ids,omitempty"`
+	// Keep an explicit empty array on the wire; nil remains null and is rejected in the list form.
+	TagIDs []string `json:"tag_ids"`
+}
+
+// MarshalJSON translates legacy single-tag updates to the server's tag arrays.
+func (r BatchUpdateKnowledgeTagsRequest) MarshalJSON() ([]byte, error) {
+	type requestAlias BatchUpdateKnowledgeTagsRequest
+	updates := make(map[string][]string, len(r.Updates))
+	for id, tag := range r.Updates {
+		updates[id] = []string{}
+		if tag != nil {
+			updates[id] = []string{*tag}
+		}
+	}
+	return json.Marshal(struct {
+		requestAlias
+		Updates map[string][]string `json:"updates,omitempty"`
+	}{requestAlias: requestAlias(r), Updates: updates})
 }
 
 // CreateManualKnowledge creates a knowledge entry from manual Markdown content.
 func (c *Client) CreateManualKnowledge(ctx context.Context, knowledgeBaseID string, request *CreateManualKnowledgeRequest) (*Knowledge, error) {
 	path := fmt.Sprintf("/api/v1/knowledge-bases/%s/knowledge/manual", knowledgeBaseID)
+	if request != nil {
+		body := *request
+		if len(body.TagIDs) == 0 && body.TagID != "" {
+			body.TagIDs = []string{body.TagID}
+		}
+		request = &body
+	}
 	resp, err := c.doRequest(ctx, http.MethodPost, path, request, nil)
 	if err != nil {
 		return nil, err
@@ -582,9 +945,7 @@ func (c *Client) FilterKnowledge(ctx context.Context, keyword string, offset, li
 	queryParams.Set("offset", strconv.Itoa(offset))
 	queryParams.Set("limit", strconv.Itoa(limit))
 	if len(fileTypes) > 0 {
-		for _, ft := range fileTypes {
-			queryParams.Add("file_types", ft)
-		}
+		queryParams.Set("file_types", strings.Join(fileTypes, ","))
 	}
 	if agentID != "" {
 		queryParams.Set("agent_id", agentID)
@@ -639,6 +1000,12 @@ func (c *Client) MoveKnowledge(ctx context.Context, req *MoveKnowledgeRequest) (
 
 // KnowledgeMoveProgress represents the progress of a knowledge move task
 type KnowledgeMoveProgress struct {
+	SourceKBID string `json:"source_kb_id,omitempty"`
+	TargetKBID string `json:"target_kb_id,omitempty"`
+	Failed     int    `json:"failed"`
+	CreatedAt  int64  `json:"created_at,omitempty"`
+	UpdatedAt  int64  `json:"updated_at,omitempty"`
+
 	TaskID    string `json:"task_id"`
 	Status    string `json:"status"`
 	Progress  int    `json:"progress"`
@@ -688,4 +1055,65 @@ func (c *Client) BatchUpdateKnowledgeTags(ctx context.Context, updates map[strin
 	}
 
 	return parseResponse(resp, &batchResponse)
+}
+
+// saveDownloadedFile replaces destPath only after a complete copy and close.
+func saveDownloadedFile(body io.Reader, destPath string) error {
+	destination, err := resolveDownloadPath(destPath)
+	if err != nil {
+		return fmt.Errorf("failed to resolve destination: %w", err)
+	}
+	out, err := os.CreateTemp(filepath.Dir(destination), "."+filepath.Base(destination)+"-*.part")
+	if err != nil {
+		return fmt.Errorf("failed to create file: %w", err)
+	}
+	tempPath := out.Name()
+	defer func() { _ = os.Remove(tempPath) }()
+	if info, statErr := os.Stat(destPath); statErr == nil {
+		if err := out.Chmod(info.Mode().Perm()); err != nil {
+			_ = out.Close()
+			return fmt.Errorf("failed to preserve file permissions: %w", err)
+		}
+	}
+	if _, err := io.Copy(out, body); err != nil {
+		_ = out.Close()
+		return fmt.Errorf("failed to copy response body: %w", err)
+	}
+	if err := out.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tempPath, destination)
+}
+
+// resolveDownloadPath follows destination links, including links to a new file.
+func resolveDownloadPath(path string) (string, error) {
+	resolved, err := filepath.EvalSymlinks(path)
+	if err == nil {
+		return resolved, nil
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		return "", err
+	}
+	parent, err := filepath.EvalSymlinks(filepath.Dir(path))
+	if err != nil {
+		return "", err
+	}
+	info, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return filepath.Join(parent, filepath.Base(path)), nil
+	}
+	if err != nil {
+		return "", err
+	}
+	if info.Mode()&os.ModeSymlink == 0 {
+		return filepath.Join(parent, filepath.Base(path)), nil
+	}
+	target, err := os.Readlink(path)
+	if err != nil {
+		return "", err
+	}
+	if !filepath.IsAbs(target) {
+		target = filepath.Join(parent, target)
+	}
+	return resolveDownloadPath(target)
 }

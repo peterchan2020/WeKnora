@@ -3,10 +3,15 @@
 package cmdutil
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"regexp"
 	"strconv"
 	"strings"
+
+	"github.com/Tencent/WeKnora/cli/internal/output"
+	sdk "github.com/Tencent/WeKnora/client"
 )
 
 // ErrorCode is a namespaced stable identifier emitted on stderr in the
@@ -37,6 +42,11 @@ const (
 	// surface the error to the user and only retry with -y after explicit
 	// human approval; never auto-retry.
 	CodeInputConfirmationRequired ErrorCode = "input.confirmation_required"
+	// CodeInputUnknownSubcommand marks an invocation that reached a parent
+	// command path but the first positional argument did not match any
+	// registered subcommand. Detail includes an `available` list so agents
+	// can surface valid choices without re-invoking; retry with `<path> --help`.
+	CodeInputUnknownSubcommand ErrorCode = "input.unknown_subcommand"
 
 	// server.* / network.*
 	CodeServerError               ErrorCode = "server.error"
@@ -67,12 +77,19 @@ const (
 	// contexts so the user-visible exit follows Unix signal convention.
 	CodeOperationCancelled ErrorCode = "operation.cancelled"
 
+	// CodeInternalError is the catch-all for an error that reached the top
+	// without a typed code (a bug, or an unmapped dependency error). Maps to
+	// exit 1 via the fall-through bucket. Documented so the type is never a
+	// surprise on the wire; a recurring internal.error is a classification gap
+	// worth fixing at the source.
+	CodeInternalError ErrorCode = "internal.error"
+
 	// local.* - config / file / keychain on the user's machine
 	CodeLocalConfigCorrupt   ErrorCode = "local.config_corrupt"
 	CodeLocalKeychainDenied  ErrorCode = "local.keychain_denied"
 	CodeLocalFileIO          ErrorCode = "local.file_io"
 	CodeLocalUnimplemented   ErrorCode = "local.unimplemented"
-	CodeLocalContextNotFound ErrorCode = "local.context_not_found"
+	CodeLocalProfileNotFound ErrorCode = "local.profile_not_found"
 	// KB-resolution chain and project-link codes.
 	CodeKBIDRequired       ErrorCode = "local.kb_id_required"
 	CodeKBNotFound         ErrorCode = "local.kb_not_found"
@@ -91,11 +108,6 @@ const (
 	// from network.error (pre-stream transport failure) so users see the
 	// stream specifically aborted, not a connection that never opened.
 	CodeSSEStreamAborted ErrorCode = "local.sse_stream_aborted"
-
-	// mcp.*
-	CodeMCPReadonlyMode   ErrorCode = "mcp.readonly_mode"
-	CodeMCPToolNotAllowed ErrorCode = "mcp.tool_not_allowed"
-	CodeMCPSchemaUnknown  ErrorCode = "mcp.schema_unknown_command"
 )
 
 // Error is the typed error implementations carry through the call stack.
@@ -103,17 +115,26 @@ const (
 // `code: message[: cause]\nhint: ...` form. Exit code is derived by
 // ExitCode().
 type Error struct {
-	Code       ErrorCode
-	Message    string
-	Hint       string
-	Cause      error
-	Retryable  bool
-	HTTPStatus int
+	Code    ErrorCode
+	Message string
+	Hint    string
+	Cause   error
 	// Silent suppresses PrintError's stderr output while preserving the
 	// typed Code for ExitCode. Set by commands that already wrote their
 	// own output (e.g. bulk operations reporting partial-success data on
 	// stdout) but still need to surface a non-zero exit code.
-	Silent bool
+	Silent            bool
+	RetryArgv         []string // Directly-executable argv array, distinct from prose Hint
+	RetryAfterSeconds int      // HTTP Retry-After header semantics (transport-level retry hint)
+	Detail            any      // Structured detail for envelope.error.detail (e.g. unknown-subcommand available[])
+	Risk              *RiskInfo
+}
+
+// RiskInfo tags an error with destructive-write metadata that surfaces
+// in the wire envelope's error.risk field.
+type RiskInfo struct {
+	Level  string
+	Action string
 }
 
 func (e *Error) Error() string {
@@ -127,6 +148,114 @@ func (e *Error) Error() string {
 }
 
 func (e *Error) Unwrap() error { return e.Cause }
+
+// WithHint sets a prose-style actionable hint.
+func (e *Error) WithHint(hint string) *Error {
+	e.Hint = hint
+	return e
+}
+
+// WithRetryArgv sets the directly-executable retry argv array so agents can
+// exec it directly instead of regex-extracting argv from the prose Hint.
+// Empty for codes without a canonical retry command.
+func (e *Error) WithRetryArgv(argv []string) *Error {
+	e.RetryArgv = argv
+	return e
+}
+
+// WithRetryAfter sets the retry_after_seconds hint (from HTTP Retry-After header).
+func (e *Error) WithRetryAfter(s int) *Error {
+	e.RetryAfterSeconds = s
+	return e
+}
+
+// WithDetail attaches structured error.detail (e.g. unknown-subcommand available[]).
+func (e *Error) WithDetail(d any) *Error {
+	e.Detail = d
+	return e
+}
+
+// WithRisk tags a high-risk write (destructive deletes etc.) for the agent protocol.
+func (e *Error) WithRisk(level, action string) *Error {
+	e.Risk = &RiskInfo{Level: level, Action: action}
+	return e
+}
+
+// WithSilent suppresses PrintError's stderr envelope while preserving the Code
+// for ExitCode. Use when the command already emitted a structured outcome
+// envelope to stdout (e.g. batch / wait partitions) and a second error envelope
+// on stderr would contradict it. Mirrors RunBatch's Silent behavior.
+func (e *Error) WithSilent() *Error {
+	e.Silent = true
+	return e
+}
+
+// AsError unwraps to *Error if the chain contains one. Returns nil if not found.
+func AsError(err error) *Error {
+	var typed *Error
+	if errors.As(err, &typed) {
+		return typed
+	}
+	return nil
+}
+
+// ErrorToDetail converts a typed cmdutil.Error (or fallback) into
+// output.ErrDetail for embedding in success-envelope batch items or
+// MCP CallToolResult StructuredContent. Hint / RetryArgv fall back
+// to defaultHint / defaultRetryArgv when typed value is empty.
+// Returns nil when err is nil.
+func ErrorToDetail(err error) *output.ErrDetail {
+	if err == nil {
+		return nil
+	}
+	if typed := AsError(err); typed != nil {
+		hint := typed.Hint
+		if hint == "" {
+			hint = defaultHint(typed.Code)
+		}
+		retry := typed.RetryArgv
+		if len(retry) == 0 {
+			retry = defaultRetryArgv(typed.Code)
+		}
+		// Build message without the code prefix — the envelope's separate
+		// "type" field already carries the code, so repeating it in "message"
+		// causes agents that render "{type}: {message}" to produce a doubled
+		// prefix (e.g. "resource.not_found: resource.not_found: ...").
+		msg := typed.Message
+		if typed.Cause != nil {
+			msg = fmt.Sprintf("%s: %v", typed.Message, typed.Cause)
+		}
+		detail := &output.ErrDetail{
+			Type:              string(typed.Code),
+			Message:           msg,
+			ExitCode:          ExitCode(err),
+			Hint:              hint,
+			RetryArgv:         retry,
+			RetryAfterSeconds: typed.RetryAfterSeconds,
+			Retryable:         retryableForCode(typed.Code),
+			Detail:            typed.Detail,
+		}
+		if typed.Risk != nil {
+			detail.Risk = &output.RiskDetail{Level: typed.Risk.Level, Action: typed.Risk.Action}
+		}
+		return detail
+	}
+	// Cobra parse / arg-count errors flow through cmdutil.NewFlagError —
+	// surface them as input.invalid_argument so the wire envelope carries a
+	// useful typed code instead of the unclassified "internal.error" bucket.
+	// ExitCode separately maps FlagError → 2.
+	var fe *FlagError
+	if errors.As(err, &fe) {
+		return &output.ErrDetail{
+			Type:      string(CodeInputInvalidArgument),
+			Message:   err.Error(),
+			ExitCode:  ExitCode(err), // FlagError → 2, distinguishing parse from typed-value (exit 5)
+			Hint:      defaultHint(CodeInputInvalidArgument),
+			Retryable: retryableForCode(CodeInputInvalidArgument),
+		}
+	}
+	return &output.ErrDetail{Type: string(CodeInternalError), Message: err.Error(), ExitCode: ExitCode(err)}
+}
 
 // NewError constructs a typed error.
 func NewError(code ErrorCode, message string) *Error {
@@ -149,6 +278,21 @@ func Wrapf(code ErrorCode, cause error, format string, args ...any) *Error {
 // enumerates the codes this helper can yield.
 func WrapHTTP(cause error, format string, args ...any) *Error {
 	return Wrapf(ClassifyHTTPError(cause), cause, format, args...)
+}
+
+// ClassifySDKError maps SDK transport, HTTP, and terminal SSE stream errors to
+// the canonical ErrorCode. SSE terminal frames classify as server.error rather
+// than network.error.
+func ClassifySDKError(err error) ErrorCode {
+	if sdk.IsSSEStreamError(err) {
+		return CodeServerError
+	}
+	return ClassifyHTTPError(err)
+}
+
+// WrapStream wraps an SDK streaming error with ClassifySDKError.
+func WrapStream(cause error, format string, args ...any) *Error {
+	return Wrapf(ClassifySDKError(cause), cause, format, args...)
 }
 
 // FlagError signals user-visible flag/argument problems; the root command
@@ -207,6 +351,15 @@ func matchPrefix(err error, prefix string) bool {
 	return strings.HasPrefix(string(e.Code), prefix)
 }
 
+// serverNotFoundRE matches the WeKnora server's structured error-envelope body
+// for the typed "not found" code (1003 = ErrNotFound). Server's 1007 is the
+// generic ErrInternalServer bucket — including it would mis-classify every
+// validation / DB failure (e.g. SQLSTATE 22001 "value too long") as
+// resource.not_found, sending agents down the wrong recovery path.
+// Matching the structured "code":1003 anchor avoids the free-substring false
+// positive (e.g. a stack trace containing "config file not found").
+var serverNotFoundRE = regexp.MustCompile(`"code":1003\b`)
+
 // ClassifyHTTPStatus maps an HTTP status code to the canonical ErrorCode.
 // Single source of truth so error codes stay aligned whether the failure
 // was detected by the SDK (string-formatted error) or by the CLI directly
@@ -245,6 +398,11 @@ func ClassifyHTTPError(err error) ErrorCode {
 		return ""
 	}
 	msg := err.Error()
+	var apiErr *sdk.APIError
+	if errors.As(err, &apiErr) {
+		// SDK and net/http wrap refresh failures; inspect the HTTP cause.
+		msg = apiErr.Error()
+	}
 	rest, ok := strings.CutPrefix(msg, "HTTP error ")
 	if !ok {
 		return CodeNetworkError
@@ -257,7 +415,18 @@ func ClassifyHTTPError(err error) ErrorCode {
 	if perr != nil {
 		return CodeServerError
 	}
-	return ClassifyHTTPStatus(status)
+	base := ClassifyHTTPStatus(status)
+	// Server-side 500-misclassification rescue: some servers return HTTP 500
+	// for logical "not found" cases (e.g. code 1007 "knowledge base not found",
+	// code 1003 "Knowledge not found") instead of 404. Match the server's known
+	// error-code envelope precisely to avoid false-positive rescues on generic
+	// 500 bodies that happen to contain "not found" (e.g. "config file not found
+	// in stack trace"). The free-substring match would over-match.
+	body := rest[end+1:]
+	if base == CodeServerError && serverNotFoundRE.MatchString(body) {
+		return CodeResourceNotFound
+	}
+	return base
 }
 
 // AllCodes returns the registered error code set.
@@ -273,20 +442,21 @@ func AllCodes() []ErrorCode {
 		CodeResourceNotFound, CodeResourceAlreadyExists, CodeResourceLocked,
 		// input
 		CodeInputInvalidArgument, CodeInputMissingFlag, CodeInputConfirmationRequired,
+		CodeInputUnknownSubcommand,
 		// server / network
 		CodeServerError, CodeServerTimeout, CodeServerRateLimited,
 		CodeServerIncompatibleVersion, CodeNetworkError,
 		// local
 		CodeLocalConfigCorrupt, CodeLocalKeychainDenied, CodeLocalFileIO,
-		CodeLocalUnimplemented, CodeLocalContextNotFound,
+		CodeLocalUnimplemented, CodeLocalProfileNotFound,
 		CodeKBIDRequired, CodeKBNotFound,
 		CodeProjectLinkCorrupt,
 		CodeUserAborted, CodeUploadFileNotFound,
 		CodeSSEStreamAborted, CodeSessionCreateFailed,
 		// operation
 		CodeOperationTimeout, CodeOperationFailed, CodeOperationCancelled,
-		// mcp
-		CodeMCPReadonlyMode, CodeMCPToolNotAllowed, CodeMCPSchemaUnknown,
+		// internal catch-all
+		CodeInternalError,
 	}
 }
 
@@ -307,4 +477,18 @@ func ClassifyHTTPErrorOutputs() []ErrorCode {
 		CodeInputInvalidArgument,  // 4xx (else)
 		CodeNetworkError,          // non-HTTP error
 	}
+}
+
+// IsCancelled reports whether err is a context cancellation, either via
+// the context itself or via wrapped CancelError / context.Canceled /
+// context.DeadlineExceeded. Used by streaming commands to distinguish
+// SIGINT-driven shutdown from real errors.
+func IsCancelled(ctx context.Context, err error) bool {
+	if errors.Is(err, context.Canceled) {
+		return true
+	}
+	if ctx.Err() == context.Canceled {
+		return true
+	}
+	return false
 }

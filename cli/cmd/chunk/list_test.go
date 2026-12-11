@@ -21,6 +21,7 @@ type listCall struct {
 }
 
 type fakeListSvc struct {
+	types   [][]string
 	calls   []listCall
 	pages   [][]sdk.Chunk
 	totals  []int64
@@ -28,7 +29,10 @@ type fakeListSvc struct {
 	callIdx int
 }
 
-func (f *fakeListSvc) ListKnowledgeChunks(_ context.Context, docID string, page, pageSize int) ([]sdk.Chunk, int64, error) {
+func (f *fakeListSvc) ListKnowledgeChunks(
+	_ context.Context, docID string, page, pageSize int, types ...string,
+) ([]sdk.Chunk, int64, error) {
+	f.types = append(f.types, types)
 	f.calls = append(f.calls, listCall{docID, page, pageSize})
 	defer func() { f.callIdx++ }()
 	if f.callIdx >= len(f.pages) {
@@ -92,8 +96,9 @@ func TestList_AllPages_StopsOnTotalExhausted(t *testing.T) {
 		totals: []int64{3, 3},
 		errs:   []error{nil, nil},
 	}
-	opts := &ListOptions{DocID: "doc_abc", AllPages: true, PageSize: 2, Limit: 1000}
+	opts := &ListOptions{DocID: "doc_abc", AllPages: true, PageSize: 2, Limit: 1000, Types: []string{"summary"}}
 	require.NoError(t, runList(context.Background(), opts, &cmdutil.FormatOptions{Mode: cmdutil.FormatJSON}, svc))
+	assert.Equal(t, [][]string{opts.Types, opts.Types}, svc.types)
 	// After page 2: page*pageSize=4 >= total=3 → stop. No 3rd request.
 	assert.Equal(t, 2, len(svc.calls), "must stop when total exhausted, no extra empty probe")
 }
@@ -117,16 +122,48 @@ func TestList_AllPages_LimitTruncatesAccumulated(t *testing.T) {
 	// After page 2: accum=4 >= limit=3 → stop. Third page never requested.
 	assert.LessOrEqual(t, len(svc.calls), 2, "must not walk past limit-hit point")
 	// Result must be exactly --limit items (server returned 4, sliced to 3).
-	var got []sdk.Chunk
-	require.NoError(t, json.Unmarshal(out.Bytes(), &got))
+	var env struct {
+		OK   bool        `json:"ok"`
+		Data []sdk.Chunk `json:"data"`
+	}
+	require.NoError(t, json.Unmarshal(out.Bytes(), &env))
+	got := env.Data
 	assert.Len(t, got, 3, "accumulated must be sliced to exactly --limit")
 	// IDs preserve order: first 3 from the first 2 pages.
 	assert.Equal(t, []string{"c1", "c2", "c3"}, []string{got[0].ID, got[1].ID, got[2].ID})
 }
 
+// TestList_JSON_EmitsTotalCount pins that chunk list surfaces the document's
+// full chunk count as meta.total_count (like doc/session/kb/model list), not
+// just the returned count — an agent must be able to tell truncation from
+// completeness.
+func TestList_JSON_EmitsTotalCount(t *testing.T) {
+	out, _ := iostreams.SetForTest(t)
+	svc := &fakeListSvc{
+		pages:  [][]sdk.Chunk{{{ID: "c1"}, {ID: "c2"}}},
+		totals: []int64{7},
+		errs:   []error{nil},
+	}
+	opts := &ListOptions{DocID: "d1", Limit: 50, PageSize: 50, Types: []string{"summary", "image_ocr"}}
+	format := &cmdutil.FormatOptions{Mode: cmdutil.FormatJSON}
+	require.NoError(t, runList(context.Background(), opts, format, svc))
+	assert.Equal(t, [][]string{opts.Types}, svc.types)
+	var env struct {
+		Meta struct {
+			Count      *int `json:"count"`
+			TotalCount *int `json:"total_count"`
+		} `json:"meta"`
+	}
+	require.NoError(t, json.Unmarshal(out.Bytes(), &env))
+	require.NotNil(t, env.Meta.TotalCount, "chunk list must emit meta.total_count")
+	assert.Equal(t, 7, *env.Meta.TotalCount)
+	require.NotNil(t, env.Meta.Count)
+	assert.Equal(t, 2, *env.Meta.Count)
+}
+
 func TestList_LimitInvalid(t *testing.T) {
 	svc := &fakeListSvc{}
-	for _, lim := range []int{0, -1, 1001} {
+	for _, lim := range []int{0, -1, 10001} {
 		err := runList(context.Background(), &ListOptions{DocID: "d", Limit: lim, PageSize: 50}, &cmdutil.FormatOptions{Mode: cmdutil.FormatJSON}, svc)
 		require.Error(t, err, "expect error for --limit %d", lim)
 		assert.Contains(t, err.Error(), "input.invalid_argument")
@@ -150,7 +187,7 @@ func TestList_MissingDoc_FlagError(t *testing.T) {
 	require.Error(t, cmd.Execute(), "expect required-flag error for missing --doc")
 }
 
-func TestList_Human_TableHeader(t *testing.T) {
+func TestList_Text_TableHeader(t *testing.T) {
 	out, _ := iostreams.SetForTest(t)
 	svc := &fakeListSvc{
 		pages: [][]sdk.Chunk{{
@@ -165,7 +202,7 @@ func TestList_Human_TableHeader(t *testing.T) {
 	}
 }
 
-func TestList_Human_PreviewTruncatedTo80(t *testing.T) {
+func TestList_Text_PreviewTruncatedTo80(t *testing.T) {
 	out, _ := iostreams.SetForTest(t)
 	long := strings.Repeat("a", 200)
 	svc := &fakeListSvc{
@@ -187,12 +224,16 @@ func TestList_JSON_BareArray(t *testing.T) {
 		totals: []int64{1}, errs: []error{nil},
 	}
 	require.NoError(t, runList(context.Background(), &ListOptions{DocID: "doc_abc", Limit: 50, PageSize: 50}, &cmdutil.FormatOptions{Mode: cmdutil.FormatJSON}, svc))
-	var got []sdk.Chunk
-	require.NoError(t, json.Unmarshal(out.Bytes(), &got))
+	var env struct {
+		OK   bool        `json:"ok"`
+		Data []sdk.Chunk `json:"data"`
+	}
+	require.NoError(t, json.Unmarshal(out.Bytes(), &env))
+	got := env.Data
 	require.Len(t, got, 1)
 	assert.Equal(t, "doc_abc", got[0].KnowledgeID)
 	assert.Equal(t, "kb_x", got[0].KnowledgeBaseID)
-	// Bare SDK keys, not custom CLI envelope.
+	// SDK snake_case keys must be present.
 	assert.Contains(t, out.String(), `"knowledge_id":"doc_abc"`)
 	assert.NotContains(t, out.String(), `"doc_id"`)
 }
@@ -201,5 +242,11 @@ func TestList_EmptyResultRendersBareArray(t *testing.T) {
 	out, _ := iostreams.SetForTest(t)
 	svc := &fakeListSvc{pages: [][]sdk.Chunk{{}}, totals: []int64{0}, errs: []error{nil}}
 	require.NoError(t, runList(context.Background(), &ListOptions{DocID: "doc_abc", Limit: 50, PageSize: 50}, &cmdutil.FormatOptions{Mode: cmdutil.FormatJSON}, svc))
-	assert.Equal(t, "[]\n", out.String())
+	var env struct {
+		OK   bool        `json:"ok"`
+		Data []sdk.Chunk `json:"data"`
+	}
+	require.NoError(t, json.Unmarshal(out.Bytes(), &env))
+	assert.True(t, env.OK)
+	assert.Len(t, env.Data, 0, "expected empty data array")
 }

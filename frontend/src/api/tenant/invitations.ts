@@ -1,5 +1,5 @@
 import { get, post, del } from '@/utils/request'
-import type { TenantRole } from '@/api/tenant/members'
+import type { TenantMember, TenantRole } from '@/api/tenant/members'
 
 // TenantInvitationStatus mirrors internal/types/tenant_invitation.go's
 // five-state machine. pending is the only non-terminal state; the rest
@@ -31,6 +31,17 @@ export interface TenantInvitation {
   expires_at: string
   responded_at?: string | null
   created_at: string
+  // invite_url is set on share-link rows that are still pending. The
+  // backend re-emits it on every list/get so Owners can copy the
+  // link on demand without "copy now or revoke" pressure.
+  invite_url?: string
+  // is_share_link distinguishes share-link rows (no specific invitee,
+  // multi-use, copyable URL) from per-user invitations.
+  is_share_link?: boolean
+  // accepted_count counts how many users have completed registration
+  // through this invitation. Surfaced in the management UI for
+  // share-link rows ("已加入 N 人").
+  accepted_count?: number
 }
 
 export interface ListInvitationsResponse {
@@ -67,7 +78,9 @@ export interface CreateInvitationRequest {
 
 export interface CreateInvitationResponse {
   success: boolean
-  data?: TenantInvitation
+  // With tenant.auto_accept_invitation enabled the backend returns a
+  // TenantMember (user_id set) instead of a pending TenantInvitation.
+  data?: TenantInvitation | TenantMember
   message?: string
 }
 
@@ -85,6 +98,21 @@ export interface AcceptInvitationResponse {
       status: string
       joined_at: string
     }
+  }
+  message?: string
+}
+
+// AcceptInvitationByTokenResponse：已登录用户用 token 加入空间的响应（tenant_name 供前端展示）。
+export interface AcceptInvitationByTokenResponse {
+  success: boolean
+  data?: {
+    membership: {
+      tenant_id: number
+      role: TenantRole
+      status: string
+      joined_at: string
+    }
+    tenant_name?: string
   }
   message?: string
 }
@@ -183,6 +211,20 @@ export async function acceptInvitation(invId: number): Promise<AcceptInvitationR
 }
 
 /**
+ * 已登录用户用共享链接 token 加入空间（需鉴权，不创建新账号）。
+ * 用于 invite_only 模式下的邀请链接流程：链接导向登录而非注册，登录后再兑换 token。
+ * Backend: POST /api/v1/me/invitations/accept-by-token (authenticated).
+ */
+export async function acceptInvitationByToken(
+  token: string,
+): Promise<AcceptInvitationByTokenResponse> {
+  return (await post(
+    `/api/v1/me/invitations/accept-by-token`,
+    { token },
+  )) as unknown as AcceptInvitationByTokenResponse
+}
+
+/**
  * Decline one of MY pending invitations.
  * Backend: POST /api/v1/me/invitations/:inv_id/decline (authenticated).
  */
@@ -190,4 +232,36 @@ export async function declineInvitation(invId: number): Promise<SimpleResponse> 
   return (await post(
     `/api/v1/me/invitations/${invId}/decline`,
   )) as unknown as SimpleResponse
+}
+
+// ---- share-link API ----------------------------------------------------
+
+export interface CreateInviteLinkRequest {
+  role: TenantRole
+  message?: string
+}
+
+export interface CreateInviteLinkResponse {
+  success: boolean
+  data?: TenantInvitation
+  message?: string
+}
+
+/**
+ * Generate a multi-use share-link invitation for the tenant. The
+ * returned row carries `invite_url` (composed from the persisted
+ * plaintext token) which the SPA copies into clipboards. The link
+ * stays valid until expiry or revocation; revoking is the same DELETE
+ * as a per-user invitation.
+ *
+ * Backend: POST /api/v1/tenants/:id/invite-links (Owner+).
+ */
+export async function createInviteLink(
+  tenantId: number,
+  body: CreateInviteLinkRequest,
+): Promise<CreateInviteLinkResponse> {
+  return (await post(
+    `/api/v1/tenants/${tenantId}/invite-links`,
+    body,
+  )) as unknown as CreateInviteLinkResponse
 }

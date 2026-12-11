@@ -21,6 +21,10 @@ import (
 type EditService interface {
 	GetAgent(ctx context.Context, id string) (*sdk.Agent, error)
 	UpdateAgent(ctx context.Context, id string, req *sdk.UpdateAgentRequest) (*sdk.Agent, error)
+	// ListModels backs --model / --rerank-model id-or-name resolution so a
+	// bogus name fails fast instead of clobbering config.model_id with an
+	// unresolvable string (which never resolves at run time).
+	ListModels(ctx context.Context) ([]sdk.Model, error)
 }
 
 // EditOptions captures the surgical flag state. Both string fields and
@@ -41,6 +45,7 @@ type EditOptions struct {
 	KBSelectionMode    string
 	ConfigFileBody     io.Reader
 	ConfigFileKind     string // "yaml" or "json"
+	DryRun             bool
 
 	flags editFlagSet
 }
@@ -62,7 +67,7 @@ type editFlagSet struct {
 	configFileSet      bool
 }
 
-const agentEditLong = `Edit a custom agent's fields surgically.
+const agentEditLong = `Update a custom agent's fields surgically.
 
 At least one update flag is required; flags you omit preserve the current
 server-side value via fetch-then-update. Pass --description "" to clear
@@ -82,24 +87,25 @@ invocation:
 
   surgical flag > config-file value > zero value
 
-AI agents: writes to a server resource. Failure surfaces as a typed
-code on stderr: resource.not_found (agent id or KB id), auth.forbidden,
-input.invalid_argument (no flags passed, bad file).`
+AI agents: this is a high-risk write. Without -y/--yes the CLI exits 10
+with input.confirmation_required. Surface the prompt to the user and only
+retry with -y after explicit approval. Other failure codes: resource.not_found
+(agent id or KB id), auth.forbidden, input.invalid_argument (no flags, bad file).`
 
-const agentEditExample = `  weknora agent edit ag_abc --name "Renamed"
-  weknora agent edit ag_abc --description ""                # clear description
-  weknora agent edit ag_abc --add-kb kb_new --remove-kb kb_old
-  weknora agent edit ag_abc --system-prompt-file ./prompt.md
-  weknora agent edit ag_abc --config-file ./tuned.yaml --temperature 0.9`
+const agentEditExample = `  weknora agent update ag_abc --name "Renamed" -y
+  weknora agent update ag_abc --description "" -y              # clear description
+  weknora agent update ag_abc --add-kb kb_new --remove-kb kb_old -y
+  weknora agent update ag_abc --system-prompt-file ./prompt.md -y
+  weknora agent update ag_abc --config-file ./tuned.yaml --temperature 0.9 -y`
 
-// NewCmdEdit builds `weknora agent edit <agent-id>`.
+// NewCmdEdit builds `weknora agent update <agent-id>`.
 func NewCmdEdit(f *cmdutil.Factory) *cobra.Command {
 	opts := &EditOptions{}
 	var systemPromptFile, configFile string
 
 	cmd := &cobra.Command{
-		Use:     "edit <agent-id>",
-		Short:   "Edit a custom agent's configuration",
+		Use:     "update <agent-id>",
+		Short:   "Update a custom agent's configuration",
 		Long:    agentEditLong,
 		Example: agentEditExample,
 		Args:    cobra.ExactArgs(1),
@@ -122,6 +128,12 @@ func NewCmdEdit(f *cmdutil.Factory) *cobra.Command {
 			if opts.flags.temperatureSet && (opts.Temperature < 0.0 || opts.Temperature > 2.0) {
 				return cmdutil.NewError(cmdutil.CodeInputInvalidArgument,
 					fmt.Sprintf("--temperature must be in 0.0..2.0, got %g", opts.Temperature))
+			}
+
+			// Reject an unknown --agent-mode / --kb-selection-mode up front
+			// (typed exit 5) rather than letting the server fail the update.
+			if err := validateAgentModeFlags(&opts.AgentMode, &opts.KBSelectionMode); err != nil {
+				return err
 			}
 
 			if systemPromptFile != "" {
@@ -147,9 +159,90 @@ func NewCmdEdit(f *cmdutil.Factory) *cobra.Command {
 				return err
 			}
 			fopts.ResolveDefault(iostreams.IO.IsStdoutTTY())
+			// Validate "at least one update flag" before the dry-run gate so
+			// --dry-run rejects identically to the live path. Same typed
+			// Error as runEdit (kept there for direct-call callers).
+			if !editHasAnyFlag(opts) {
+				return &cmdutil.Error{
+					Code:    cmdutil.CodeInputInvalidArgument,
+					Message: "agent update requires at least one flag",
+					Hint:    "pass at least one update flag (e.g., --name, --add-kb, --description) or --config-file",
+				}
+			}
+			if opts.DryRun {
+				planArgs := map[string]any{"agent_id": opts.AgentID}
+				if opts.flags.nameSet {
+					planArgs["name"] = opts.Name
+				}
+				if opts.flags.descriptionSet {
+					planArgs["description"] = opts.Description
+				}
+				if opts.flags.modelSet {
+					planArgs["model"] = opts.Model
+				}
+				if opts.flags.agentModeSet {
+					planArgs["agent_mode"] = opts.AgentMode
+				}
+				if opts.flags.rerankModelSet {
+					planArgs["rerank_model"] = opts.RerankModel
+				}
+				if opts.flags.temperatureSet {
+					planArgs["temperature"] = opts.Temperature
+				}
+				if opts.flags.addKBsSet {
+					planArgs["add_kb"] = opts.AddKBs
+				}
+				if opts.flags.removeKBsSet {
+					planArgs["remove_kb"] = opts.RemoveKBs
+				}
+				if opts.flags.kbSelectionModeSet {
+					planArgs["kb_selection_mode"] = opts.KBSelectionMode
+				}
+				if opts.flags.configFileSet {
+					planArgs["config_file"] = configFile
+				}
+				if opts.flags.systemPromptSet {
+					if systemPromptFile != "" {
+						planArgs["system_prompt_file"] = systemPromptFile
+					} else {
+						planArgs["system_prompt"] = opts.SystemPrompt
+					}
+				}
+				if handled, err := cmdutil.HandleDryRun(cmd, true, cmdutil.DryRunPlan{
+					Action: "agent.update",
+					Args:   planArgs,
+				}); handled {
+					return err
+				}
+			}
+			yes, _ := cmd.Flags().GetBool("yes")
+			// Build the retry command from the flags the user actually passed.
+			// Include list-shaped and file-path flags so exit-10 retry_argv reproduces
+			// the original update (BuildRetryArgv expands StringSlice as repeats).
+			retryCmd := cmdutil.BuildRetryArgv(cmd, []string{"weknora", "agent", "update", opts.AgentID},
+				"name", "description", "model", "system-prompt", "system-prompt-file",
+				"agent-mode", "rerank-model", "temperature", "add-kb", "remove-kb",
+				"kb-selection-mode", "config-file", "format")
+			if err := cmdutil.ConfirmWrite(f.Prompter(), yes, fopts.WantsJSON(), "update", "agent", opts.AgentID, "agent.update", retryCmd); err != nil {
+				return err
+			}
 			cli, err := f.Client()
 			if err != nil {
 				return err
+			}
+			// Resolve --add-kb values (id or name) to canonical ids, matching
+			// the --kb id-or-name policy and agent create --attach-kb. Avoids
+			// silently attaching an unresolvable name as a kb_id.
+			if len(opts.AddKBs) > 0 {
+				resolved := make([]string, 0, len(opts.AddKBs))
+				for _, raw := range opts.AddKBs {
+					id, rerr := cmdutil.ResolveKBFlag(cmd.Context(), cli, raw)
+					if rerr != nil {
+						return rerr
+					}
+					resolved = append(resolved, id)
+				}
+				opts.AddKBs = resolved
 			}
 			return runEdit(cmd.Context(), opts, fopts, cli)
 		},
@@ -162,17 +255,33 @@ func NewCmdEdit(f *cmdutil.Factory) *cobra.Command {
 	cmd.Flags().StringVar(&opts.SystemPrompt, "system-prompt", "", "System prompt text (mutex with --system-prompt-file)")
 	cmd.Flags().StringVar(&systemPromptFile, "system-prompt-file", "", "Read system prompt from FILE, or '-' for stdin")
 	cmd.MarkFlagsMutuallyExclusive("system-prompt", "system-prompt-file")
-	cmd.Flags().StringVar(&opts.AgentMode, "agent-mode", "", "Agent operating mode: quick-answer | smart-reasoning")
+	cmd.Flags().StringVar(&opts.AgentMode, "agent-mode", "", "Agent operating mode: "+strings.Join(agentModeValues, " | "))
 	cmd.Flags().StringVar(&opts.RerankModel, "rerank-model", "", "Rerank model id")
 	cmd.Flags().Float64Var(&opts.Temperature, "temperature", 0.0, "Generation temperature (0.0..2.0)")
 	cmd.Flags().StringSliceVar(&opts.AddKBs, "add-kb", nil, "Attach knowledge base id (repeatable, idempotent)")
 	cmd.Flags().StringSliceVar(&opts.RemoveKBs, "remove-kb", nil, "Detach knowledge base id (repeatable, idempotent)")
-	cmd.Flags().StringVar(&opts.KBSelectionMode, "kb-selection-mode", "", "KB selection mode: all | selected | none")
+	cmd.Flags().StringVar(&opts.KBSelectionMode, "kb-selection-mode", "", "KB selection mode: "+strings.Join(kbSelectionModeValues, " | "))
 
 	// Full-replace
 	cmd.Flags().StringVar(&configFile, "config-file", "", "Full AgentConfig YAML or JSON (REPLACES current config baseline; surgical flags then apply on top)")
 
 	cmdutil.AddFormatFlag(cmd, agentViewFields...)
+	cmdutil.AddDryRunFlag(cmd, &opts.DryRun)
+	cmdutil.SetWriteRisk(cmd, "agent.update")
+	cmdutil.SetAgentHelp(cmd, cmdutil.AgentHelp{
+		UsedFor:       "surgically update a custom agent's configuration",
+		RequiredFlags: []string{"<agent-id> (positional)", "at least one update flag (--name, --add-kb, etc.)"},
+		Examples: []string{
+			"weknora agent update ag_abc --name \"Renamed\"",
+			"weknora agent update ag_abc --add-kb kb_new --remove-kb kb_old",
+			"weknora agent update ag_abc --config-file ./tuned.yaml",
+		},
+		Output: "envelope.data is the updated Agent object (id, name, config) after the update is applied",
+		Warnings: []string{
+			"Requires explicit user approval (exit 10 / input.confirmation_required); never auto-add -y.",
+			"agent update overwrites config; fetch-then-update protects unmentioned fields, but bad input still saved.",
+		},
+	})
 	return cmd
 }
 
@@ -190,7 +299,7 @@ func runEdit(ctx context.Context, opts *EditOptions, fopts *cmdutil.FormatOption
 	if !editHasAnyFlag(opts) {
 		return &cmdutil.Error{
 			Code:    cmdutil.CodeInputInvalidArgument,
-			Message: "agent edit requires at least one flag",
+			Message: "agent update requires at least one flag",
 			Hint:    "pass at least one update flag (e.g., --name, --add-kb, --description) or --config-file",
 		}
 	}
@@ -222,6 +331,20 @@ func runEdit(ctx context.Context, opts *EditOptions, fopts *cmdutil.FormatOption
 			return cmdutil.NewError(cmdutil.CodeInputInvalidArgument, fmt.Sprintf("--system-prompt-file read: %v", err))
 		}
 		opts.SystemPrompt = strings.TrimSpace(string(body))
+	}
+
+	// Resolve --model / --rerank-model (id or name) and validate they exist,
+	// mirroring agent create. Without this a bogus name is stored verbatim as
+	// config.model_id and the agent silently never resolves at run time.
+	if opts.flags.modelSet {
+		if opts.Model, err = cmdutil.ResolveModelRef(ctx, svc, opts.Model, "KnowledgeQA"); err != nil {
+			return err
+		}
+	}
+	if opts.flags.rerankModelSet {
+		if opts.RerankModel, err = cmdutil.ResolveModelRef(ctx, svc, opts.RerankModel, "Rerank"); err != nil {
+			return err
+		}
 	}
 
 	// Compute KB list from current + add/remove with a stderr warning when
@@ -259,7 +382,7 @@ func runEdit(ctx context.Context, opts *EditOptions, fopts *cmdutil.FormatOption
 
 	updated, err := svc.UpdateAgent(ctx, opts.AgentID, req)
 	if err != nil {
-		return cmdutil.WrapHTTP(err, "edit agent %s", opts.AgentID)
+		return cmdutil.WrapHTTP(err, "update agent %s", opts.AgentID)
 	}
 	return emitAgent(fopts, updated)
 }

@@ -55,7 +55,7 @@ show_help() {
     echo "用法: $0 [命令] [选项]"
     echo ""
     echo "命令:"
-    echo "  start      启动基础设施服务（postgres, redis, docreader）"
+    echo "  start      启动基础设施服务（postgres, redis, docreader, langfuse）"
     echo "  stop       停止所有服务"
     echo "  restart    重启所有服务"
     echo "  logs       查看服务日志"
@@ -65,21 +65,55 @@ show_help() {
     echo "  help       显示此帮助信息"
     echo ""
     echo "可选 Profile（用于 start 命令）:"
-    echo "  --minio    启动 MinIO 对象存储"
-    echo "  --qdrant   启动 Qdrant 向量数据库"
-    echo "  --neo4j    启动 Neo4j 图数据库"
-    echo "  --jaeger   启动 Jaeger 链路追踪"
-    echo "  --dex      启动 Dex（OIDC 身份认证）"
-    echo "  --full     启动所有可选服务"
+    echo "  --minio       启动 MinIO 对象存储"
+    echo "  --qdrant      启动 Qdrant 向量数据库"
+    echo "  --neo4j       启动 Neo4j 图数据库"
+    echo "  --dex         启动 Dex（OIDC 身份认证）"
+    echo "  --langfuse    启动 Langfuse（默认已开启）"
+    echo "  --no-langfuse 不启动 Langfuse"
+    echo "  --odl-hybrid  启动 OpenDataLoader hybrid（Docling，镜像较大，按需启用）"
+    echo "  --full        启动所有可选服务（不含 odl-hybrid，需另加 --odl-hybrid）"
     echo ""
     echo "示例："
     echo "  $0 start                    # 启动基础服务"
     echo "  $0 start --qdrant           # 启动基础服务 + Qdrant"
-    echo "  $0 start --qdrant --jaeger  # 启动基础服务 + Qdrant + Jaeger"
     echo "  $0 start --dex             # 启动基础服务 + Dex"
+    echo "  $0 start --odl-hybrid       # 启动基础服务 + OpenDataLoader hybrid"
     echo "  $0 start --full             # 启动所有服务"
+    echo "  make dev-start DEV_ARGS=--odl-hybrid   # 同上（Makefile 传参）"
     echo "  $0 app                      # 在另一个终端启动后端"
     echo "  $0 frontend                 # 在另一个终端启动前端"
+}
+
+# 加载 .env 与可选的 .env.local（后者覆盖前者）
+# 读取时去掉行尾 \r，兼容 Windows 风格(CRLF)换行符，
+# 否则 bash source 会把残留的 \r 当成命令导致 "...: $'\r': command not found"。
+# 注意：不能用 source <(sed ...)——macOS 自带 Bash 3.2 对 process substitution
+# 的 source 不会把变量导入当前 shell；必须落到可 seek 的临时文件再 source。
+_source_env_file() {
+    local src="$1"
+    local tmp
+    tmp="$(mktemp)" || return 1
+    sed -e 's/\r$//' "$src" > "$tmp"
+    set -a
+    # shellcheck source=/dev/null
+    source "$tmp"
+    set +a
+    rm -f "$tmp"
+}
+
+load_env_files() {
+    if [ -f ".env" ]; then
+        _source_env_file .env || return 1
+    else
+        return 1
+    fi
+
+    if [ -f ".env.local" ]; then
+        log_info "加载 .env.local 覆盖配置..."
+        _source_env_file .env.local || return 1
+    fi
+    return 0
 }
 
 # 检查 Docker
@@ -102,6 +136,46 @@ check_docker() {
     return 0
 }
 
+# 检查 .env 是否启用了 hybrid 模式（用于 --odl-hybrid 启动后重建 docreader）
+_should_enable_odl_hybrid_from_env() {
+    local hybrid="${DOCREADER_ODL_HYBRID:-off}"
+    hybrid=$(printf '%s' "$hybrid" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')
+    case "$hybrid" in
+        off|"") return 1 ;;
+        *) return 0 ;;
+    esac
+}
+
+_enable_odl_hybrid_profile() {
+    PROFILES="$PROFILES --profile odl-hybrid"
+    ENABLED_SERVICES="$ENABLED_SERVICES odl-hybrid"
+}
+
+# 等待 odl-hybrid HTTP 健康检查通过（compose 启动后服务可能仍在拉依赖）
+_wait_odl_hybrid_ready() {
+    local port="${ODL_HYBRID_PORT:-5002}"
+    local max_wait="${ODL_HYBRID_STARTUP_WAIT_SEC:-180}"
+    local waited=0
+    local interval=5
+
+    if ! command -v curl &> /dev/null; then
+        log_warning "未安装 curl，跳过 odl-hybrid 就绪等待；请手动检查 http://localhost:${port}/health"
+        return 0
+    fi
+
+    log_info "等待 odl-hybrid 就绪（最多 ${max_wait}s，首次需构建镜像: docker compose ... build odl-hybrid）..."
+    while [ "$waited" -lt "$max_wait" ]; do
+        if curl -sf "http://127.0.0.1:${port}/health" >/dev/null 2>&1; then
+            log_success "odl-hybrid 已就绪 (http://localhost:${port}/health)"
+            return 0
+        fi
+        sleep "$interval"
+        waited=$((waited + interval))
+    done
+    log_warning "odl-hybrid 在 ${max_wait}s 内未就绪，请查看: docker logs WeKnora-odl-hybrid"
+    return 1
+}
+
 # 启动基础设施服务
 start_services() {
     log_info "启动开发环境基础设施服务..."
@@ -110,7 +184,7 @@ start_services() {
     if [ $? -ne 0 ]; then
         return 1
     fi
-    
+
     cd "$PROJECT_ROOT"
     
     # 检查 .env 文件
@@ -118,12 +192,26 @@ start_services() {
         log_error ".env 文件不存在，请先创建"
         return 1
     fi
+
+    load_env_files
+    if [ $? -ne 0 ]; then
+        log_error ".env 文件不存在，请先创建"
+        return 1
+    fi
+
+    if [ -n "${DEV_REMOTE_HOST:-}" ]; then
+        log_warning "已配置 DEV_REMOTE_HOST=${DEV_REMOTE_HOST}，跳过本地 Docker 基础设施启动"
+        log_info "远程服务: PostgreSQL/Redis/DocReader/Langfuse → ${DEV_REMOTE_HOST}"
+        log_info "接下来: make dev-app（本地后端）或 make dev-frontend（前端）"
+        return 0
+    fi
     
     # 解析 profile 参数
     shift  # 移除 "start" 命令本身
-    PROFILES="--profile full"
-    ENABLED_SERVICES=""
-    
+    # 默认启动基础设施（postgres / redis / docreader）+ langfuse，
+    # 其余可选服务通过 --minio / --qdrant / --neo4j / --dex / --full 按需开启。
+    PROFILES="--profile langfuse"
+    ENABLED_SERVICES="langfuse"
     while [ $# -gt 0 ]; do
         case "$1" in
             --minio)
@@ -138,17 +226,26 @@ start_services() {
                 PROFILES="$PROFILES --profile neo4j"
                 ENABLED_SERVICES="$ENABLED_SERVICES neo4j"
                 ;;
-            --jaeger)
-                PROFILES="$PROFILES --profile jaeger"
-                ENABLED_SERVICES="$ENABLED_SERVICES jaeger"
-                ;;
             --dex)
                 PROFILES="$PROFILES --profile dex"
                 ENABLED_SERVICES="$ENABLED_SERVICES dex"
                 ;;
+            --langfuse)
+                PROFILES="$PROFILES --profile langfuse"
+                ENABLED_SERVICES="$ENABLED_SERVICES langfuse"
+                ;;
+            --no-langfuse)
+                PROFILES="${PROFILES//--profile langfuse/}"
+                ENABLED_SERVICES="${ENABLED_SERVICES//langfuse/}"
+                ;;
+            --odl-hybrid)
+                if [[ "$ENABLED_SERVICES" != *"odl-hybrid"* ]]; then
+                    _enable_odl_hybrid_profile
+                fi
+                ;;
             --full)
                 PROFILES="--profile full"
-                ENABLED_SERVICES="minio qdrant neo4j jaeger dex"
+                ENABLED_SERVICES="minio qdrant neo4j dex"
                 break
                 ;;
             *)
@@ -157,11 +254,22 @@ start_services() {
         esac
         shift
     done
-    
-    # 启动服务
+
+    # 启动服务（odl-hybrid 单独 --build，避免每次重建 docreader）
     "$DOCKER_COMPOSE_BIN" $DOCKER_COMPOSE_SUBCMD -f docker-compose.dev.yml $PROFILES up -d
-    
-    if [ $? -eq 0 ]; then
+    local compose_rc=$?
+    if [ "$compose_rc" -eq 0 ] && [[ "$ENABLED_SERVICES" == *"odl-hybrid"* ]]; then
+        log_info "构建/更新 odl-hybrid 镜像..."
+        "$DOCKER_COMPOSE_BIN" $DOCKER_COMPOSE_SUBCMD -f docker-compose.dev.yml $PROFILES up -d --build odl-hybrid
+        _wait_odl_hybrid_ready || true
+        # docreader 需读取 DOCREADER_ODL_HYBRID；若刚改 .env，强制重建以注入环境变量
+        if _should_enable_odl_hybrid_from_env; then
+            log_info "重建 docreader 以应用 DOCREADER_ODL_HYBRID=${DOCREADER_ODL_HYBRID} ..."
+            "$DOCKER_COMPOSE_BIN" $DOCKER_COMPOSE_SUBCMD -f docker-compose.dev.yml up -d --force-recreate docreader
+        fi
+    fi
+
+    if [ "$compose_rc" -eq 0 ]; then
         log_success "基础设施服务已启动"
         echo ""
         log_info "服务访问地址:"
@@ -179,11 +287,15 @@ start_services() {
         if [[ "$ENABLED_SERVICES" == *"neo4j"* ]]; then
             echo "  - Neo4j:         localhost:7474 (Bolt: localhost:7687)"
         fi
-        if [[ "$ENABLED_SERVICES" == *"jaeger"* ]]; then
-            echo "  - Jaeger:        localhost:16686"
-        fi
         if [[ "$ENABLED_SERVICES" == *"dex"* ]]; then
             echo "  - Dex:           localhost:5556"
+        fi
+        if [[ "$ENABLED_SERVICES" == *"langfuse"* ]]; then
+            echo "  - Langfuse:      http://localhost:${LANGFUSE_WEB_PORT:-3000}"
+        fi
+        if [[ "$ENABLED_SERVICES" == *"odl-hybrid"* ]]; then
+            echo "  - ODL Hybrid:    http://localhost:${ODL_HYBRID_PORT:-5002} (health: /health)"
+            echo "                   docreader 需 DOCREADER_ODL_HYBRID=docling-fast"
         fi
         
         echo ""
@@ -227,14 +339,135 @@ restart_services() {
 
 # 查看日志
 show_logs() {
+    check_docker
+    if [ $? -ne 0 ]; then
+        return 1
+    fi
+
     cd "$PROJECT_ROOT"
     "$DOCKER_COMPOSE_BIN" $DOCKER_COMPOSE_SUBCMD -f docker-compose.dev.yml logs -f
 }
 
 # 查看状态
 show_status() {
+    check_docker
+    if [ $? -ne 0 ]; then
+        return 1
+    fi
+
     cd "$PROJECT_ROOT"
     "$DOCKER_COMPOSE_BIN" $DOCKER_COMPOSE_SUBCMD -f docker-compose.dev.yml ps
+}
+
+# 远程开发模式下检查基础设施端口是否可达
+check_remote_dev_connectivity() {
+    local host="${DEV_REMOTE_HOST:-}"
+    if [ -z "$host" ]; then
+        return 0
+    fi
+
+    local db_port="${DB_PORT:-5432}"
+    local redis_port
+    redis_port="${REDIS_ADDR#*:}"
+    if [ "$redis_port" = "$REDIS_ADDR" ]; then
+        redis_port=6379
+    fi
+    local docreader_port="${DOCREADER_PORT:-50051}"
+
+    log_info "检查远程基础设施连通性 (${host})..."
+    local failed=0
+    for spec in "PostgreSQL:${host}:${db_port}" "Redis:${host}:${redis_port}" "DocReader:${host}:${docreader_port}"; do
+        local name="${spec%%:*}"
+        local rest="${spec#*:}"
+        local h="${rest%%:*}"
+        local p="${rest##*:}"
+        if command -v nc &> /dev/null; then
+            if nc -z -w 3 "$h" "$p" 2>/dev/null; then
+                log_success "${name} ${h}:${p} 可达"
+            else
+                log_error "${name} ${h}:${p} 不可达 (no route / connection refused)"
+                failed=1
+            fi
+        else
+            log_warning "未安装 nc，跳过 ${name} 连通性检查"
+        fi
+    done
+
+    if [ "$failed" -ne 0 ]; then
+        echo ""
+        log_error "无法连接远程开发环境 ${host}"
+        log_info "排查建议:"
+        echo "  1. 确认远程机器 Docker 容器在运行 (postgres/redis/docreader)"
+        echo "  2. 确认本机与 ${host} 在同一局域网 (本机: $(ipconfig getifaddr en0 2>/dev/null || echo '未知'))"
+        echo "  3. 在远程检查端口映射: docker ps --format 'table {{.Names}}\t{{.Ports}}'"
+        echo "  4. 检查远程防火墙是否放行 5432/6379/50051"
+        return 1
+    fi
+    return 0
+}
+
+# Host-platform path of the anydoc static archive (built by `make anydoc-lib`).
+anydoc_host_archive() {
+    case "$(uname -s)-$(uname -m)" in
+        Darwin-arm64) echo "$PROJECT_ROOT/third_party/anydoc-go/lib/darwin_arm64/libanydoc_go.a" ;;
+        Darwin-x86_64) echo "$PROJECT_ROOT/third_party/anydoc-go/lib/darwin_amd64/libanydoc_go.a" ;;
+        MINGW*-x86_64|MSYS*-x86_64)
+            if [ -f "$PROJECT_ROOT/third_party/anydoc-go/lib/windows_amd64/libanydoc_go.a" ]; then
+                echo "$PROJECT_ROOT/third_party/anydoc-go/lib/windows_amd64/libanydoc_go.a"
+            else
+                echo "$PROJECT_ROOT/third_party/anydoc-go/lib/windows_amd64/anydoc_go.lib"
+            fi
+            ;;
+        Linux-x86_64)
+            if [ -f "$PROJECT_ROOT/third_party/anydoc-go/lib/linux_amd64_gnu/libanydoc_go.a" ]; then
+                echo "$PROJECT_ROOT/third_party/anydoc-go/lib/linux_amd64_gnu/libanydoc_go.a"
+            else
+                echo "$PROJECT_ROOT/third_party/anydoc-go/lib/linux_amd64_musl/libanydoc_go.a"
+            fi
+            ;;
+        Linux-aarch64)
+            if [ -f "$PROJECT_ROOT/third_party/anydoc-go/lib/linux_arm64_gnu/libanydoc_go.a" ]; then
+                echo "$PROJECT_ROOT/third_party/anydoc-go/lib/linux_arm64_gnu/libanydoc_go.a"
+            else
+                echo "$PROJECT_ROOT/third_party/anydoc-go/lib/linux_arm64_musl/libanydoc_go.a"
+            fi
+            ;;
+        *) echo "" ;;
+    esac
+}
+
+# Enable the in-process anydoc engine when the archive is present, unless the
+# caller already set GO_BUILD_TAGS (including empty, which opts out).
+enable_anydoc_build_tag() {
+    if [ -n "${GO_BUILD_TAGS+x}" ]; then
+        export GO_BUILD_TAGS
+    else
+        local archive
+        archive="$(anydoc_host_archive)"
+        if [ -n "$archive" ] && [ -f "$archive" ]; then
+            export GO_BUILD_TAGS=anydoc
+            log_info "检测到 anydoc 静态库，已启用 -tags anydoc"
+        else
+            log_info "未检测到 anydoc 静态库，解析引擎不可用。需要时先运行: make anydoc-lib"
+        fi
+    fi
+
+    # Windows + MinGW GNU ld segfaults linking rustc's COFF archive; redirect
+    # collect2 to the lld shim when anydoc build tag is active.
+    if [[ "$(uname -s)" == MINGW* || "$(uname -s)" == MSYS* ]]; then
+        case ",${GO_BUILD_TAGS// /,}," in
+            *,anydoc,*)
+                if [ -z "${COMPILER_PATH:-}" ] && [ -x "$HOME/.gcc-lld-shim/ld.exe" ]; then
+                    if command -v cygpath >/dev/null 2>&1; then
+                        export COMPILER_PATH="$(cygpath -m "$HOME/.gcc-lld-shim")"
+                    else
+                        export COMPILER_PATH="$HOME/.gcc-lld-shim"
+                    fi
+                    log_info "Windows 模式: 已启用 lld 链接器垫片 (COMPILER_PATH=$COMPILER_PATH)"
+                fi
+                ;;
+        esac
+    fi
 }
 
 # 启动后端应用（本地）
@@ -249,27 +482,50 @@ start_app() {
         return 1
     fi
     
-    # 加载环境变量（使用 set -a 确保所有变量都被导出）
-    if [ -f ".env" ]; then
-        log_info "加载 .env 文件..."
-        set -a
-        source .env
-        set +a
-    else
+    log_info "加载环境配置..."
+    if ! load_env_files; then
         log_error ".env 文件不存在，请先创建配置文件"
         return 1
     fi
     
-    # 设置本地开发环境变量（覆盖 Docker 容器地址）
-    export DB_HOST=localhost
-    export DOCREADER_ADDR=localhost:50051
-    export DOCREADER_TRANSPORT=grpc
-    export MINIO_ENDPOINT=localhost:9000
-    export REDIS_ADDR=localhost:6379
-    export MILVUS_ADDRESS=localhost:19530
-    export OTEL_EXPORTER_OTLP_ENDPOINT=localhost:4317
-    export NEO4J_URI=bolt://localhost:7687
-    export QDRANT_HOST=localhost
+    # 本地 docker-compose.dev 模式：把容器服务名映射到宿主机回环地址
+    # 远程开发模式（DEV_REMOTE_HOST 或 .env.local 已设地址）则保留 .env/.env.local 中的值
+    if [ -n "${DEV_REMOTE_HOST:-}" ]; then
+        log_info "远程开发模式: 基础设施 → ${DEV_REMOTE_HOST}"
+        export DB_HOST="${DB_HOST:-$DEV_REMOTE_HOST}"
+        export REDIS_ADDR="${REDIS_ADDR:-$DEV_REMOTE_HOST:6379}"
+        export DOCREADER_ADDR="${DOCREADER_ADDR:-$DEV_REMOTE_HOST:50051}"
+        export MINIO_ENDPOINT="${MINIO_ENDPOINT:-$DEV_REMOTE_HOST:9000}"
+        export MILVUS_ADDRESS="${MILVUS_ADDRESS:-$DEV_REMOTE_HOST:19530}"
+        export NEO4J_URI="${NEO4J_URI:-bolt://$DEV_REMOTE_HOST:7687}"
+        export QDRANT_HOST="${QDRANT_HOST:-$DEV_REMOTE_HOST}"
+        if [ -z "${LANGFUSE_HOST:-}" ] || [ "$LANGFUSE_HOST" = "http://langfuse-web:3000" ]; then
+            export LANGFUSE_HOST="http://${DEV_REMOTE_HOST}:3000"
+        fi
+    else
+        export DB_HOST=127.0.0.1
+        export DOCREADER_ADDR=127.0.0.1:50051
+        export MINIO_ENDPOINT=127.0.0.1:9000
+        export REDIS_ADDR=127.0.0.1:6379
+        export MILVUS_ADDRESS=127.0.0.1:19530
+        export NEO4J_URI=bolt://127.0.0.1:7687
+        export QDRANT_HOST=127.0.0.1
+    fi
+    export DOCREADER_TRANSPORT="${DOCREADER_TRANSPORT:-grpc}"
+
+    if ! check_remote_dev_connectivity; then
+        return 1
+    fi
+
+    # .env.example uses /data/files for the Docker app container, where a
+    # volume is mounted at that path. When the backend runs directly on the
+    # host via dev-app, /data is often read-only or missing, so use a repo-local
+    # writable directory unless the developer explicitly configured another
+    # local storage path.
+    if [ -z "${LOCAL_STORAGE_BASE_DIR:-}" ] || [ "$LOCAL_STORAGE_BASE_DIR" = "/data/files" ]; then
+        export LOCAL_STORAGE_BASE_DIR="$PROJECT_ROOT/.local-data/files"
+    fi
+    mkdir -p "$LOCAL_STORAGE_BASE_DIR"
     
     # 确保必要的环境变量已设置
     if [ -z "$DB_DRIVER" ]; then
@@ -285,23 +541,59 @@ start_app() {
       export CGO_LDFLAGS="-Wl,-no_warn_duplicate_libraries"
     fi
 
+    if [[ "$(uname -s)" == MINGW* || "$(uname -s)" == MSYS* ]]; then
+        local cc_bin cc_dir
+        cc_bin="$(go env CC 2>/dev/null || true)"
+        if [ -n "$cc_bin" ]; then
+            if command -v cygpath >/dev/null 2>&1; then
+                cc_dir="$(dirname "$(cygpath -u "$cc_bin")")"
+            else
+                cc_dir="$(dirname "$cc_bin")"
+            fi
+            if [ -d "$cc_dir" ] && [[ ":$PATH:" != *":$cc_dir:"* ]]; then
+                export PATH="$PATH:$cc_dir"
+            fi
+        fi
+    fi
+
+    enable_anydoc_build_tag
+
     # 检查是否安装了 Air（热重载工具）
     if command -v air &> /dev/null; then
         log_success "检测到 Air，使用热重载模式启动..."
         log_info "修改 Go 代码后将自动重新编译和重启"
-        air
+        if [[ "$(uname -s)" == MINGW* || "$(uname -s)" == MSYS* ]]; then
+            # Windows: air 用 PowerShell 执行 build.cmd，且 bin 必须以 .exe 结尾。
+            # 生成临时配置将 bin/-o 改为 .exe、${GO_BUILD_TAGS} 改为 PowerShell 环境变量语法、
+            # 以及给 ./scripts/*.sh 加上 bash 前缀。
+            AIR_WIN_CONF="${TMPDIR:-/tmp}/air-weknora-windows-$$.toml"
+            sed -e 's|bin = "./tmp/main"|bin = "./tmp/main.exe"|' \
+                -e 's|-o ./tmp/main |-o ./tmp/main.exe |' \
+                -e 's|\${GO_BUILD_TAGS}|$($env:GO_BUILD_TAGS)|g' \
+                -e 's|\$(\./scripts/|$(bash ./scripts/|g' \
+                .air.toml > "$AIR_WIN_CONF"
+            log_info "Windows 模式: 使用临时 air 配置 $AIR_WIN_CONF（bin -> ./tmp/main.exe, tags=${GO_BUILD_TAGS:-<empty>}）"
+            air -c "$AIR_WIN_CONF"
+        else
+            air
+        fi
     else
         log_info "未检测到 Air，使用普通模式启动"
         log_warning "提示: 安装 Air 可以实现代码修改后自动重启"
         log_info "安装命令: go install github.com/air-verse/air@latest"
         LDFLAGS="$(./scripts/get_version.sh ldflags) -X 'google.golang.org/protobuf/reflect/protoregistry.conflictPolicy=warn'"
-        go run -ldflags="$LDFLAGS" ./cmd/server
+        go run -tags "${GO_BUILD_TAGS:-}" -ldflags="$LDFLAGS" ./cmd/server
     fi
 }
 
 # 启动前端（本地）
 start_frontend() {
     log_info "启动前端开发服务器..."
+
+    cd "$PROJECT_ROOT"
+    if [ -f ".env" ] || [ -f ".env.local" ]; then
+        load_env_files >/dev/null 2>&1 || true
+    fi
     
     cd "$PROJECT_ROOT/frontend"
     
@@ -358,5 +650,3 @@ case "$CMD" in
         exit 1
         ;;
 esac
-
-exit 0

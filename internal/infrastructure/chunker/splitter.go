@@ -4,7 +4,9 @@
 package chunker
 
 import (
+	"cmp"
 	"regexp"
+	"slices"
 	"strings"
 	"unicode/utf8"
 
@@ -74,10 +76,9 @@ type SplitterConfig struct {
 }
 
 // Default chunk sizing constants. Single source of truth for the entire
-// chunker package and (via knowledge.go::buildSplitterConfig) the
-// knowledge service. The frontend KnowledgeBaseEditorModal mirrors these
-// numbers in its initial form state — keep them in sync if you change
-// either value here.
+// chunker package and the knowledge service via NormalizeSplitterConfig.
+// The frontend KnowledgeBaseEditorModal mirrors these numbers in its initial
+// form state — keep them in sync if you change either value here.
 //
 // DefaultChunkSize = 512 chars: ~100–130 English tokens / ~300 Chinese
 // tokens. Validated as a strong baseline by the Vecta Feb-2026 benchmark
@@ -94,12 +95,12 @@ type SplitterConfig struct {
 // (Go DefaultConfig: 64, knowledge.go buildSplitterConfig: 50, Python
 // docreader: 100). All consolidated to 80 here.
 //
-// Existing knowledge bases that stored ChunkOverlap=0 in the DB pick
-// this 80 up on next re-index; their previously-indexed embeddings will
-// not match new ones bit-for-bit. Recall stays similar but search
-// ranking can shift slightly. To freeze the old behavior on a per-KB
-// basis, explicitly set ChunkingConfig.ChunkOverlap to 64 before
-// re-indexing.
+// An empty SplitterConfig / ChunkingConfig (both size and overlap unset)
+// still receives DefaultChunkOverlap on normalize. An explicit
+// ChunkOverlap of 0 with a configured ChunkSize is preserved — wiki-only
+// KBs and atomic FAQ-style content rely on true zero overlap. KBs that
+// previously depended on stored 0 being rewritten to 80 should set
+// ChunkOverlap to 80 (or another positive value) before re-indexing.
 const (
 	DefaultChunkSize    = 512
 	DefaultChunkOverlap = 80
@@ -115,13 +116,22 @@ func DefaultConfig() SplitterConfig {
 }
 
 // protectedPatterns are regex patterns for content that must not be split.
+//
+// The Markdown link/image patterns deliberately exclude '\n' and bound the
+// link text / destination length: CommonMark forbids them from spanning a
+// blank line, and the previous unbounded [^\]]* / [^)]+ let a stray '[' left
+// behind by OCR swallow whole paragraphs as one "protected" atomic span,
+// defeating chunking entirely.
 var protectedPatterns = []*regexp.Regexp{
-	regexp.MustCompile(`(?s)\$\$.*?\$\$`),                                                               // LaTeX block math
-	regexp.MustCompile(`!\[[^\]]*\]\([^)]+\)`),                                                          // Markdown images
-	regexp.MustCompile(`\[[^\]]*\]\([^)]+\)`),                                                           // Markdown links
+	regexp.MustCompile(`(?s)\$\$.*?\$\$`), // LaTeX block math
+	// Markdown images / links: single line, bounded so a stray OCR '['
+	// cannot swallow a paragraph (CommonMark forbids blank-line spans).
+	regexp.MustCompile(`!\[[^\]\n]{0,200}\]\([^)\n]{1,500}\)`),
+	regexp.MustCompile(`\[[^\]\n]{1,200}\]\([^)\n]{1,500}\)`),
 	regexp.MustCompile("(?m)[ ]*(?:\\|[^|\\n]*)+\\|[\\r\\n]+\\s*(?:\\|\\s*:?-{3,}:?\\s*)+\\|[\\r\\n]+"), // Table header+separator
 	regexp.MustCompile("(?m)[ ]*(?:\\|[^|\\n]*)+\\|[\\r\\n]+"),                                          // Table rows
 	regexp.MustCompile("(?s)```(?:\\w+)?[\\r\\n].*?```"),                                                // Fenced code blocks
+	regexp.MustCompile("`[^`\\r\\n]+`"),                                                                 // Markdown inline code
 }
 
 type span struct {
@@ -175,17 +185,14 @@ func protectedSpans(text string) []span {
 		return nil
 	}
 
-	// Sort by start, then by length descending
-	for i := 1; i < len(all); i++ {
-		for j := i; j > 0; j-- {
-			if all[j].start < all[j-1].start ||
-				(all[j].start == all[j-1].start && (all[j].end-all[j].start) > (all[j-1].end-all[j-1].start)) {
-				all[j], all[j-1] = all[j-1], all[j]
-			} else {
-				break
-			}
+	// Matches are grouped by pattern, not document position. Avoid quadratic
+	// insertion sorting when a long document interleaves different patterns.
+	slices.SortFunc(all, func(a, b match) int {
+		if a.start != b.start {
+			return cmp.Compare(a.start, b.start)
 		}
-	}
+		return cmp.Compare(b.end, a.end)
+	})
 
 	// Remove overlaps
 	var result []span
@@ -284,6 +291,15 @@ func SplitText(text string, cfg SplitterConfig) []Chunk {
 		chunkOverlap = 0
 	}
 
+	// An explicit token limit is a hard upper bound across every splitting
+	// path, including separator exhaustion and protected spans. ChunkSize may
+	// be larger than the token budget, so clamp the merge window and split any
+	// unit that would otherwise bypass the budget.
+	tokenBudget := tokenRuneBudget(cfg)
+	if tokenBudget > 0 && tokenBudget < chunkSize {
+		chunkSize = tokenBudget
+	}
+
 	// Step 1: Find protected spans
 	protected := protectedSpans(text)
 
@@ -291,6 +307,9 @@ func SplitText(text string, cfg SplitterConfig) []Chunk {
 	// chunkSize is forwarded so splitBySeparators can recursively apply lower-priority
 	// separators to oversize pieces (Python-parity recursive split).
 	units := buildUnitsWithProtection(text, protected, separators, chunkSize)
+	if tokenBudget > 0 {
+		units = splitOversizeUnits(units, tokenBudget)
+	}
 
 	// Step 3: Merge units into chunks with overlap
 	return mergeUnits(units, chunkSize, chunkOverlap)
@@ -450,6 +469,13 @@ func mergeUnits(units []splitUnit, chunkSize, chunkOverlap int) []Chunk {
 
 		// Update header tracking
 		ht.update(u.text)
+		// Flush at table boundary so the next table is not merged into a chunk
+		// that still carries the previous table's prepended header context.
+		if ht.headerEndedThisUnit && len(current) > 0 {
+			chunks = append(chunks, buildChunk(current, len(chunks)))
+			current = nil
+			curLen = 0
+		}
 		headers := ht.getHeaders()
 		headersLen := runeLen(headers)
 		if headersLen > chunkSize {
@@ -475,7 +501,8 @@ func mergeUnits(units []splitUnit, chunkSize, chunkOverlap int) []Chunk {
 				// Prepend headers if the column-name context is not already present
 				// in the overlap or the next unit being added.
 				overlapText := unitsText(current)
-				if !headerAlreadyPresent(headers, overlapText, u.text) {
+				if !headerAlreadyPresent(headers, overlapText, u.text) &&
+					!headerColumnMismatch(headers, u.text) {
 					startPos := u.start
 					if len(current) > 0 {
 						startPos = current[0].start
@@ -572,57 +599,260 @@ func buildChunk(units []splitUnit, seq int) Chunk {
 	}
 }
 
-// computeOverlap returns the units to keep for overlap and their total rune length.
+// computeOverlap returns the semantic suffix to keep for overlap and its total
+// rune length.
+//
+// The configured overlap is a hard upper bound, not a raw character slice.
+// Boundary detection may inspect up to four additional runes immediately
+// before that tail window so a separator cut by the window boundary remains
+// visible. A candidate is eligible only when its last rune is at position -1
+// relative to the original window, or later, so retained content never exceeds
+// the overlap limit. Eligible boundaries use this priority:
+//
+//  1. paragraph break (\n\n / \r\n\r\n)
+//  2. line break (\n / \r\n)
+//  3. sentence end (。？！, ". ", "? ", "! ")
+//
+// Priority wins first; for boundaries with the same priority, the earliest
+// one in the window wins so the useful overlap is as large as possible. The
+// next chunk starts immediately after the selected separator. If the window
+// has no valid semantic boundary, no overlap is retained. This keeps overlap
+// deterministic and bounded while allowing a boundary inside a large split
+// unit (the previous implementation could only retain whole units and often
+// collapsed to zero overlap for ordinary paragraphs).
+const semanticOverlapLookbehind = 4 // rune length of the longest separator: \r\n\r\n
+
 func computeOverlap(current []splitUnit, chunkOverlap, chunkSize, nextLen int) ([]splitUnit, int) {
 	if chunkOverlap <= 0 {
 		return nil, 0
 	}
 
-	// Walk backward from end, accumulating overlap
-	overlapLen := 0
-	startIdx := len(current)
-	for i := len(current) - 1; i >= 0; i-- {
-		uLen := runeLen(current[i].text)
-		if overlapLen+uLen > chunkOverlap {
-			break
-		}
-		// Check that overlap + next unit fits in chunk
-		if overlapLen+uLen+nextLen > chunkSize {
-			break
-		}
-		overlapLen += uLen
-		startIdx = i
+	// Overlap is part of the next chunk's total size. When the incoming unit
+	// is already close to the chunk budget, shrink the search window rather
+	// than creating an oversized chunk.
+	maxOverlap := chunkOverlap
+	if remaining := chunkSize - nextLen; remaining < maxOverlap {
+		maxOverlap = remaining
 	}
-
-	// Skip leading separator-only and header-marker units in the overlap
-	for startIdx < len(current) {
-		u := current[startIdx]
-		isHeaderMarker := u.start == u.end
-		trimmed := strings.TrimSpace(u.text)
-		if isHeaderMarker || trimmed == "" || isSeparatorOnly(u.text) {
-			overlapLen -= runeLen(u.text)
-			startIdx++
-		} else {
-			break
-		}
-	}
-
-	if startIdx >= len(current) {
+	if maxOverlap <= 0 {
 		return nil, 0
 	}
 
-	overlap := make([]splitUnit, len(current)-startIdx)
-	copy(overlap, current[startIdx:])
+	window := semanticOverlapWindow(current, maxOverlap+semanticOverlapLookbehind)
+	if len(window) == 0 {
+		return nil, 0
+	}
+
+	windowText := unitsText(window)
+	// Coordinates before originalWindowStart are the lookbehind region. With
+	// end-exclusive offsets, requiring boundaryEnd >= originalWindowStart is
+	// equivalent to requiring the separator's final rune to be at -1 or later.
+	originalWindowStart := runeLen(windowText) - maxOverlap
+	if originalWindowStart < 0 {
+		originalWindowStart = 0
+	}
+	boundaryEnd, ok := findSemanticOverlapBoundaryEndingAtOrAfter(windowText, originalWindowStart)
+	if !ok {
+		return nil, 0
+	}
+
+	overlap := trimUnitsPrefix(window, boundaryEnd)
+	overlapLen := 0
+	for _, u := range overlap {
+		overlapLen += runeLen(u.text)
+	}
+	if overlapLen <= 0 || overlapLen > maxOverlap || strings.TrimSpace(unitsText(overlap)) == "" {
+		return nil, 0
+	}
 	return overlap, overlapLen
 }
 
-func isSeparatorOnly(s string) bool {
-	for _, r := range s {
-		if r != '\n' && r != '\r' && r != ' ' && r != '\t' && r != '。' {
-			return false
+// semanticOverlapWindow returns at most maxLen source-backed runes from the
+// tail of current. It may slice inside the first retained splitUnit so a
+// semantic boundary inside a large paragraph remains discoverable. Synthetic
+// zero-width units (for example repeated table headers) form a hard barrier:
+// crossing them would break the Start/End-to-Content source invariant.
+func semanticOverlapWindow(current []splitUnit, maxLen int) []splitUnit {
+	if maxLen <= 0 || len(current) == 0 {
+		return nil
+	}
+
+	remaining := maxLen
+	reversed := make([]splitUnit, 0, len(current))
+	for i := len(current) - 1; i >= 0 && remaining > 0; i-- {
+		u := current[i]
+		uLen := runeLen(u.text)
+		if uLen == 0 {
+			continue
+		}
+		// Header markers contain generated text but occupy no source range.
+		// Do not include or cross them when deriving an overlap suffix.
+		if u.start == u.end || u.end-u.start != uLen {
+			break
+		}
+
+		if uLen <= remaining {
+			reversed = append(reversed, u)
+			remaining -= uLen
+			continue
+		}
+
+		runes := []rune(u.text)
+		start := uLen - remaining
+		reversed = append(reversed, splitUnit{
+			text:  string(runes[start:]),
+			start: u.start + start,
+			end:   u.end,
+		})
+		remaining = 0
+	}
+
+	if len(reversed) == 0 {
+		return nil
+	}
+	window := make([]splitUnit, len(reversed))
+	for i := range reversed {
+		window[len(reversed)-1-i] = reversed[i]
+	}
+	return window
+}
+
+type semanticOverlapBoundary struct {
+	start    int
+	end      int
+	priority int
+}
+
+// findSemanticOverlapBoundary returns the rune offset immediately after the
+// selected separator. Boundaries inside protected Markdown/code/math regions
+// are ignored, and a boundary is invalid when only whitespace follows it.
+func findSemanticOverlapBoundary(text string) (int, bool) {
+	return findSemanticOverlapBoundaryEndingAtOrAfter(text, 0)
+}
+
+// findSemanticOverlapBoundaryEndingAtOrAfter applies the normal priority and
+// earliest-position rules only to candidates whose end-exclusive rune offset
+// is at least minEnd. Filtering before comparison prevents an earlier but
+// ineligible lookbehind separator from hiding a later eligible boundary.
+func findSemanticOverlapBoundaryEndingAtOrAfter(text string, minEnd int) (int, bool) {
+	runes := []rune(text)
+	if len(runes) == 0 {
+		return 0, false
+	}
+	if minEnd < 0 {
+		minEnd = 0
+	}
+	if minEnd > len(runes) {
+		return 0, false
+	}
+
+	protected := protectedSpansRune(text, protectedSpans(text))
+	insideProtected := func(pos int) bool {
+		for _, p := range protected {
+			if pos < p.start {
+				return false
+			}
+			if pos >= p.start && pos < p.end {
+				return true
+			}
+		}
+		return false
+	}
+	hasMeaningfulTail := func(end int) bool {
+		return end >= 0 && end < len(runes) && strings.TrimSpace(string(runes[end:])) != ""
+	}
+
+	var best semanticOverlapBoundary
+	found := false
+	consider := func(start, end, priority int) {
+		if start < 0 || end <= start || end < minEnd || end > len(runes) ||
+			insideProtected(start) || !hasMeaningfulTail(end) {
+			return
+		}
+		candidate := semanticOverlapBoundary{start: start, end: end, priority: priority}
+		if !found || candidate.priority < best.priority ||
+			(candidate.priority == best.priority && candidate.start < best.start) {
+			best = candidate
+			found = true
 		}
 	}
-	return true
+
+	// Mark paragraph-break runes so their component newlines are not also
+	// emitted as lower-priority line-break candidates.
+	paragraphRune := make([]bool, len(runes))
+	for i := 0; i < len(runes); i++ {
+		switch {
+		case i+3 < len(runes) && runes[i] == '\r' && runes[i+1] == '\n' &&
+			runes[i+2] == '\r' && runes[i+3] == '\n':
+			consider(i, i+4, 1)
+			for j := i; j < i+4; j++ {
+				paragraphRune[j] = true
+			}
+			i += 3
+		case i+1 < len(runes) && runes[i] == '\n' && runes[i+1] == '\n':
+			consider(i, i+2, 1)
+			paragraphRune[i], paragraphRune[i+1] = true, true
+			i++
+		}
+	}
+
+	for i := 0; i < len(runes); i++ {
+		if paragraphRune[i] {
+			continue
+		}
+		if runes[i] == '\r' && i+1 < len(runes) && runes[i+1] == '\n' && !paragraphRune[i+1] {
+			consider(i, i+2, 2)
+			i++
+			continue
+		}
+		if runes[i] == '\n' {
+			consider(i, i+1, 2)
+		}
+	}
+
+	for i := 0; i < len(runes); i++ {
+		switch runes[i] {
+		case '。', '？', '！':
+			consider(i, i+1, 3)
+		case '.', '?', '!':
+			if i+1 < len(runes) && runes[i+1] == ' ' {
+				consider(i, i+2, 3)
+			}
+		}
+	}
+
+	if !found {
+		return 0, false
+	}
+	return best.end, true
+}
+
+// trimUnitsPrefix removes prefixLen source runes while preserving the
+// remaining units' original positions. prefixLen is relative to unitsText.
+func trimUnitsPrefix(units []splitUnit, prefixLen int) []splitUnit {
+	if prefixLen <= 0 {
+		out := make([]splitUnit, len(units))
+		copy(out, units)
+		return out
+	}
+
+	remaining := prefixLen
+	out := make([]splitUnit, 0, len(units))
+	for _, u := range units {
+		uLen := runeLen(u.text)
+		if remaining >= uLen {
+			remaining -= uLen
+			continue
+		}
+		if remaining > 0 {
+			runes := []rune(u.text)
+			u.text = string(runes[remaining:])
+			u.start += remaining
+			remaining = 0
+		}
+		out = append(out, u)
+	}
+	return out
 }
 
 // ParentChildResult holds the two-level chunking output.
@@ -654,8 +884,12 @@ func SplitTextParentChild(text string, parentCfg, childCfg SplitterConfig) Paren
 	var newParents []Chunk
 	var children []ChildChunk
 	childSeq := 0
+	budget := tokenRuneBudget(childCfg)
 	for _, parent := range parents {
-		subs := SplitText(parent.Content, childCfg)
+		subs := mapChildrenToSource(parent, SplitText(parent.Content, childCfg))
+		if budget > 0 {
+			subs = enforceChunkBudget(subs, budget)
+		}
 
 		parentIndex := -1
 		if len(subs) > 1 || (len(subs) == 1 && subs[0].Content != parent.Content) {
@@ -664,13 +898,7 @@ func SplitTextParentChild(text string, parentCfg, childCfg SplitterConfig) Paren
 		}
 
 		for _, sub := range subs {
-			// Adjust offsets: sub positions are relative to parent content,
-			// shift to document-level offsets.
-			// Use additive shift (not Content-length based) so that chunks with
-			// prepended context headers keep correct positional tracking.
 			sub.Seq = childSeq
-			sub.Start += parent.Start
-			sub.End += parent.Start
 			children = append(children, ChildChunk{
 				Chunk:       sub,
 				ParentIndex: parentIndex,
@@ -679,6 +907,24 @@ func SplitTextParentChild(text string, parentCfg, childCfg SplitterConfig) Paren
 		}
 	}
 	return ParentChildResult{Parents: newParents, Children: children}
+}
+
+// mapChildrenToSource translates offsets in parent.Content to document offsets.
+// A parent may start with a synthetic table header that occupies no source
+// positions. Keep that context in Content, but exclude it from the mapped span
+// and discard children that contain only this synthetic prefix.
+func mapChildrenToSource(parent Chunk, children []Chunk) []Chunk {
+	offset := parent.End - runeLen(parent.Content)
+	out := children[:0]
+	for _, child := range children {
+		child.Start = max(parent.Start, offset+child.Start)
+		child.End += offset
+		if child.End <= child.Start {
+			continue
+		}
+		out = append(out, child)
+	}
+	return out
 }
 
 // ExtractImageRefs extracts markdown image references from text.

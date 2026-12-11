@@ -24,8 +24,6 @@ func NewCmdSearch(f *cmdutil.Factory) *cobra.Command {
   weknora search kb     "marketing"
   weknora search docs   "Q3 forecast" --kb finance
   weknora search sessions "onboarding"`,
-		Args: cobra.NoArgs,
-		Run:  func(c *cobra.Command, _ []string) { _ = c.Help() },
 	}
 
 	cmd.AddCommand(NewCmdChunks(f))
@@ -33,4 +31,18 @@ func NewCmdSearch(f *cmdutil.Factory) *cobra.Command {
 	cmd.AddCommand(NewCmdDocs(f))
 	cmd.AddCommand(NewCmdSessions(f))
 	return cmd
+}
+
+// emptyContentSearchHint returns an actionable note when a KB-scoped content
+// search (chunks) yields zero results, so an agent can distinguish
+// "no match" from "the KB has no indexed content". Empty when n > 0 so it
+// never adds noise to real results.
+func emptyContentSearchHint(n int) string {
+	if n > 0 {
+		return ""
+	}
+	return "0 results: this may be no match, OR the KB has no indexed chunks. " +
+		"Check `weknora doc list --kb <kb>` (parse_status) and " +
+		"`weknora chunk list --doc <doc-id>` for indexed chunks; " +
+		"documents in parse_status=draft are not indexed — run `weknora doc reparse <doc-id>`."
 }

@@ -3,6 +3,7 @@ package agentcmd
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"strings"
 	"testing"
@@ -107,6 +108,11 @@ func TestCreate_From_CopiesThenUpdates(t *testing.T) {
 	require.True(t, svc.updateCalled, "must Update after Copy when overrides present")
 	assert.Equal(t, "ag_clone", svc.updateID)
 	assert.Equal(t, "Renamed", svc.updateReq.Name)
+	body, err := json.Marshal(svc.updateReq)
+	require.NoError(t, err)
+	var fields map[string]json.RawMessage
+	require.NoError(t, json.Unmarshal(body, &fields))
+	assert.NotContains(t, fields, "avatar", "overrides must preserve the copied avatar")
 	require.NotNil(t, svc.updateReq.Config)
 	assert.Equal(t, "model-x", svc.updateReq.Config.ModelID)
 }
@@ -132,7 +138,7 @@ func TestCreate_RepeatedKB_ImpliesSelectedMode(t *testing.T) {
 	}
 	require.NoError(t, runCreate(context.Background(), opts, &cmdutil.FormatOptions{Mode: cmdutil.FormatJSON}, svc))
 	assert.Equal(t, []string{"kb_a", "kb_b"}, svc.createReq.Config.KnowledgeBases)
-	assert.Equal(t, "selected", svc.createReq.Config.KBSelectionMode, "passing --kb implies selected mode")
+	assert.Equal(t, "selected", svc.createReq.Config.KBSelectionMode, "passing --attach-kb implies selected mode")
 }
 
 func TestCreate_SystemPromptFile_ReaderRead(t *testing.T) {
@@ -176,14 +182,14 @@ func TestCreate_From_PreservesSourceFieldsNotOverridden(t *testing.T) {
 	require.NotNil(t, svc.updateReq.Config)
 	assert.Equal(t, "Source prompt", svc.updateReq.Config.SystemPrompt, "source SystemPrompt must round-trip")
 	assert.Equal(t, "smart-reasoning", svc.updateReq.Config.AgentMode, "source AgentMode must round-trip")
-	assert.Equal(t, []string{"kb_src_a", "kb_src_b"}, svc.updateReq.Config.KnowledgeBases, "source KB list must round-trip when --kb not passed")
+	assert.Equal(t, []string{"kb_src_a", "kb_src_b"}, svc.updateReq.Config.KnowledgeBases, "source KB list must round-trip when --attach-kb not passed")
 	assert.InDelta(t, 0.9, svc.updateReq.Config.Temperature, 0.001, "Temperature overridden")
 }
 
 func TestCreate_From_KBReplacesSourceList(t *testing.T) {
-	// --kb on --from REPLACES the copied agent's KB list (instead of
+	// --attach-kb on --from REPLACES the copied agent's KB list (instead of
 	// merging with it). The override semantic matches a from-scratch
-	// `agent create --kb a --kb b`: whatever was on the source agent is
+	// `agent create --attach-kb a --attach-kb b`: whatever was on the source agent is
 	// discarded for KBs the caller explicitly listed.
 	_, _ = iostreams.SetForTest(t)
 	svc := &fakeCreateSvc{
@@ -200,8 +206,8 @@ func TestCreate_From_KBReplacesSourceList(t *testing.T) {
 	}
 	require.NoError(t, runCreate(context.Background(), opts, &cmdutil.FormatOptions{Mode: cmdutil.FormatJSON}, svc))
 	require.NotNil(t, svc.updateReq.Config)
-	assert.Equal(t, []string{"kb_new"}, svc.updateReq.Config.KnowledgeBases, "--kb replaces source KB list")
-	assert.Equal(t, "selected", svc.updateReq.Config.KBSelectionMode, "--kb on --from implies selected mode")
+	assert.Equal(t, []string{"kb_new"}, svc.updateReq.Config.KnowledgeBases, "--attach-kb replaces source KB list")
+	assert.Equal(t, "selected", svc.updateReq.Config.KBSelectionMode, "--attach-kb on --from implies selected mode")
 }
 
 func TestCreate_Temperature_Bounds(t *testing.T) {
@@ -214,6 +220,44 @@ func TestCreate_Temperature_Bounds(t *testing.T) {
 			err := cmd.Execute()
 			require.Error(t, err, "expected error for --temperature %g", badT)
 			assert.Contains(t, err.Error(), "0.0..2.0")
+		})
+	}
+}
+
+// TestCreate_AgentModeValidation: an unknown --agent-mode / --kb-selection-mode
+// is rejected up front (PreRunE) with a typed input.invalid_argument (exit 5),
+// while a valid value passes the gate. The closed set is sourced from the SDK
+// enumerators, so this also guards against CLI/SDK drift.
+func TestCreate_AgentModeValidation(t *testing.T) {
+	cases := []struct {
+		name    string
+		args    []string
+		wantErr string // substring; "" means the mode gate must pass
+	}{
+		{"bad agent-mode", []string{"--agent-mode", "bogus"}, "agent-mode"},
+		{"bad kb-selection-mode", []string{"--kb-selection-mode", "every"}, "kb-selection-mode"},
+		{"valid agent-mode", []string{"--agent-mode", "smart-reasoning", "--dry-run"}, ""},
+		{"valid kb-selection-mode", []string{"--kb-selection-mode", "selected", "--dry-run"}, ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, _ = iostreams.SetForTest(t)
+			cmd := NewCmdCreate(nil)
+			cmd.SetArgs(append([]string{"Test", "--model", "model-x"}, tc.args...))
+			cmd.SilenceUsage, cmd.SilenceErrors = true, true
+			err := cmd.Execute()
+			if tc.wantErr == "" {
+				// Valid mode + --dry-run: must clear the mode gate. (--dry-run
+				// short-circuits before any client call, so nil factory is fine.)
+				require.NoError(t, err)
+				return
+			}
+			require.Error(t, err)
+			var ce *cmdutil.Error
+			require.ErrorAs(t, err, &ce)
+			assert.Equal(t, cmdutil.CodeInputInvalidArgument, ce.Code)
+			assert.Equal(t, 5, cmdutil.ExitCode(err))
+			assert.Contains(t, err.Error(), tc.wantErr)
 		})
 	}
 }
@@ -235,3 +279,19 @@ var errBadHTTP404 = &simpleErr{msg: "HTTP error 404: not found"}
 type simpleErr struct{ msg string }
 
 func (e *simpleErr) Error() string { return e.msg }
+
+// ---------------------------------------------------------------------------
+// --attach-kb (renamed from --kb)
+// ---------------------------------------------------------------------------
+
+// TestCreate_AttachKBFlagExists asserts that `--attach-kb` is a registered flag
+// on `agent create` and that the old `--kb` flag no longer exists.
+func TestCreate_AttachKBFlagExists(t *testing.T) {
+	cmd := NewCmdCreate(nil)
+	// --attach-kb must exist
+	f := cmd.Flags().Lookup("attach-kb")
+	require.NotNil(t, f, "--attach-kb flag must be registered on 'agent create'")
+	// bare --kb must NOT exist (renamed)
+	old := cmd.Flags().Lookup("kb")
+	assert.Nil(t, old, "old --kb flag must not exist on 'agent create' (renamed to --attach-kb)")
+}

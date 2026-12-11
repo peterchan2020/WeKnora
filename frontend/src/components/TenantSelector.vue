@@ -53,9 +53,8 @@
           </div>
         </div>
 
-        <!-- 自助创建新工作区入口：任意已登录用户可点击，后端会把当前用户
-             写成新租户的 Owner（见 internal/handler/tenant.go CreateTenant）。 -->
-        <div class="tenant-create-action" @click="openCreateDialog">
+        <!-- 自助创建入口与 /auth/me 返回的后端能力保持一致。 -->
+        <div v-if="authStore.canCreateTenant" class="tenant-create-action" @click="openCreateDialog">
           <t-icon name="add" class="tenant-create-icon" />
           <span class="tenant-create-label">{{ $t('tenant.create.action') }}</span>
         </div>
@@ -101,9 +100,16 @@ const pageSize = ref(20)
 const total = ref(0)
 const loading = ref(false)
 const searchTimer = ref<number | null>(null)
+let tenantRequestSeq = 0
+let isUnmounted = false
 
 const selectedTenantId = computed(() => authStore.selectedTenantId)
-const defaultTenantId = computed(() => authStore.tenant?.id ? Number(authStore.tenant.id) : null)
+// home 空间 id 来自 user.tenant_id（注册时分配、永不变）。不要读
+// authStore.tenant.id —— 那是当前激活空间，会随 X-Tenant-ID 切换；用它
+// 当 home 会让「切回 home」分支错判，详见 useHomeTenant() 注释。
+const defaultTenantId = computed(() =>
+  authStore.user?.tenant_id ? Number(authStore.user.tenant_id) : null,
+)
 
 const currentTenantId = computed(() => {
   return selectedTenantId.value || defaultTenantId.value
@@ -111,14 +117,14 @@ const currentTenantId = computed(() => {
 
 const currentTenantName = computed(() => {
   if (!currentTenantId.value) return t('tenant.unknown')
-  // 首先从当前加载的租户列表中查找
+  // 首先从当前加载的空间列表中查找
   const tenant = tenants.value.find(t => t.id === currentTenantId.value)
   if (tenant) return tenant.name
-  // 如果是选中的租户，使用保存的租户名称
+  // 如果是选中的空间，使用保存的空间名称
   if (selectedTenantId.value && authStore.selectedTenantName) {
     return authStore.selectedTenantName
   }
-  // 最后使用默认租户名称
+  // 最后使用默认空间名称
   return authStore.tenant?.name || t('tenant.unknown')
 })
 
@@ -133,7 +139,7 @@ const isSelected = (tenantId: number) => {
 const toggleDropdown = () => {
   showDropdown.value = !showDropdown.value
   if (showDropdown.value) {
-    if (tenants.value.length === 0) {
+    if (tenants.value.length === 0 && !loading.value) {
       loadTenants()
     }
     nextTick(() => {
@@ -142,37 +148,57 @@ const toggleDropdown = () => {
   }
 }
 
-const closeDropdown = () => {
-  showDropdown.value = false
-  searchQuery.value = ''
-  currentPage.value = 1
-  if (searchTimer.value) {
+const cancelSearchTimer = () => {
+  if (searchTimer.value !== null) {
     clearTimeout(searchTimer.value)
     searchTimer.value = null
   }
 }
 
+const closeDropdown = () => {
+  const hadFilter = searchQuery.value.trim() !== ''
+  const hadPendingSearch = searchTimer.value !== null
+  showDropdown.value = false
+  searchQuery.value = ''
+  cancelSearchTimer()
+  tenantRequestSeq++
+  loading.value = false
+  // The cached list can still be filtered if the input was cleared during debounce.
+  if (hadFilter || hadPendingSearch) {
+    currentPage.value = 1
+    tenants.value = []
+    total.value = 0
+  }
+}
+
 const clearSearch = () => {
+  cancelSearchTimer()
   searchQuery.value = ''
   currentPage.value = 1
   tenants.value = []
   total.value = 0
-  loadTenants()
+  loadTenants(false)
 }
 
 const selectTenant = (tenantId: number) => {
-  // 找到选中的租户信息
+  // 找到选中的空间信息
   const selectedTenant = tenants.value.find(t => t.id === tenantId)
 
+  // 始终写入 override，让 request.ts 永远附 X-Tenant-ID 覆盖 JWT；不要因为
+  // 切到 home 就清空（详见 UserMenu.switchToTenant 同名注释）。服务端持久化
+  // 偏好仍然区分对待——切到 home 时清 last_active，让下次干净重登回到 home。
   const switchingToHome = tenantId === defaultTenantId.value
-  if (switchingToHome) {
-    authStore.setSelectedTenant(null, null)
-  } else {
-    authStore.setSelectedTenant(tenantId, selectedTenant?.name || null)
-  }
+  // 切到 home 时，selectedTenant 可能因为分页 / 搜索没把 home 加载进列表，
+  // 退而求其次从 memberships 上挑名字。注意不要回退到 authStore.tenant?.name
+  // —— 那是当前激活空间的名字，在 active != home 的会话里就是 peer 的名字。
+  const homeNameFallback = switchingToHome
+    ? (authStore.memberships ?? []).find((m) => Number(m.tenant_id) === tenantId)?.tenant_name
+      || null
+    : null
+  authStore.setSelectedTenant(tenantId, selectedTenant?.name || homeNameFallback || null)
   closeDropdown()
   const displayName = selectedTenant?.name
-    || (tenantId === defaultTenantId.value ? authStore.tenant?.name : null)
+    || homeNameFallback
     || `#${tenantId}`
   // Cross-tenant superusers may not have a membership row in the target
   // tenant; in that case skip the role line rather than show a misleading
@@ -188,22 +214,29 @@ const selectTenant = (tenantId: number) => {
   // Persist "last active tenant" preference (switching to home clears
   // it). Fire-and-forget, but race it against the existing 500ms grace
   // window so most writes finish before the hard reload tears the page
-  // down. 切换租户后跳转到新租户下安全的入口（详见 tenantSwitch.ts 注释）。
+  // down. 切换空间后跳转到新空间下安全的入口（详见 tenantSwitch.ts 注释）。
   const persist = persistLastActiveTenantPreference(switchingToHome ? null : tenantId)
   Promise.race([persist, new Promise((r) => setTimeout(r, 500))])
     .finally(() => navigateAfterTenantSwitch())
 }
 
 const loadTenants = async (append = false) => {
-  if (loading.value) return
+  if (isUnmounted) return
+  if (append) {
+    if (loading.value || searchTimer.value !== null || !hasMore.value) return
+  } else {
+    cancelSearchTimer()
+  }
 
+  const nextPage = append ? currentPage.value + 1 : 1
+  const seq = ++tenantRequestSeq
   loading.value = true
   try {
     const keyword = searchQuery.value.trim()
     let tenantID: number | undefined = undefined
 
     // 如果是纯数字，同时作为 tenant_id 和 keyword 搜索
-    // 这样既能精确匹配租户ID，也能模糊匹配名称中包含数字的租户
+    // 这样既能精确匹配空间ID，也能模糊匹配名称中包含数字的空间
     if (keyword && /^\d+$/.test(keyword)) {
       tenantID = Number(keyword)
     }
@@ -211,10 +244,11 @@ const loadTenants = async (append = false) => {
     const response = await searchTenants({
       keyword: keyword || undefined,
       tenant_id: tenantID,
-      page: currentPage.value,
+      page: nextPage,
       page_size: pageSize.value
     })
 
+    if (isUnmounted || seq !== tenantRequestSeq) return
     if (response.success && response.data) {
       if (append) {
         tenants.value = [...tenants.value, ...response.data.items]
@@ -222,28 +256,34 @@ const loadTenants = async (append = false) => {
         tenants.value = response.data.items
       }
       total.value = response.data.total
+      currentPage.value = nextPage
       authStore.setAllTenants(tenants.value)
     } else {
       MessagePlugin.error(response.message || t('tenant.loadTenantsFailed'))
     }
   } catch (error) {
+    if (isUnmounted || seq !== tenantRequestSeq) return
     console.error('Failed to load tenants:', error)
     MessagePlugin.error(t('tenant.loadTenantsFailed'))
   } finally {
-    loading.value = false
+    if (!isUnmounted && seq === tenantRequestSeq) {
+      loading.value = false
+    }
   }
 }
 
 const handleSearchInput = () => {
-  if (searchTimer.value) {
-    clearTimeout(searchTimer.value)
-  }
+  cancelSearchTimer()
+  // Invalidate the active request before the next search starts.
+  tenantRequestSeq++
+  loading.value = false
 
   searchTimer.value = window.setTimeout(() => {
+    searchTimer.value = null
     currentPage.value = 1
     tenants.value = []
     total.value = 0
-    loadTenants()
+    loadTenants(false)
   }, 300)
 }
 
@@ -253,8 +293,7 @@ const handleScroll = () => {
   const { scrollTop, scrollHeight, clientHeight } = tenantListRef.value
   const isNearBottom = scrollHeight - scrollTop - clientHeight < 50
 
-  if (isNearBottom && hasMore.value && !loading.value) {
-    currentPage.value++
+  if (isNearBottom) {
     loadTenants(true)
   }
 }
@@ -265,17 +304,22 @@ const createDialogVisible = ref(false)
 
 const openCreateDialog = () => {
   closeDropdown()
+  if (!authStore.canCreateTenant) {
+    MessagePlugin.info(t('tenant.create.disabled'))
+    return
+  }
   createDialogVisible.value = true
 }
 
 const onTenantCreated = async (newTenant: TenantInfo) => {
-  // 把新租户合并进当前列表并切过去。和 selectTenant 走同一条链路：
+  // 把新空间合并进当前列表并切过去。和 selectTenant 走同一条链路：
   // setSelectedTenant + navigateAfterTenantSwitch。后端 X-Tenant-ID 中
   // 间件会查 tenant_members 校验，EnsureOwner 已经在后端写好 owner 行。
   tenants.value = [newTenant, ...tenants.value.filter(t => t.id !== newTenant.id)]
   total.value = total.value + 1
   authStore.setAllTenants(tenants.value)
   await authStore.refreshFromAuthMe()
+  if (isUnmounted) return
   authStore.setSelectedTenant(newTenant.id, newTenant.name)
   // Newly-created tenant becomes the user's "last active" so re-login
   // lands here. Race against the existing grace window before reload.
@@ -285,14 +329,15 @@ const onTenantCreated = async (newTenant: TenantInfo) => {
 }
 
 onMounted(() => {
-  // 预加载租户列表
+  // 预加载空间列表
   loadTenants()
 })
 
 onUnmounted(() => {
-  if (searchTimer.value) {
-    clearTimeout(searchTimer.value)
-  }
+  isUnmounted = true
+  tenantRequestSeq++
+  cancelSearchTimer()
+  loading.value = false
 })
 </script>
 
@@ -306,9 +351,9 @@ onUnmounted(() => {
   display: flex;
   align-items: center;
   padding: 10px 12px;
-  border-radius: 8px;
+  border-radius: var(--app-radius-md);
   cursor: pointer;
-  transition: all 0.2s;
+  transition: all var(--app-motion-base);
   background: var(--td-bg-color-secondarycontainer);
   border: .5px solid var(--td-component-stroke);
 
@@ -324,7 +369,7 @@ onUnmounted(() => {
 }
 
 .tenant-label {
-  font-size: 11px;
+  font-size: var(--app-text-xs);
   color: var(--td-text-color-placeholder);
   margin-bottom: 2px;
   font-weight: 500;
@@ -338,7 +383,7 @@ onUnmounted(() => {
 }
 
 .tenant-name {
-  font-size: 14px;
+  font-size: var(--app-text-base);
   font-weight: 600;
   color: var(--td-text-color-primary);
   white-space: nowrap;
@@ -348,7 +393,7 @@ onUnmounted(() => {
 }
 
 .tenant-switch-icon {
-  font-size: 14px;
+  font-size: var(--app-text-base);
   color: var(--td-brand-color);
   flex-shrink: 0;
 }
@@ -369,7 +414,7 @@ onUnmounted(() => {
   right: 0;
   background: var(--td-bg-color-container);
   border: .5px solid var(--td-component-stroke);
-  border-radius: 10px;
+  border-radius: var(--app-radius-lg);
   box-shadow: 0 6px 24px rgba(0, 0, 0, 0.12);
   z-index: 1000;
   overflow: hidden;
@@ -382,7 +427,7 @@ onUnmounted(() => {
 
 .dropdown-title {
   display: block;
-  font-size: 12px;
+  font-size: var(--app-text-sm);
   font-weight: 600;
   color: var(--td-text-color-secondary);
   margin-bottom: 8px;
@@ -394,19 +439,19 @@ onUnmounted(() => {
   gap: 6px;
   padding: 7px 10px;
   background: var(--td-bg-color-secondarycontainer);
-  border-radius: 6px;
+  border-radius: var(--app-radius-sm);
   border: .5px solid transparent;
-  transition: all 0.2s;
+  transition: all var(--app-motion-base);
 
   &:focus-within {
     background: var(--td-bg-color-container);
     border-color: var(--td-brand-color);
-    box-shadow: 0 0 0 2px rgba(7, 192, 95, 0.1);
+    box-shadow: 0 0 0 2px color-mix(in srgb, var(--td-brand-color) 10%, transparent);
   }
 }
 
 .search-icon {
-  font-size: 14px;
+  font-size: var(--app-text-base);
   color: var(--td-text-color-placeholder);
   flex-shrink: 0;
 }
@@ -416,7 +461,7 @@ onUnmounted(() => {
   border: none;
   outline: none;
   background: transparent;
-  font-size: 13px;
+  font-size: var(--app-text-md);
   color: var(--td-text-color-primary);
   min-width: 0;
 
@@ -426,11 +471,11 @@ onUnmounted(() => {
 }
 
 .clear-icon {
-  font-size: 14px;
+  font-size: var(--app-text-base);
   color: var(--td-text-color-placeholder);
   cursor: pointer;
   flex-shrink: 0;
-  transition: color 0.2s;
+  transition: color var(--app-motion-base);
 
   &:hover {
     color: var(--td-text-color-secondary);
@@ -465,9 +510,9 @@ onUnmounted(() => {
   align-items: center;
   justify-content: space-between;
   padding: 8px 10px;
-  border-radius: 6px;
+  border-radius: var(--app-radius-sm);
   cursor: pointer;
-  transition: all 0.15s;
+  transition: all var(--app-motion-fast);
   margin-bottom: 2px;
 
   &:last-child {
@@ -479,7 +524,7 @@ onUnmounted(() => {
   }
 
   &.selected {
-    background: rgba(7, 192, 95, 0.08);
+    background: color-mix(in srgb, var(--td-brand-color) 8%, transparent);
 
     .tenant-item-name {
       color: var(--td-brand-color);
@@ -499,16 +544,16 @@ onUnmounted(() => {
 .tenant-item-avatar {
   width: 32px;
   height: 32px;
-  border-radius: 6px;
+  border-radius: var(--app-radius-sm);
   background: var(--td-bg-color-secondarycontainer);
   display: flex;
   align-items: center;
   justify-content: center;
-  font-size: 13px;
+  font-size: var(--app-text-md);
   font-weight: 600;
   color: var(--td-text-color-secondary);
   flex-shrink: 0;
-  transition: all 0.2s;
+  transition: all var(--app-motion-base);
 
   &.active {
     background: linear-gradient(135deg, var(--td-brand-color) 0%, var(--td-brand-color-active) 100%);
@@ -525,7 +570,7 @@ onUnmounted(() => {
 }
 
 .tenant-item-name {
-  font-size: 13px;
+  font-size: var(--app-text-md);
   color: var(--td-text-color-primary);
   white-space: nowrap;
   overflow: hidden;
@@ -533,7 +578,7 @@ onUnmounted(() => {
 }
 
 .tenant-item-id {
-  font-size: 11px;
+  font-size: var(--app-text-xs);
   color: var(--td-text-color-placeholder);
 }
 
@@ -551,7 +596,7 @@ onUnmounted(() => {
   padding: 24px 12px;
   gap: 8px;
   color: var(--td-text-color-placeholder);
-  font-size: 13px;
+  font-size: var(--app-text-md);
 }
 
 .tenant-loading-more {
@@ -567,20 +612,20 @@ onUnmounted(() => {
   padding: 10px 12px;
   margin: 4px 6px 6px;
   border-top: .5px solid var(--td-component-stroke);
-  border-radius: 6px;
+  border-radius: var(--app-radius-sm);
   cursor: pointer;
   color: var(--td-brand-color);
-  font-size: 13px;
+  font-size: var(--app-text-md);
   font-weight: 500;
-  transition: background 0.15s;
+  transition: background var(--app-motion-fast);
 
   &:hover {
-    background: rgba(7, 192, 95, 0.08);
+    background: color-mix(in srgb, var(--td-brand-color) 8%, transparent);
   }
 }
 
 .tenant-create-icon {
-  font-size: 14px;
+  font-size: var(--app-text-base);
   flex-shrink: 0;
 }
 
@@ -594,7 +639,7 @@ onUnmounted(() => {
 // 下拉动画
 .dropdown-enter-active,
 .dropdown-leave-active {
-  transition: all 0.2s cubic-bezier(0.4, 0, 0.2, 1);
+  transition: all var(--app-motion-base) cubic-bezier(0.4, 0, 0.2, 1);
 }
 
 .dropdown-enter-from,

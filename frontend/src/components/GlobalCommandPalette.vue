@@ -1,6 +1,6 @@
 <template>
   <t-dialog v-model:visible="dialogVisible" :footer="false" :header="false" :close-btn="false" width="640px" top="10vh"
-    destroy-on-close class="cmdk-dialog" @close="handleClose" @opened="onDialogOpened">
+    attach="body" :close-on-esc="!settingsVisible" destroy-on-close class="cmdk-dialog" @close="handleClose" @opened="onDialogOpened">
     <div class="cmdk" @keydown="onKeyDown">
       <!-- Input row -->
       <div class="cmdk__input-row">
@@ -19,11 +19,24 @@
         <span v-if="loading" class="cmdk__input-spinner">
           <t-loading size="small" />
         </span>
-        <t-tooltip :content="t('commandPalette.retrieval')" placement="bottom">
-          <button type="button" class="cmdk__icon-btn" :class="{ active: drawerVisible }" @click="drawerVisible = true">
+        <t-popup v-model:visible="settingsVisible" trigger="click" placement="bottom-right"
+          overlay-class-name="cmdk-settings-popup" :overlay-inner-style="{ padding: '0' }" :z-index="3100">
+          <button type="button" class="cmdk__icon-btn" :class="{ active: settingsVisible }"
+            :title="t('commandPalette.retrieval')" :aria-label="t('retrievalSettings.title')"
+            aria-haspopup="dialog" :aria-expanded="settingsVisible">
             <t-icon name="setting" size="16px" />
           </button>
-        </t-tooltip>
+          <template #content>
+            <div class="cmdk-settings-popover" role="dialog" :aria-label="t('retrievalSettings.title')"
+              @keydown.stop @keydown.esc.prevent="settingsVisible = false">
+              <button type="button" class="cmdk__icon-btn cmdk-settings-popover__close"
+                :aria-label="t('commandPalette.hotkey.esc')" @click="settingsVisible = false">
+                <t-icon name="close" size="16px" />
+              </button>
+              <RetrievalSettings />
+            </div>
+          </template>
+        </t-popup>
         <button type="button" class="cmdk__icon-btn" :aria-label="t('commandPalette.hotkey.esc')" @click="handleClose">
           <t-icon name="close" size="16px" />
         </button>
@@ -122,15 +135,23 @@
               @hover="selectItemAt($event)" />
           </ResultGroup>
 
+          <div v-if="!loading && searchFailures.length" class="cmdk__search-error" role="alert">
+            <p v-if="searchFailures.includes('knowledge')">{{ t('commandPalette.errors.knowledge') }}</p>
+            <p v-if="searchFailures.includes('messages')">{{ t('commandPalette.errors.messages') }}</p>
+            <t-button variant="outline" size="small" @keydown.enter.exact.stop @click="retrySearch">
+              {{ t('common.retry') }}
+            </t-button>
+          </div>
+
           <!-- No results -->
-          <div v-if="!loading && !hasAnyResults && hasSearched" class="cmdk__empty">
+          <div v-if="!loading && !searchFailures.length && !hasAnyResults && hasSearched" class="cmdk__empty">
             <p>{{ t('commandPalette.empty.noResults') }}</p>
             <div class="cmdk__empty-actions">
               <t-button theme="primary" variant="outline" size="small" @click="askAi">
                 <template #icon><t-icon name="chat" size="14px" /></template>
                 {{ t('commandPalette.empty.askAi') }}
               </t-button>
-              <t-button variant="outline" size="small" @click="drawerVisible = true">
+              <t-button variant="outline" size="small" @click="settingsVisible = true">
                 <template #icon><t-icon name="setting" size="14px" /></template>
                 {{ t('commandPalette.empty.adjustRetrieval') }}
               </t-button>
@@ -150,21 +171,21 @@
       </div>
     </div>
 
-    <!-- Retrieval settings drawer (layered on top of the palette) -->
-    <t-drawer v-model:visible="drawerVisible" :header="t('retrievalSettings.title')" size="420px" :footer="false"
-      :close-on-overlay-click="true" class="cmdk-retrieval-drawer">
-      <RetrievalSettings />
-    </t-drawer>
   </t-dialog>
+  <t-drawer v-if="sourceTarget" :visible="true" :header="t('chat.referenceSourceView')" :footer="false"
+    size="min(960px, 100vw)" @close="sourceTarget = null">
+    <ChatReferenceSourceView :target="sourceTarget" :active="true" @unavailable="openSourceDocument" />
+  </t-drawer>
 </template>
 
 <script setup lang="ts">
-import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useRoute, useRouter } from 'vue-router'
 import { storeToRefs } from 'pinia'
 import { useCommandPaletteStore } from '@/stores/commandPalette'
 import { useAuthStore } from '@/stores/auth'
+import { useDeploymentCapabilitiesStore } from '@/stores/deploymentCapabilities'
 import { useCmdkSearch, type CmdkFileGroup, type CmdkChunk, type CmdkMsgGroup } from './GlobalCommandPalette/useSearch'
 import { highlightText } from './GlobalCommandPalette/useHighlight'
 import { useStartChat } from './GlobalCommandPalette/useStartChat'
@@ -174,11 +195,16 @@ import ResultItem from './GlobalCommandPalette/ResultItem.vue'
 import RetrievalSettings from '@/views/settings/RetrievalSettings.vue'
 import type { MessageSearchGroupItem } from '@/api/chat-history'
 
+import type { ReferenceSourceTarget } from '@/utils/referenceSources'
+
+const ChatReferenceSourceView = defineAsyncComponent(() => import('./ChatReferenceSourceView.vue'))
+const sourceTarget = ref<ReferenceSourceTarget | null>(null)
 const { t } = useI18n()
 const route = useRoute()
 const router = useRouter()
 const commandPaletteStore = useCommandPaletteStore()
 const authStore = useAuthStore()
+const deploymentCapabilities = useDeploymentCapabilitiesStore()
 const { open, initialQuery, recentQueries } = storeToRefs(commandPaletteStore)
 const { startChat } = useStartChat()
 
@@ -192,17 +218,19 @@ const activeKbScope = ref<{ id: string; name: string } | null>(null)
 const scopeDismissed = ref(false) // user clicked ✕, remember for this session
 
 const {
-  query, loading, hasSearched,
+  query, loading, hasSearched, searchFailures, retrySearch,
   fileGroups, messageGroups, kbMatches,
   knowledgeBases,
   agentMatches, sessionMatches,
   totalChunks, totalMessages,
   clearResults,
 } = useCmdkSearch({
+  enabled: () => open.value,
   lockedKbIds: () => (activeKbScope.value ? [activeKbScope.value.id] : []),
+  agentsEnabled: () => deploymentCapabilities.isSupported('agents'),
 })
 
-const drawerVisible = ref(false)
+const settingsVisible = ref(false)
 const inputRef = ref<HTMLInputElement | null>(null)
 const scrollRef = ref<HTMLElement | null>(null)
 
@@ -256,11 +284,15 @@ const allCommands = computed(() => {
     t,
     close: () => commandPaletteStore.closePalette(),
   })
-  // 共享空间入口与侧栏菜单保持一致：viewer / contributor 看不到。
-  if (!authStore.hasRole('admin')) {
-    return cmds.filter((c) => c.id !== 'open-organizations')
-  }
-  return cmds
+  return cmds.filter((command) => {
+    if (command.id === 'open-agents') {
+      return deploymentCapabilities.isSupported('agents')
+    }
+    if (command.id === 'open-organizations') {
+      return authStore.hasRole('admin') && deploymentCapabilities.isSupported('organizations')
+    }
+    return true
+  })
 })
 
 const filteredCommands = computed(() => filterCommands(allCommands.value, query.value))
@@ -393,22 +425,35 @@ const openChunk = (item: FlatChunkItem) => {
   commandPaletteStore.pushRecent(query.value)
   commandPaletteStore.closePalette()
   if (!item.file.kbId) return
+  sourceTarget.value = {
+    chunkId: item.chunk.id,
+    knowledgeId: item.file.knowledgeId,
+    knowledgeBaseId: item.file.kbId,
+    title: item.file.title,
+    content: item.chunk.content,
+  }
+}
+
+const openSourceDocument = () => {
+  const target = sourceTarget.value
+  sourceTarget.value = null
+  if (!target?.knowledgeBaseId) return
   const currentKbId = typeof route.params.kbId === 'string' ? route.params.kbId : ''
   // If the user is already on this KB page, router.push to the same path+query
   // is a no-op (vue-router dedupes identical navigations), so the document
   // auto-open logic never fires. Dispatch a global event that KnowledgeBase.vue
   // listens for instead; this also avoids reloading the KB list on every click.
-  if (currentKbId === item.file.kbId) {
+  if (currentKbId === target.knowledgeBaseId) {
     window.dispatchEvent(
       new CustomEvent('weknora:open-knowledge', {
-        detail: { kbId: item.file.kbId, knowledgeId: item.file.knowledgeId },
+        detail: { kbId: target.knowledgeBaseId, knowledgeId: target.knowledgeId },
       }),
     )
     return
   }
   router.push({
-    path: `/platform/knowledge-bases/${item.file.kbId}`,
-    query: { knowledge_id: item.file.knowledgeId },
+    path: `/platform/knowledge-bases/${target.knowledgeBaseId}`,
+    query: { knowledge_id: target.knowledgeId },
   })
 }
 
@@ -492,6 +537,12 @@ const shortcutFor = (flatIndex: number): number | undefined => {
 }
 
 const onKeyDown = (e: KeyboardEvent) => {
+  if (e.isComposing || e.keyCode === 229) return
+  if (settingsVisible.value && e.key === 'Escape') {
+    e.preventDefault()
+    settingsVisible.value = false
+    return
+  }
   if (e.key === 'ArrowDown') {
     e.preventDefault()
     moveSelection(1)
@@ -512,6 +563,8 @@ const onKeyDown = (e: KeyboardEvent) => {
       item.run({ cmd: false })
     }
   } else if (e.key === 'Enter') {
+    // Let native buttons handle ordinary Enter; modified Enter remains a palette shortcut.
+    if (!e.metaKey && !e.ctrlKey && (e.target as Element | null)?.closest('button')) return
     e.preventDefault()
     primaryActionForSelected({ cmd: e.metaKey || e.ctrlKey })
   } else if (e.key === 'Escape') {
@@ -535,7 +588,7 @@ const onInputKeyDown = (e: KeyboardEvent) => {
 }
 
 const handleClose = () => {
-  drawerVisible.value = false
+  settingsVisible.value = false
   commandPaletteStore.closePalette()
 }
 
@@ -571,8 +624,11 @@ const onGlobalKey = (e: KeyboardEvent) => {
 // `onDialogOpened` once the dialog's enter animation has finished — doing it
 // here in a plain `nextTick` is too early for t-dialog (the input may not be
 // attached to the document yet, so `.focus()` silently no-ops).
+watch(() => route.fullPath, () => { sourceTarget.value = null })
+
 watch(open, (val) => {
   if (val) {
+    sourceTarget.value = null
     query.value = initialQuery.value || ''
     selectedKey.value = null
     // Infer KB scope from current route. Reset scopeDismissed on each open so
@@ -592,7 +648,7 @@ watch(open, (val) => {
   } else {
     clearResults()
     query.value = ''
-    drawerVisible.value = false
+    settingsVisible.value = false
     activeKbScope.value = null
   }
 })
@@ -665,7 +721,7 @@ onUnmounted(() => {
 
 .cmdk__input-icon {
   color: var(--td-text-color-placeholder);
-  font-size: 16px;
+  font-size: var(--app-text-xl);
 }
 
 .cmdk__scope-chip {
@@ -677,8 +733,8 @@ onUnmounted(() => {
   padding: 0 2px 0 8px;
   background: var(--td-bg-color-secondarycontainer);
   color: var(--td-text-color-primary);
-  border-radius: 4px;
-  font-size: 12px;
+  border-radius: var(--app-radius-xs);
+  font-size: var(--app-text-sm);
   font-weight: 500;
   flex-shrink: 0;
 
@@ -724,7 +780,7 @@ onUnmounted(() => {
   border: none;
   outline: none;
   background: transparent;
-  font-size: 15px;
+  font-size: var(--app-text-lg);
   color: var(--td-text-color-primary);
   font-family: inherit;
 
@@ -745,7 +801,7 @@ onUnmounted(() => {
   width: 28px;
   height: 28px;
   border: none;
-  border-radius: 6px;
+  border-radius: var(--app-radius-sm);
   background: transparent;
   color: var(--td-text-color-secondary);
   cursor: pointer;
@@ -765,6 +821,12 @@ onUnmounted(() => {
   padding: 6px 4px;
 }
 
+.cmdk__search-error {
+  padding: 12px;
+  color: var(--td-text-color-secondary);
+  p { margin: 0 0 8px; }
+}
+
 .cmdk__empty {
   display: flex;
   flex-direction: column;
@@ -772,7 +834,7 @@ onUnmounted(() => {
   gap: 12px;
   padding: 40px 20px 20px;
   color: var(--td-text-color-placeholder);
-  font-size: 13px;
+  font-size: var(--app-text-md);
 
   p {
     margin: 0;
@@ -789,7 +851,7 @@ onUnmounted(() => {
   gap: 16px;
   padding: 8px 14px;
   border-top: 1px solid var(--td-component-stroke);
-  font-size: 11px;
+  font-size: var(--app-text-xs);
   color: var(--td-text-color-placeholder);
   flex-wrap: wrap;
 }
@@ -803,7 +865,7 @@ onUnmounted(() => {
     display: inline-block;
     padding: 1px 5px;
     min-width: 16px;
-    font-size: 10px;
+    font-size: var(--app-text-2xs);
     font-family: inherit;
     line-height: 14px;
     text-align: center;
@@ -815,7 +877,7 @@ onUnmounted(() => {
 }
 
 .cmdk-chunk-kb {
-  font-size: 11px;
+  font-size: var(--app-text-xs);
   color: var(--td-text-color-placeholder);
   padding: 1px 6px;
   background: var(--td-bg-color-secondarycontainer);
@@ -832,7 +894,7 @@ onUnmounted(() => {
   display: inline-block;
   margin-right: 6px;
   padding: 0 5px;
-  font-size: 10px;
+  font-size: var(--app-text-2xs);
   font-weight: 600;
   background: var(--td-bg-color-secondarycontainer);
   color: var(--td-text-color-secondary);
@@ -853,9 +915,24 @@ onUnmounted(() => {
   }
 }
 
-.cmdk-retrieval-drawer {
-  .section-header {
-    font-weight: 600;
-  }
+.cmdk-settings-popover {
+  position: relative;
+  width: min(420px, calc(100vw - 32px));
+  max-height: min(680px, calc(100dvh - 140px));
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  box-sizing: border-box;
+  padding: 12px 14px 14px;
+  &__close { position: absolute; top: 12px; right: 12px; }
+}
+</style>
+
+<style lang="less">
+.cmdk-settings-popup .t-popup__content {
+  border-radius: var(--app-radius-xl);
+  background: var(--td-bg-color-container);
+  border: 0.5px solid var(--td-component-stroke);
+  box-shadow: 0 0 0 0.5px rgba(0, 0, 0, 0.03), 0 2px 4px rgba(0, 0, 0, 0.04), 0 8px 24px rgba(0, 0, 0, 0.1);
+  overflow: hidden;
 }
 </style>

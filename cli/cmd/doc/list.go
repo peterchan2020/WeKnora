@@ -3,9 +3,7 @@ package doc
 import (
 	"context"
 	"fmt"
-	"slices"
 	"sort"
-	"strings"
 	"text/tabwriter"
 	"time"
 
@@ -13,6 +11,7 @@ import (
 
 	"github.com/Tencent/WeKnora/cli/internal/cmdutil"
 	"github.com/Tencent/WeKnora/cli/internal/iostreams"
+	"github.com/Tencent/WeKnora/cli/internal/output"
 	"github.com/Tencent/WeKnora/cli/internal/text"
 	sdk "github.com/Tencent/WeKnora/client"
 )
@@ -23,7 +22,7 @@ var docListFields = []string{
 	"id", "knowledge_base_id", "tag_id", "type", "title", "description",
 	"source", "channel", "parse_status", "summary_status", "enable_status",
 	"embedding_model_id", "file_name", "file_type", "file_size", "file_hash",
-	"file_path", "storage_size",
+	"folder_path", "file_path", "storage_size",
 	"created_at", "updated_at", "processed_at", "error_message",
 }
 
@@ -39,23 +38,20 @@ type ListOptions struct {
 	AllPages bool
 	// Additional server-side filters (each maps 1:1 to a sdk.KnowledgeListFilter
 	// field). Empty / zero values are omitted from the request.
-	Keyword   string
-	FileType  string
-	Source    string
-	TagID     string
-	StartTime string // raw RFC3339; parsed into filter.StartTime
-	EndTime   string // raw RFC3339; parsed into filter.EndTime
+	FolderPath *string
+	Keyword    string
+	FileType   string
+	Source     string
+	TagID      string
+	StartTime  string // raw RFC3339; parsed into filter.StartTime
+	EndTime    string // raw RFC3339; parsed into filter.EndTime
 }
-
-// rfc3339Example is the canonical RFC3339 hint surfaced when --start-time /
-// --end-time fail to parse. Picked to match Go's reference time docs.
-const rfc3339Example = "2006-01-02T15:04:05Z"
 
 // docListStatusValues mirrors internal/types/knowledge.go ParseStatus*
 // constants - these are the values the server accepts on the
 // ?parse_status= query. Kept in sync manually since the SDK doesn't
 // re-export the enum.
-var docListStatusValues = []string{"pending", "processing", "completed", "failed"}
+var docListStatusValues = []string{"draft", "pending", "processing", "completed", "failed"}
 
 // ListService is the narrow SDK surface this command depends on.
 // *sdk.Client satisfies it.
@@ -66,6 +62,7 @@ type ListService interface {
 // NewCmdList builds `weknora doc list`.
 func NewCmdList(f *cmdutil.Factory) *cobra.Command {
 	opts := &ListOptions{}
+	var folder string
 	cmd := &cobra.Command{
 		Use:   "list",
 		Short: "List documents in a knowledge base",
@@ -87,6 +84,17 @@ backend storage order is not guaranteed and varies between deployments.`,
 				return err
 			}
 			fopts.ResolveDefault(iostreams.IO.IsStdoutTTY())
+			// Validate static input (--page-size / --limit / --status) before
+			// resolving the KB or building the client so a bad value returns
+			// input.invalid_argument (exit 5) instead of an auth error (exit 3)
+			// when the profile is unconfigured — an agent must see the real,
+			// fixable problem.
+			if c.Flags().Changed("folder") {
+				opts.FolderPath = &folder
+			}
+			if err := validateListOpts(opts); err != nil {
+				return err
+			}
 			kbID, err := f.ResolveKB(c)
 			if err != nil {
 				return err
@@ -98,70 +106,86 @@ backend storage order is not guaranteed and varies between deployments.`,
 			return runList(c.Context(), opts, fopts, cli, kbID)
 		},
 	}
-	// --kb is read by Factory.ResolveKB; declare it here so cobra parses the
-	// value into the command's flag set.
-	cmd.Flags().String("kb", "", "Knowledge base UUID or name (overrides env / project link)")
+	cmdutil.AddKBFlag(cmd)
+	cmd.Flags().StringVar(&folder, "folder", "", "List documents directly in this folder (empty selects the root)")
 	cmd.Flags().IntVar(&opts.PageSize, "page-size", 50, "Items per server batch (1..1000)")
-	cmd.Flags().IntVarP(&opts.Limit, "limit", "L", 30, "Maximum results to return (0 = no cap, 1..10000 = explicit)")
+	cmd.Flags().IntVarP(&opts.Limit, "limit", "L", 30, "Maximum results to return — client-side cap; meta.has_more/total_count report the full size (1..10000)")
 	cmd.Flags().BoolVar(&opts.AllPages, "all-pages", false, "Walk all server pages until exhausted (or --limit hit)")
-	cmd.Flags().StringVar(&opts.Status, "status", "", "Filter by parse status: pending | processing | completed | failed")
-	cmd.Flags().StringVar(&opts.Keyword, "keyword", "", "Server-side substring match against title / file_name (case-sensitive)")
+	cmd.Flags().StringVar(&opts.Status, "status", "",
+		"Filter by parse status: draft | pending | processing | completed | failed")
+	cmd.Flags().StringVar(&opts.Keyword, "keyword", "", "Server-side substring match against title / file_name (case-insensitive)")
 	cmd.Flags().StringVar(&opts.FileType, "file-type", "", `Filter by file extension (e.g. "pdf", "md")`)
 	cmd.Flags().StringVar(&opts.Source, "source", "", `Filter by ingestion source (e.g. "api", "web")`)
 	cmd.Flags().StringVar(&opts.TagID, "tag-id", "", "Filter by tag association")
 	cmd.Flags().StringVar(&opts.StartTime, "start-time", "", "Include docs with updated_at >= this RFC3339 timestamp (e.g. 2006-01-02T15:04:05Z)")
 	cmd.Flags().StringVar(&opts.EndTime, "end-time", "", "Include docs with updated_at <= this RFC3339 timestamp (e.g. 2006-01-02T15:04:05Z)")
 	cmdutil.AddFormatFlag(cmd, docListFields...)
+	cmdutil.SetAgentHelp(cmd, cmdutil.AgentHelp{
+		UsedFor:  "List documents in the resolved knowledge base. Results come with meta.count; use --limit to cap, --all-pages to walk every server page, --status/--keyword to filter server-side.",
+		Examples: []string{"weknora doc list --format json", "weknora doc list --all-pages --limit 200 --format json"},
+		Output:   "envelope.data is an array of Knowledge objects with id, title, file_name, parse_status; meta.count is the returned count; meta.total_count is the server-side total before client-side --limit truncation; meta.has_more=true when --limit truncated",
+	})
 	return cmd
 }
 
-func runList(ctx context.Context, opts *ListOptions, fopts *cmdutil.FormatOptions, svc ListService, kbID string) error {
+// validateListOpts checks --page-size / --limit / --status. Called from RunE
+// before the KB/client are resolved (so bad input surfaces as exit 5, not an
+// auth error) and again at the top of runList for direct callers; idempotent.
+func validateListOpts(opts *ListOptions) error {
 	if opts.PageSize < 1 || opts.PageSize > 1000 {
 		return &cmdutil.Error{
 			Code:    cmdutil.CodeInputInvalidArgument,
 			Message: fmt.Sprintf("--page-size must be in 1..1000, got %d", opts.PageSize),
 		}
 	}
-	if opts.Limit < 0 || opts.Limit > 10000 {
+	if opts.Limit < 1 || opts.Limit > 10000 {
 		return &cmdutil.Error{
 			Code:    cmdutil.CodeInputInvalidArgument,
-			Message: fmt.Sprintf("--limit must be in 0..10000 (0 = no cap), got %d", opts.Limit),
+			Message: fmt.Sprintf("--limit must be in 1..10000, got %d", opts.Limit),
 		}
 	}
-	if opts.Status != "" && !validDocListStatus(opts.Status) {
-		return &cmdutil.Error{
-			Code: cmdutil.CodeInputInvalidArgument,
-			Message: fmt.Sprintf("--status must be one of: %s - got %q",
-				strings.Join(docListStatusValues, " | "), opts.Status),
-		}
+	// Validate + normalize --status via the shared enum helper (same exit-5
+	// path and case-insensitive normalization as every other enum flag).
+	status, err := cmdutil.ValidateEnum("status", opts.Status, docListStatusValues)
+	if err != nil {
+		return err
+	}
+	opts.Status = status
+	return nil
+}
+
+func runList(ctx context.Context, opts *ListOptions, fopts *cmdutil.FormatOptions, svc ListService, kbID string) error {
+	if err := validateListOpts(opts); err != nil {
+		return err
 	}
 	filter := sdk.KnowledgeListFilter{
+		FolderPath:  opts.FolderPath,
 		ParseStatus: opts.Status,
 		Keyword:     opts.Keyword,
 		FileType:    opts.FileType,
 		Source:      opts.Source,
 		TagID:       opts.TagID,
 	}
-	if opts.StartTime != "" {
-		t, err := time.Parse(time.RFC3339, opts.StartTime)
-		if err != nil {
-			return cmdutil.NewError(cmdutil.CodeInputInvalidArgument,
-				fmt.Sprintf("--start-time must be RFC3339 (e.g. %s), got %q", rfc3339Example, opts.StartTime))
-		}
-		filter.StartTime = t
+	start, err := cmdutil.ParseTimeFlag("--start-time", opts.StartTime)
+	if err != nil {
+		return err
 	}
-	if opts.EndTime != "" {
-		t, err := time.Parse(time.RFC3339, opts.EndTime)
-		if err != nil {
-			return cmdutil.NewError(cmdutil.CodeInputInvalidArgument,
-				fmt.Sprintf("--end-time must be RFC3339 (e.g. %s), got %q", rfc3339Example, opts.EndTime))
-		}
-		filter.EndTime = t
+	if start != nil {
+		filter.StartTime = *start
+	}
+	end, err := cmdutil.ParseTimeFlag("--end-time", opts.EndTime)
+	if err != nil {
+		return err
+	}
+	if end != nil {
+		filter.EndTime = *end
 	}
 
 	// Pagination is always 1-indexed internally. --all-pages walks; the
 	// non-walking path returns the first page only.
 	var items []sdk.Knowledge
+	var serverTotal int64
+	truncated := false
 	if opts.AllPages {
 		accum := make([]sdk.Knowledge, 0)
 		for page := 1; ; page++ {
@@ -169,9 +193,10 @@ func runList(ctx context.Context, opts *ListOptions, fopts *cmdutil.FormatOption
 			if err != nil {
 				return cmdutil.WrapHTTP(err, "list documents")
 			}
+			serverTotal = total
 			accum = append(accum, chunk...)
 			if opts.Limit > 0 && len(accum) >= opts.Limit {
-				accum = accum[:opts.Limit]
+				truncated = int64(len(accum)) < total
 				break
 			}
 			if int64(len(accum)) >= total || len(chunk) == 0 {
@@ -180,10 +205,11 @@ func runList(ctx context.Context, opts *ListOptions, fopts *cmdutil.FormatOption
 		}
 		items = accum
 	} else {
-		chunk, _, err := svc.ListKnowledgeWithFilter(ctx, kbID, 1, opts.PageSize, filter)
+		chunk, total, err := svc.ListKnowledgeWithFilter(ctx, kbID, 1, opts.PageSize, filter)
 		if err != nil {
 			return cmdutil.WrapHTTP(err, "list documents")
 		}
+		serverTotal = total
 		items = chunk
 	}
 	if items == nil {
@@ -199,10 +225,12 @@ func runList(ctx context.Context, opts *ListOptions, fopts *cmdutil.FormatOption
 	// when combined with a single-page fetch where page_size > limit.
 	if opts.Limit > 0 && len(items) > opts.Limit {
 		items = items[:opts.Limit]
+		truncated = true
 	}
 
 	if fopts.WantsJSON() {
-		return fopts.Emit(iostreams.IO.Out, items)
+		meta := &output.Meta{Count: output.IntPtr(len(items)), HasMore: truncated, TotalCount: output.IntPtr(int(serverTotal))}
+		return fopts.Emit(iostreams.IO.Out, items, meta)
 	}
 
 	if len(items) == 0 {
@@ -215,16 +243,13 @@ func runList(ctx context.Context, opts *ListOptions, fopts *cmdutil.FormatOption
 	now := time.Now()
 	for _, k := range items {
 		name := text.Truncate(40, text.KnowledgeDisplayName(k.FileName, k.Title, k.ID))
+		if k.FolderPath != "" {
+			name = k.FolderPath + "/" + name
+		}
 		updated := text.FuzzyAgo(now, k.UpdatedAt)
 		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\n", k.ID, name, k.ParseStatus, formatSize(k.FileSize), updated)
 	}
 	return tw.Flush()
-}
-
-// validDocListStatus reports whether s matches one of the server-accepted
-// parse_status enum values surfaced via --status.
-func validDocListStatus(s string) bool {
-	return slices.Contains(docListStatusValues, s)
 }
 
 // formatSize renders a byte count as a short human string (KB / MB).

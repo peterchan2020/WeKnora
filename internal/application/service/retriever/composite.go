@@ -2,6 +2,7 @@ package retriever
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"slices"
@@ -11,10 +12,8 @@ import (
 	"github.com/Tencent/WeKnora/internal/common"
 	"github.com/Tencent/WeKnora/internal/logger"
 	"github.com/Tencent/WeKnora/internal/models/embedding"
-	"github.com/Tencent/WeKnora/internal/tracing"
 	"github.com/Tencent/WeKnora/internal/types"
 	"github.com/Tencent/WeKnora/internal/types/interfaces"
-	"go.opentelemetry.io/otel/attribute"
 )
 
 // engineInfo holds information about a retrieve engine and its supported retriever types
@@ -30,11 +29,20 @@ type CompositeRetrieveEngine struct {
 }
 
 // Retrieve performs retrieval operations by delegating to the appropriate engine
-// based on the retriever type specified in the parameters
+// based on the retriever type specified in the parameters.
+//
+// Error contract: a failure in one retriever leg does not discard results
+// collected from other successful legs. Any such error is returned alongside
+// the available results (or nil results when every leg fails), so callers can
+// degrade gracefully without treating an incomplete answer as complete. A
+// result set that reports a partial failure in RetrieveResult.Error follows
+// the same contract: its returned hits are kept alongside the failure.
 func (c *CompositeRetrieveEngine) Retrieve(ctx context.Context,
 	retrieveParams []types.RetrieveParams,
 ) ([]*types.RetrieveResult, error) {
-	return concurrentRetrieve(ctx, retrieveParams,
+	var partialMu sync.Mutex
+	var partialErrs []error
+	results, err := concurrentRetrieve(ctx, retrieveParams,
 		func(ctx context.Context, param types.RetrieveParams, results *[]*types.RetrieveResult, mu *sync.Mutex) error {
 			found := false
 			for _, engineInfo := range c.engineInfos {
@@ -45,6 +53,14 @@ func (c *CompositeRetrieveEngine) Retrieve(ctx context.Context,
 					result, err := engineInfo.retrieveEngine.Retrieve(ctx, param)
 					if err != nil {
 						return err
+					}
+					for _, one := range result {
+						if one == nil || one.Error == nil {
+							continue
+						}
+						partialMu.Lock()
+						partialErrs = append(partialErrs, one.Error)
+						partialMu.Unlock()
 					}
 					mu.Lock()
 					*results = append(*results, result...)
@@ -59,6 +75,14 @@ func (c *CompositeRetrieveEngine) Retrieve(ctx context.Context,
 			return nil
 		},
 	)
+	if err != nil {
+		// Keep results from successful retriever legs alongside the failure.
+		return results, err
+	}
+	if len(partialErrs) > 0 {
+		return results, fmt.Errorf("retrieve returned partial results: %w", errors.Join(partialErrs...))
+	}
+	return results, nil
 }
 
 // NewCompositeRetrieveEngine creates a new composite retrieve engine with the given parameters
@@ -157,7 +181,7 @@ func concurrentRetrieve(
 	// Check for errors
 	for err := range errCh {
 		if err != nil {
-			return nil, err
+			return results, err
 		}
 	}
 
@@ -200,8 +224,6 @@ func (c *CompositeRetrieveEngine) concurrentExecWithError(
 func (c *CompositeRetrieveEngine) Index(ctx context.Context,
 	embedder embedding.Embedder, indexInfo *types.IndexInfo,
 ) error {
-	ctx, span := tracing.ContextWithSpan(ctx, "CompositeRetrieveEngine.Index")
-	defer span.End()
 	err := c.concurrentExecWithError(ctx, func(ctx context.Context, engineInfo *engineInfo) error {
 		if err := engineInfo.retrieveEngine.Index(ctx, embedder, indexInfo, engineInfo.retrieverType); err != nil {
 			logger.Errorf(ctx, "Repository %s failed to save: %v", engineInfo.retrieveEngine.EngineType(), err)
@@ -209,11 +231,6 @@ func (c *CompositeRetrieveEngine) Index(ctx context.Context,
 		}
 		return nil
 	})
-	span.RecordError(err)
-	span.SetAttributes(
-		attribute.String("embedder", embedder.GetModelName()),
-		attribute.String("source_id", indexInfo.SourceID),
-	)
 	return err
 }
 
@@ -221,8 +238,6 @@ func (c *CompositeRetrieveEngine) Index(ctx context.Context,
 func (c *CompositeRetrieveEngine) BatchIndex(ctx context.Context,
 	embedder embedding.Embedder, indexInfoList []*types.IndexInfo,
 ) error {
-	ctx, span := tracing.ContextWithSpan(ctx, "CompositeRetrieveEngine.BatchIndex")
-	defer span.End()
 	// Deduplicate sourceIDs
 	indexInfoList = common.Deduplicate(func(info *types.IndexInfo) string { return info.SourceID }, indexInfoList...)
 	err := c.concurrentExecWithError(ctx, func(ctx context.Context, engineInfo *engineInfo) error {
@@ -237,11 +252,6 @@ func (c *CompositeRetrieveEngine) BatchIndex(ctx context.Context,
 		}
 		return nil
 	})
-	span.RecordError(err)
-	span.SetAttributes(
-		attribute.String("embedder", embedder.GetModelName()),
-		attribute.Int("index_info_count", len(indexInfoList)),
-	)
 	return err
 }
 
@@ -318,18 +328,52 @@ func (c *CompositeRetrieveEngine) DeleteByKnowledgeIDList(ctx context.Context,
 func (c *CompositeRetrieveEngine) EstimateStorageSize(ctx context.Context,
 	embedder embedding.Embedder, indexInfoList []*types.IndexInfo,
 ) int64 {
-	ctx, span := tracing.ContextWithSpan(ctx, "CompositeRetrieveEngine.EstimateStorageSize")
-	defer span.End()
 	sum := atomic.Int64{}
 	err := c.concurrentExecWithError(ctx, func(ctx context.Context, engineInfo *engineInfo) error {
 		sum.Add(engineInfo.retrieveEngine.EstimateStorageSize(ctx, embedder, indexInfoList, engineInfo.retrieverType))
 		return nil
 	})
-	span.RecordError(err)
-	span.SetAttributes(
-		attribute.String("embedder", embedder.GetModelName()),
-		attribute.Int("index_info_count", len(indexInfoList)),
-		attribute.Int64("storage_size", sum.Load()),
-	)
+	if err != nil {
+		logger.Errorf(ctx, "EstimateStorageSize failed: %v", err)
+	}
 	return sum.Load()
+}
+
+// ValidateKnowledgeIndexMove checks all stores before the first mutation.
+func (c *CompositeRetrieveEngine) ValidateKnowledgeIndexMove(ctx context.Context) error {
+	for _, info := range c.engineInfos {
+		if _, ok := info.retrieveEngine.(interfaces.KnowledgeIndexMover); !ok {
+			return fmt.Errorf("retriever %s does not support moving indices", info.retrieveEngine.EngineType())
+		}
+		if validator, ok := info.retrieveEngine.(interface{ ValidateKnowledgeIndexMove(context.Context) error }); ok {
+			if err := validator.ValidateKnowledgeIndexMove(ctx); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// MoveKnowledgeIndices updates each validated store with retry-safe operations.
+func (c *CompositeRetrieveEngine) MoveKnowledgeIndices(
+	ctx context.Context,
+	sourceKB, targetKB, knowledgeID string,
+	chunkIDs []string,
+	dimension int,
+	knowledgeType string,
+) error {
+	if err := c.ValidateKnowledgeIndexMove(ctx); err != nil {
+		return err
+	}
+	return c.concurrentExecWithError(ctx, func(ctx context.Context, info *engineInfo) error {
+		return info.retrieveEngine.(interfaces.KnowledgeIndexMover).MoveKnowledgeIndices(
+			ctx,
+			sourceKB,
+			targetKB,
+			knowledgeID,
+			chunkIDs,
+			dimension,
+			knowledgeType,
+		)
+	})
 }

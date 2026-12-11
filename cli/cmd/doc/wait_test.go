@@ -32,9 +32,7 @@ func TestWaitCmd_Shape(t *testing.T) {
 	if f := cmd.Flags().Lookup("keep-going"); f != nil {
 		t.Error("--keep-going should not be registered; wait is always wait-all")
 	}
-	if f := cmd.Flags().Lookup("format"); f == nil {
-		t.Error("missing --format flag (should be registered per-command, Method D)")
-	}
+	// --format is a persistent root flag (v0.7), not per-command — skip its lookup here.
 }
 
 func TestWaitCmd_DefaultFlagValues(t *testing.T) {
@@ -191,7 +189,7 @@ func TestWaitForDocs_MultiID_WaitAllOnPartialFailure(t *testing.T) {
 // B5: emitWaitResult rendering tests
 // ---------------------------------------------------------------------------
 
-func TestEmitWaitResult_TextHumanSummary(t *testing.T) {
+func TestEmitWaitResult_TextSummary(t *testing.T) {
 	var buf bytes.Buffer
 	fopts := &cmdutil.FormatOptions{Mode: cmdutil.FormatText}
 	res := &WaitResult{
@@ -220,10 +218,14 @@ func TestEmitWaitResult_JSONSingleRecord(t *testing.T) {
 	if err := emitWaitResult(res, fopts, &buf); err != nil {
 		t.Fatalf("emitWaitResult: %v", err)
 	}
-	var got WaitResult
-	if err := json.Unmarshal(buf.Bytes(), &got); err != nil {
+	var env struct {
+		OK   bool       `json:"ok"`
+		Data WaitResult `json:"data"`
+	}
+	if err := json.Unmarshal(buf.Bytes(), &env); err != nil {
 		t.Fatalf("not JSON: %v\n%s", err, buf.String())
 	}
+	got := env.Data
 	if len(got.Completed) != 1 || got.Completed[0] != "a" {
 		t.Errorf("Completed=%v, want [a]", got.Completed)
 	}
@@ -287,5 +289,65 @@ func TestWaitResult_ExitCode(t *testing.T) {
 				t.Errorf("ExitCode = %d, want %d", got, tc.want)
 			}
 		})
+	}
+}
+
+// On aggregate failure, doc wait emits the partition envelope to stdout; the
+// returned error must be Silent so PrintError does NOT write a second,
+// contradictory {ok:false} envelope to stderr. Regression for the dual-envelope
+// contract violation (stdout ok:true + stderr ok:false for one invocation).
+func TestDocWait_FailureError_IsSilent(t *testing.T) {
+	// Mirror RunBatch's contract: the failure carries CodeOperationFailed for
+	// the exit code, but Silent=true suppresses the stderr envelope.
+	err := cmdutil.NewError(cmdutil.CodeOperationFailed, "1 doc(s) failed").WithSilent()
+	typed := cmdutil.AsError(err)
+	if typed == nil {
+		t.Fatal("expected typed *Error")
+	}
+	if !typed.Silent {
+		t.Error("doc wait failure error must be Silent to avoid a contradictory stderr envelope")
+	}
+	if cmdutil.ExitCode(err) != 1 {
+		t.Errorf("exit code = %d, want 1", cmdutil.ExitCode(err))
+	}
+}
+
+// TestWaitForDocs_DraftFailsFast pins that a document stuck in parse_status
+// "draft" (inline `doc create` leaves docs here; it never auto-progresses) is
+// failed fast with a reparse hint instead of polling until the --timeout.
+// Regression: `doc create` + `doc wait` used to hang to a 124 timeout.
+func TestWaitForDocs_DraftFailsFast(t *testing.T) {
+	svc := newFakeKBSvc(map[string][]string{
+		"doc_draft": {"draft", "draft", "draft"},
+	})
+	start := time.Now()
+	res, _ := waitForDocs(context.Background(), []string{"doc_draft"}, svc, WaitOptions{
+		Timeout:  5 * time.Second,
+		Interval: 1 * time.Millisecond,
+	})
+	if len(res.Timeout) != 0 {
+		t.Errorf("draft must NOT time out; got timeout=%v", res.Timeout)
+	}
+	if len(res.Failed) != 1 || res.Failed[0].ID != "doc_draft" {
+		t.Fatalf("draft doc must be failed-fast; got failed=%v", res.Failed)
+	}
+	if !strings.Contains(res.Failed[0].Message, "reparse") {
+		t.Errorf("draft failure message must point to reparse; got %q", res.Failed[0].Message)
+	}
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Errorf("draft must fail fast (well under timeout); took %v", elapsed)
+	}
+}
+
+func TestWaitRejectsNonpositiveDurations(t *testing.T) {
+	for _, flag := range []string{"--interval=0", "--interval=-1s", "--timeout=0", "--timeout=-1s"} {
+		cmd := NewCmdWait(&cmdutil.Factory{Client: func() (*sdk.Client, error) {
+			return nil, fmt.Errorf("unexpected client lookup")
+		}})
+		cmd.SetArgs([]string{"doc1", flag})
+		err := cmd.Execute()
+		if err == nil || !strings.Contains(err.Error(), "positive") {
+			t.Errorf("%s: got %v", flag, err)
+		}
 	}
 }

@@ -94,10 +94,10 @@ func TestKnowledgeBase_VectorStoreID_JSON(t *testing.T) {
 	})
 
 	unmarshalCases := []struct {
-		name       string
-		body       string
-		wantNil    bool
-		wantValue  string
+		name      string
+		body      string
+		wantNil   bool
+		wantValue string
 	}{
 		{name: "missing field", body: `{"id":"kb-1"}`, wantNil: true},
 		{name: "explicit null", body: `{"id":"kb-1","vector_store_id":null}`, wantNil: true},
@@ -156,8 +156,6 @@ func TestKnowledgeBase_UnmarshalJSON_WithVectorStoreID(t *testing.T) {
 	// Regression guard: the aux struct inside UnmarshalJSON must not shadow vector_store_id.
 	// If a future change introduces such a shadow, the value above would fail to populate.
 }
-
-
 
 // TestKnowledgeBase_HasVectorStore covers the nil-safe binding accessor.
 func TestKnowledgeBase_HasVectorStore(t *testing.T) {
@@ -267,5 +265,202 @@ func TestKnowledgeBase_SharesStoreWith(t *testing.T) {
 				t.Fatalf("SharesStoreWith: got %v, want %v", got, tt.want)
 			}
 		})
+	}
+}
+
+func TestEffectiveStorageProvider(t *testing.T) {
+	tests := []struct {
+		name          string
+		kbProvider    string
+		tenantDefault string
+		want          string
+	}{
+		{"kb pins provider", "minio", "cos", "minio"},
+		{"kb empty falls back to tenant default", "", "cos", "cos"},
+		{"both empty", "", "", ""},
+		{"tenant default cased", "", "  COS ", "cos"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			kb := &KnowledgeBase{}
+			if tt.kbProvider != "" {
+				kb.StorageProviderConfig = &StorageProviderConfig{Provider: tt.kbProvider}
+			}
+			if got := kb.EffectiveStorageProvider(tt.tenantDefault); got != tt.want {
+				t.Errorf("EffectiveStorageProvider(%q) with kb=%q = %q, want %q",
+					tt.tenantDefault, tt.kbProvider, got, tt.want)
+			}
+		})
+	}
+}
+
+// TestEffectiveStorageProvider_CrossBackendDetection documents the comparison the
+// clone preflight performs: a mismatch is only flagged when both effective
+// providers are non-empty and differ.
+func TestEffectiveStorageProvider_CrossBackendDetection(t *testing.T) {
+	tenantDefault := "minio"
+	src := &KnowledgeBase{} // inherits tenant default -> minio
+	dst := &KnowledgeBase{StorageProviderConfig: &StorageProviderConfig{Provider: "cos"}}
+
+	sp := src.EffectiveStorageProvider(tenantDefault)
+	dp := dst.EffectiveStorageProvider(tenantDefault)
+	if sp == "" || dp == "" || sp == dp {
+		t.Fatalf("expected cross-backend mismatch, got src=%q dst=%q", sp, dp)
+	}
+
+	// Same effective provider (dst empty inherits the same tenant default) must NOT be flagged.
+	dstSame := &KnowledgeBase{}
+	if dstSame.EffectiveStorageProvider(tenantDefault) != sp {
+		t.Errorf("same tenant default should match: got %q vs %q",
+			dstSame.EffectiveStorageProvider(tenantDefault), sp)
+	}
+}
+
+func TestDefaultParserEngine(t *testing.T) {
+	for input, want := range map[string]string{
+		"pptx": "markitdown", ".PPT": "markitdown", "ppt": "markitdown",
+		"pdf": "", "csv": "", "docx": "", "": "",
+	} {
+		if got := DefaultParserEngine(input); got != want {
+			t.Errorf("DefaultParserEngine(%q) = %q, want %q", input, got, want)
+		}
+	}
+}
+
+func TestDefaultParserEnginePrefersRegisteredEngineForFallbackTypes(t *testing.T) {
+	t.Cleanup(func() { SetPreferParserEngine(nil) })
+	SetPreferParserEngine(func(fileType string) string {
+		if fileType == "pptx" || fileType == "ppt" || fileType == "pdf" || fileType == "docx" {
+			return "anydoc"
+		}
+		return ""
+	})
+	if got := DefaultParserEngine("pptx"); got != "anydoc" {
+		t.Fatalf("DefaultParserEngine(pptx) = %q, want anydoc", got)
+	}
+	if got := DefaultParserEngine("ppt"); got != "anydoc" {
+		t.Fatalf("DefaultParserEngine(ppt) = %q, want anydoc", got)
+	}
+	if got := DefaultParserEngine("pdf"); got != "anydoc" {
+		t.Fatalf("DefaultParserEngine(pdf) = %q, want anydoc", got)
+	}
+	if got := DefaultParserEngine("docx"); got != "anydoc" {
+		t.Fatalf("DefaultParserEngine(docx) = %q, want anydoc", got)
+	}
+	if got := DefaultParserEngine("txt"); got != "" {
+		t.Fatalf("DefaultParserEngine(txt) = %q, want empty", got)
+	}
+}
+
+func TestDefaultParserEngineIgnoresEmptyPreference(t *testing.T) {
+	t.Cleanup(func() { SetPreferParserEngine(nil) })
+	SetPreferParserEngine(func(string) string { return "" })
+	if got := DefaultParserEngine("pptx"); got != "markitdown" {
+		t.Fatalf("DefaultParserEngine(pptx) = %q, want markitdown when preference is empty", got)
+	}
+}
+
+func TestChunkingConfigResolveParserEngineDefaults(t *testing.T) {
+	var empty ChunkingConfig
+	if got := empty.ResolveParserEngine("pptx"); got != "markitdown" {
+		t.Fatalf("empty rules ResolveParserEngine(pptx) = %q, want markitdown", got)
+	}
+	if got := empty.ResolveParserEngine("pdf"); got != "" {
+		t.Fatalf("empty rules ResolveParserEngine(pdf) = %q, want empty", got)
+	}
+
+	configured := ChunkingConfig{ParserEngineRules: []ParserEngineRule{
+		{FileTypes: []string{"pptx"}, Engine: "mineru"},
+	}}
+	if got := configured.ResolveParserEngine(".PPTX"); got != "mineru" {
+		t.Fatalf("configured ResolveParserEngine(pptx) = %q, want mineru", got)
+	}
+}
+
+// KB JSON is what API responses (including org-share listings) carry, so the
+// legacy inline credentials must not appear there; their DB columns still do.
+func TestKnowledgeBase_MarshalJSONWithholdsInlineCredentials(t *testing.T) {
+	kb := &KnowledgeBase{
+		ID: "kb-1",
+		StorageConfig: StorageConfig{
+			Provider: "minio", BucketName: "bucket", SecretID: "root-id", SecretKey: "root-secret",
+		},
+		VLMConfig: VLMConfig{ModelName: "vlm", BaseURL: "https://vlm.example", APIKey: "vlm-key"},
+	}
+
+	data, err := json.Marshal(kb)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	for _, secret := range []string{"root-id", "root-secret", "vlm-key"} {
+		if strings.Contains(string(data), secret) {
+			t.Fatalf("KB JSON leaks %q: %s", secret, data)
+		}
+	}
+	if !strings.Contains(string(data), `"bucket_name":"bucket"`) || !strings.Contains(string(data), `"capabilities"`) {
+		t.Fatalf("KB JSON lost non-secret fields: %s", data)
+	}
+	if kb.StorageConfig.SecretKey != "root-secret" || kb.VLMConfig.APIKey != "vlm-key" {
+		t.Fatal("MarshalJSON mutated the knowledge base")
+	}
+
+	storageColumn, err := kb.StorageConfig.Value()
+	if err != nil || !strings.Contains(string(storageColumn.([]byte)), "root-secret") {
+		t.Fatalf("storage column lost its secret: %v %s", err, storageColumn)
+	}
+	vlmColumn, err := kb.VLMConfig.Value()
+	if err != nil || !strings.Contains(string(vlmColumn.([]byte)), "vlm-key") {
+		t.Fatalf("VLM column lost its key: %v %s", err, vlmColumn)
+	}
+}
+
+// A knowledge base saved before the image-vector switch has no such key in
+// image_processing_config, and must read back as opted out even when every
+// other image setting is on.
+func TestKnowledgeBase_IsImageVectorEnabled(t *testing.T) {
+	var stored ImageProcessingConfig
+	if err := stored.Scan([]byte(`{"model_id":"vlm-1","image_attrs_enabled":true}`)); err != nil {
+		t.Fatal(err)
+	}
+	vector := IndexingStrategy{VectorEnabled: true}
+	upgraded := &KnowledgeBase{IndexingStrategy: vector, ImageProcessingConfig: stored}
+	upgraded.EnsureDefaults()
+	if upgraded.IsImageVectorEnabled() {
+		t.Error("a knowledge base from before the switch must stay off")
+	}
+
+	var nilKB *KnowledgeBase
+	cases := []struct {
+		name string
+		kb   *KnowledgeBase
+		want bool
+	}{
+		{"nil", nilKB, false},
+		{"switch on", &KnowledgeBase{
+			IndexingStrategy:      vector,
+			ImageProcessingConfig: ImageProcessingConfig{ImageVectorEnabled: true},
+		}, true},
+		{"switch on, vector indexing off", &KnowledgeBase{
+			IndexingStrategy:      IndexingStrategy{KeywordEnabled: true},
+			ImageProcessingConfig: ImageProcessingConfig{ImageVectorEnabled: true},
+		}, false},
+	}
+	for _, tc := range cases {
+		if got := tc.kb.IsImageVectorEnabled(); got != tc.want {
+			t.Errorf("%s: got %v, want %v", tc.name, got, tc.want)
+		}
+	}
+
+	// The switch survives a save.
+	raw, err := ImageProcessingConfig{ImageVectorEnabled: true}.Value()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var back ImageProcessingConfig
+	if err := back.Scan(raw); err != nil {
+		t.Fatal(err)
+	}
+	if !back.ImageVectorEnabled || !strings.Contains(string(raw.([]byte)), `"image_vector_enabled":true`) {
+		t.Errorf("round trip lost the switch: %s", raw)
 	}
 }

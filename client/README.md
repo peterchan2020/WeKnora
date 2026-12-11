@@ -9,12 +9,15 @@
 1. **会话管理**：创建、获取、更新和删除会话
 2. **知识库管理**：创建、获取、更新和删除知识库
 3. **知识管理**：添加、获取和删除知识内容
-4. **租户管理**：租户的CRUD操作
+4. **空间管理**：空间的CRUD操作
 5. **知识问答**：支持普通问答和流式问答
 6. **Agent问答**：支持基于Agent的智能问答，包含思考过程、工具调用和反思
 7. **分块管理**：查询、更新和删除知识分块
 8. **消息管理**：获取和删除会话消息
 9. **模型管理**：创建、获取、更新和删除模型
+10. **沙箱技能**：向沙箱配置安装技能（zip 上传，或从 ClawHub / SkillHub / GitHub 等来源），并配置技能所需的环境变量
+11. **长期记忆**：当前用户的跨会话记忆（设置开关、条目增删改、确认/否决、主题、文档亲和度、导出、立刻整理）
+12. **认证**：登录、刷新令牌、切换激活空间（`SwitchTenant` 会写入最近活跃租户偏好）
 
 ## 使用方法
 
@@ -35,9 +38,9 @@ apiClient := client.NewClient(
 )
 ```
 
-### 租户配置
+### 空间配置
 
-客户端支持通过 `WithTenantID` 设置默认租户，请求时会自动携带 `X-Tenant-ID` 请求头：
+客户端支持通过 `WithTenantID` 设置默认空间，请求时会自动携带 `X-Tenant-ID` 请求头：
 
 ```go
 tenantID := uint64(10000)
@@ -48,11 +51,11 @@ apiClient := client.NewClient(
 )
 ```
 
-如果某个请求需要临时切换租户，可以在 `context` 中设置 `TenantID`，值可以是 `uint64`、`*uint64` 或字符串形式的数字，客户端会优先使用该值：
+如果某个请求需要临时切换空间，可以在 `context` 中设置 `TenantID`，值可以是 `uint64`、`*uint64` 或字符串形式的数字，客户端会优先使用该值：
 
 ```go
 ctx := context.WithValue(context.Background(), "TenantID", uint64(10000))
-// 调用任意客户端方法时传入 ctx，即可切换到租户 10000
+// 调用任意客户端方法时传入 ctx，即可切换到空间 10000
 ```
 
 ### 示例：创建知识库并上传文件
@@ -84,7 +87,14 @@ metadata := map[string]string{
     "source": "local",
     "type":   "document",
 }
-knowledge, err := apiClient.CreateKnowledgeFromFile(context.Background(), kb.ID, "path/to/file.pdf", metadata)
+// 后 4 个参数均为可选：是否启用多模态、自定义文件名、导入渠道（空为 "web"）、解析配置覆盖；传 nil / "" / nil 即使用默认值
+knowledge, err := apiClient.CreateKnowledgeFromFile(context.Background(), kb.ID, "path/to/file.pdf", metadata, nil, "", "", nil)
+if err != nil {
+    // 处理错误
+}
+
+// 将同一知识库中的原始文件打包下载为 ZIP（最多 200 个 ID，合计 512 MiB）
+err = apiClient.DownloadKnowledgeFiles(context.Background(), kb.ID, []string{knowledge.ID}, "knowledge-files.zip")
 if err != nil {
     // 处理错误
 }
@@ -221,30 +231,13 @@ err = agentSession.Ask(context.Background(), "什么是深度学习?",
 | `AgentResponseTypeToolResult` | 工具执行结果 | 工具执行完成后 |
 | `AgentResponseTypeReferences` | 知识引用 | 检索到相关知识时 |
 | `AgentResponseTypeAnswer` | 最终答案 | Agent生成回答时（流式） |
+| `AgentResponseTypeArtifactsPending` | 生成文件上传中 | 回答结束后、文件写入对象存储完成前 |
 | `AgentResponseTypeReflection` | 自我反思 | Agent评估自己的回答时 |
 | `AgentResponseTypeError` | 错误 | 发生错误时 |
 
-### Agent问答测试工具
-
-我们提供了一个交互式命令行工具用于测试Agent功能：
-
-```bash
-cd client/cmd/agent_test
-go build -o agent_test
-./agent_test -url http://localhost:8080 -kb <knowledge_base_id>
-```
-
-该工具支持：
-- 创建和管理会话
-- 交互式Agent问答
-- 实时显示所有Agent事件
-- 性能统计和调试信息
-
-详细使用说明请参考 `client/cmd/agent_test/README.md`。
-
 ### Agent问答的高级用法
 
-更多高级用法示例，请参考 `agent_example.go` 文件，包括：
+更多高级用法示例，见上文「示例：Agent智能问答」一节与 `agent.go`（`NewAgentSession` / `Ask` / `AskWithRequest`），包括：
 - 基础Agent问答
 - 工具调用跟踪
 - 知识引用捕获
@@ -283,6 +276,9 @@ if err != nil {
 ```
 
 ### 示例：管理知识分块
+
+更新时可将目标分块的 `ContentRevision` 地址传入 `UpdateChunkRequest.ExpectedRevision`，防止覆盖其他用户的新编辑。
+收到 HTTP 409 后，应重新读取并合并编辑内容再重试。此字段为 `nil` 时省略检查，指向 `0` 时检查初始修订号。
 
 ```go
 // 列出知识分块
@@ -339,6 +335,36 @@ for {
 }
 ```
 
+### 示例：取消解析
+
+```go
+// 取消正在进行的解析任务（资源紧张 / 上传错误文件时使用）
+// - 已经 completed / failed 的知识不能取消
+// - 已写入的分块/索引会保留，可后续调用 ReparseKnowledge 重新解析
+
+knowledge, err := apiClient.CancelKnowledgeParse(context.Background(), knowledgeID)
+if err != nil {
+    // 处理错误
+}
+fmt.Printf("Parse Status: %s\n", knowledge.ParseStatus) // "cancelled"
+```
+
+### 示例：查看文档解析追踪（Span 树）
+
+```go
+// 获取文档解析流水线的 Span 树（root → stage → subspan）
+// - attempt 传 0 表示获取最新一次解析尝试
+// - 始终返回 5 个标准阶段：docreader / chunking / embedding / multimodal / postprocess
+trace, err := apiClient.GetKnowledgeProcessingSpans(context.Background(), knowledgeID, 0)
+if err != nil {
+    // 处理错误
+}
+fmt.Printf("ParseStatus=%s CurrentStage=%s\n", trace.ParseStatus, trace.CurrentStage)
+for _, stage := range trace.Trace.Children {
+    fmt.Printf("- %s: %s (%dms)\n", stage.Name, stage.Status, stage.DurationMs)
+}
+```
+
 ### 示例：获取会话消息
 
 ```go
@@ -354,6 +380,88 @@ olderMessages, err := apiClient.GetMessagesBefore(context.Background(), sessionI
 if err != nil {
     // 处理错误
 }
+```
+
+### 示例：从托管平台安装沙箱技能
+
+`source` 必须写明确：ClawHub 用 `@owner/slug`，ClawHub 上的 skills.sh 条目用完整 `https://clawhub.ai/skills-sh/owner/repo/slug` 或 `skills-sh:owner/repo/slug`，GitHub / SkillHub 粘贴完整 URL。不要传裸的 `owner/slug`。
+
+```go
+skillID, err := apiClient.InstallSandboxSkillFromSource(
+    context.Background(), sandboxConfigID, "@owner/slug")
+if err != nil {
+    // 处理错误
+}
+_ = skillID // 用 skillID 订阅 /sandbox-configs/{id}/skills/{skillID}/install-events
+```
+
+### 示例：停止卡住的安装
+
+服务重启后安装行可能一直停在 `installing`，界面无法重试或卸载。停止会立刻改写该行（进程内若还有 goroutine 也会取消），之后可以再调重试或卸载。
+
+```go
+skill, err := apiClient.StopSandboxSkill(context.Background(), sandboxConfigID, skillID)
+if err != nil {
+    // 处理错误
+}
+_ = skill
+```
+
+### 示例：重试失败的安装
+
+安装失败的原因常与安装包无关（沙箱不可达、依赖源超时）。服务端保留着原始安装包，重试无需再传一次。
+
+```go
+skillID, err := apiClient.ReinstallSandboxSkill(context.Background(), sandboxConfigID, skillID)
+if err != nil {
+    // 处理错误
+}
+```
+
+### 示例：查看已安装技能的文件
+
+```go
+files, err := apiClient.ListSandboxSkillFiles(context.Background(), sandboxConfigID, skillID)
+if err != nil {
+    // 处理错误
+}
+content, err := apiClient.GetSandboxSkillFile(context.Background(), sandboxConfigID, skillID, "SKILL.md")
+if err != nil {
+    // 处理错误
+}
+_ = files
+_ = content
+```
+
+### 示例：配置技能的环境变量
+
+技能安装时会声明它需要哪些环境变量。值分两层：空间级由管理员设置、对所有人生效；个人级只对**当前调用身份**生效，并覆盖空间级。任何接口都不会回读已保存的值，只报告是否已设置。
+
+用 API Key 调用与网页登录是两种不同身份：在网页里填的个人级值不会作用于 API Key 发起的执行。集成场景请优先用空间级值。
+
+```go
+// 空间级：对该空间所有人生效，需要 Admin 及以上权限
+skill, err := apiClient.SetSandboxSkillEnvValues(
+    context.Background(), sandboxConfigID, skillID,
+    map[string]string{"TAVILY_API_KEY": "tvly-xxxxx"})
+if err != nil {
+    // 处理错误
+}
+
+// 个人级：只对当前调用身份生效
+err = apiClient.SetMySkillEnvVar(
+    context.Background(), skillID, "TAVILY_API_KEY", "tvly-yyyyy")
+if err != nil {
+    // 处理错误
+}
+
+// 查看哪些变量还没填。清空一个值用 Delete，而不是写入空字符串
+groups, err := apiClient.ListMyEnvVars(context.Background())
+if err != nil {
+    // 处理错误
+}
+_ = skill
+_ = groups
 ```
 
 ## 完整示例

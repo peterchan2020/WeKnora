@@ -27,8 +27,11 @@ var kbViewFields = []string{
 type ViewOptions struct{}
 
 // ViewService is the narrow SDK surface this command depends on.
+// ListKnowledgeBases is used only to enrich is_pinned (the single-KB GET
+// doesn't carry per-user pin state — pin is a per-user list concept).
 type ViewService interface {
 	GetKnowledgeBase(ctx context.Context, id string) (*sdk.KnowledgeBase, error)
+	ListKnowledgeBases(ctx context.Context) ([]sdk.KnowledgeBase, error)
 }
 
 // NewCmdView builds `weknora kb view <id>`.
@@ -53,6 +56,15 @@ func NewCmdView(f *cmdutil.Factory) *cobra.Command {
 		},
 	}
 	cmdutil.AddFormatFlag(cmd, kbViewFields...)
+	cmdutil.SetAgentHelp(cmd, cmdutil.AgentHelp{
+		UsedFor:       "fetch one knowledge base's full configuration by id",
+		RequiredFlags: []string{"<kb-id> (positional)"},
+		Examples: []string{
+			"weknora kb view kb_abc",
+			"weknora kb view kb_abc --jq .data.embedding_model_id",
+		},
+		Output: "envelope.data is the KnowledgeBase object (id, name, type, embedding/summary model ids, chunk_count, ...)",
+	})
 	return cmd
 }
 
@@ -61,12 +73,24 @@ func runView(ctx context.Context, opts *ViewOptions, fopts *cmdutil.FormatOption
 	if err != nil {
 		return cmdutil.WrapHTTP(err, "get knowledge base %q", id)
 	}
-	if fopts.WantsJSON() {
-		return fopts.Emit(iostreams.IO.Out, kb)
+	// The single-KB GET doesn't stamp per-user pin state, so is_pinned would
+	// always read false here. Enrich it from the list (the canonical pin
+	// source) so the field is accurate. Best-effort: a list error leaves the
+	// (unstamped) value rather than failing the view.
+	if kbs, lerr := svc.ListKnowledgeBases(ctx); lerr == nil {
+		for i := range kbs {
+			if kbs[i].ID == id {
+				kb.IsPinned = kbs[i].IsPinned
+				break
+			}
+		}
 	}
-	// Human: KEY: VALUE. Nested config structs (chunking_config, vlm_config,
-	// etc.) are intentionally omitted from the human render — those are for
-	// `--format json | jq '.chunking_config'` workflows.
+	if fopts.WantsJSON() {
+		return fopts.Emit(iostreams.IO.Out, kb, nil)
+	}
+	// Text mode: KEY: VALUE. Nested config structs (chunking_config,
+	// vlm_config, etc.) are intentionally omitted from the text render —
+	// those are for `--format json | jq '.chunking_config'` workflows.
 	w := iostreams.IO.Out
 	fmt.Fprintf(w, "ID:        %s\n", kb.ID)
 	fmt.Fprintf(w, "NAME:      %s\n", kb.Name)

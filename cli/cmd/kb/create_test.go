@@ -2,6 +2,7 @@ package kb
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"strings"
 	"testing"
@@ -26,7 +27,7 @@ func (f *fakeCreateSvc) CreateKnowledgeBase(_ context.Context, kb *sdk.Knowledge
 	return f.resp, f.err
 }
 
-func TestCreate_Success_Human(t *testing.T) {
+func TestCreate_Success_Text(t *testing.T) {
 	out, _ := iostreams.SetForTest(t)
 	svc := &fakeCreateSvc{resp: &sdk.KnowledgeBase{
 		ID:               "kb_new",
@@ -63,6 +64,50 @@ func TestCreate_Success_OmitsEmbeddingModelWhenEmpty(t *testing.T) {
 
 	require.NotNil(t, svc.got)
 	assert.Equal(t, "", svc.got.EmbeddingModelID, "embedding-model unset ⇒ empty in request")
+}
+
+// A KB created without an embedding model can never retrieve; the create result
+// must hand the agent the fix (kb config set) instead of a silent unusable KB.
+func TestCreate_HintsWhenNoEmbeddingModel(t *testing.T) {
+	out, _ := iostreams.SetForTest(t)
+	svc := &fakeCreateSvc{resp: &sdk.KnowledgeBase{ID: "kb_x", Name: "n"}}
+	require.NoError(t, runCreate(context.Background(), &CreateOptions{Name: "n"}, &cmdutil.FormatOptions{Mode: cmdutil.FormatJSON}, svc))
+	var env struct {
+		Meta struct {
+			Hint string `json:"hint"`
+		} `json:"meta"`
+	}
+	require.NoError(t, json.Unmarshal(out.Bytes(), &env))
+	assert.Contains(t, env.Meta.Hint, "kb config set", "unconfigured KB must hint the retrieval-readiness fix")
+}
+
+// A retrieval-ready KB (embedding model bound) carries no such hint — no noise.
+func TestCreate_NoHintWhenEmbeddingModelBound(t *testing.T) {
+	out, _ := iostreams.SetForTest(t)
+	svc := &fakeCreateSvc{resp: &sdk.KnowledgeBase{ID: "kb_x", Name: "n", EmbeddingModelID: "emb_1"}}
+	require.NoError(t, runCreate(context.Background(), &CreateOptions{Name: "n", EmbeddingModel: "emb_1"}, &cmdutil.FormatOptions{Mode: cmdutil.FormatJSON}, svc))
+	var env struct {
+		Meta *struct {
+			Hint string `json:"hint"`
+		} `json:"meta"`
+	}
+	require.NoError(t, json.Unmarshal(out.Bytes(), &env))
+	if env.Meta != nil {
+		assert.Empty(t, env.Meta.Hint, "retrieval-ready KB must not emit a readiness hint")
+	}
+}
+
+// TestCreate_ChatModelSetsSummaryModelID: --chat-model rides the create request
+// as summary_model_id, so a KB can be born retrieval-ready in one step.
+func TestCreate_ChatModelSetsSummaryModelID(t *testing.T) {
+	_, _ = iostreams.SetForTest(t)
+	svc := &fakeCreateSvc{resp: &sdk.KnowledgeBase{ID: "kb_x", Name: "n"}}
+	opts := &CreateOptions{Name: "n", EmbeddingModel: "emb_x", ChatModel: "chat_x"}
+	require.NoError(t, runCreate(context.Background(), opts, &cmdutil.FormatOptions{Mode: cmdutil.FormatText}, svc))
+
+	require.NotNil(t, svc.got)
+	assert.Equal(t, "emb_x", svc.got.EmbeddingModelID)
+	assert.Equal(t, "chat_x", svc.got.SummaryModelID, "--chat-model must set summary_model_id on the create request")
 }
 
 func TestCreate_NameRequired(t *testing.T) {
@@ -117,9 +162,14 @@ func TestCreate_JSONOutput(t *testing.T) {
 	require.NoError(t, runCreate(context.Background(), opts, &cmdutil.FormatOptions{Mode: cmdutil.FormatJSON}, svc))
 
 	got := out.String()
-	assert.True(t, strings.HasPrefix(strings.TrimSpace(got), `{"id":"kb_99"`), "expected bare KnowledgeBase object; got %q", got)
+	var env struct {
+		OK   bool              `json:"ok"`
+		Data sdk.KnowledgeBase `json:"data"`
+	}
+	require.NoError(t, json.Unmarshal([]byte(got), &env), "expected valid JSON envelope, got %q", got)
+	assert.True(t, env.OK, "envelope.ok must be true")
+	assert.Equal(t, "kb_99", env.Data.ID, "envelope.data.id must be kb_99")
 	assert.Contains(t, got, `"name":"Eng"`)
-	assert.NotContains(t, got, `"ok":`)
 }
 
 func TestCreate_StorageProvider_InjectsRequest(t *testing.T) {
@@ -132,16 +182,22 @@ func TestCreate_StorageProvider_InjectsRequest(t *testing.T) {
 	assert.Equal(t, "local", svc.got.StorageProviderConfig.Provider, "value should be lowercased + trimmed before send")
 }
 
-func TestCreate_StorageProvider_InvalidValueReturnsFlagError(t *testing.T) {
+func TestCreate_StorageProvider_InvalidValueReturnsInputError(t *testing.T) {
 	_, _ = iostreams.SetForTest(t)
 	svc := &fakeCreateSvc{}
 	opts := &CreateOptions{Name: "n", StorageProvider: "azure"}
 	err := runCreate(context.Background(), opts, &cmdutil.FormatOptions{Mode: cmdutil.FormatText}, svc)
 	require.Error(t, err)
 
-	assert.Equal(t, 2, cmdutil.ExitCode(err), "invalid --storage-provider must exit 2 (flag validation)")
-	assert.Contains(t, err.Error(), "invalid --storage-provider")
-	assert.Nil(t, svc.got, "SDK must not be called when flag validation fails")
+	// A bad enum *value* (cobra accepted the string; the app rejected it) is an
+	// app-level input error → exit 5, consistent with every other enum flag
+	// (model --type, agent --agent-mode, message search --mode).
+	var typed *cmdutil.Error
+	require.ErrorAs(t, err, &typed)
+	assert.Equal(t, cmdutil.CodeInputInvalidArgument, typed.Code)
+	assert.Equal(t, 5, cmdutil.ExitCode(err), "invalid --storage-provider must exit 5 (app-level input validation)")
+	assert.Contains(t, err.Error(), "--storage-provider")
+	assert.Nil(t, svc.got, "SDK must not be called when input validation fails")
 }
 
 func TestCreate_StorageProvider_OmittedWhenEmpty(t *testing.T) {

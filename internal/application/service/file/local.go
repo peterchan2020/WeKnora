@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/Tencent/WeKnora/internal/logger"
+	"github.com/Tencent/WeKnora/internal/types"
 	"github.com/Tencent/WeKnora/internal/types/interfaces"
 	secutils "github.com/Tencent/WeKnora/internal/utils"
 )
@@ -120,7 +121,10 @@ func (s *localFileService) GetFile(ctx context.Context, filePath string) (io.Rea
 
 	file, err := os.Open(resolved)
 	if err != nil {
-		logger.Errorf(ctx, "Failed to open file: %v", err)
+		// baseDir/resolved are logged so a storage base-dir mismatch (e.g.
+		// writer and reader started with different LOCAL_STORAGE_BASE_DIR)
+		// is immediately visible instead of just "no such file or directory".
+		logger.Errorf(ctx, "Failed to open file: baseDir=%s resolvedPath=%s err=%v", s.baseDir, resolved, err)
 		return nil, fmt.Errorf("failed to open file: %w", err)
 	}
 
@@ -133,6 +137,11 @@ func (s *localFileService) GetFile(ctx context.Context, filePath string) (io.Rea
 // 路径必须在 baseDir 下，防止路径遍历（如 ../../）
 func (s *localFileService) DeleteFile(ctx context.Context, filePath string) error {
 	logger.Infof(ctx, "Deleting file: %s", filePath)
+
+	inner := trimStorageScope(strings.TrimSpace(filePath))
+	if scheme := types.ParseProviderScheme(inner); scheme != "" && scheme != "local" {
+		return fmt.Errorf("local file service cannot delete %s path", scheme)
+	}
 
 	candidate := s.normalizePathForBase(filePath)
 	resolved, err := secutils.SafePathUnderBase(s.baseDir, candidate)
@@ -149,6 +158,64 @@ func (s *localFileService) DeleteFile(ctx context.Context, filePath string) erro
 
 	logger.Info(ctx, "File deleted successfully")
 	return nil
+}
+
+// CopyFile copies an existing local object to a new knowledge-owned object.
+// The destination uses the same layout as SaveFile (baseDir/{tenantID}/{knowledgeID}/{unique}{ext}),
+// and the copy is a real byte-for-byte copy (no hardlink) so deleting the source
+// never affects it. Returns ErrCrossBackendCopy when srcPath is not a local path.
+func (s *localFileService) CopyFile(ctx context.Context,
+	srcPath string, tenantID uint64, knowledgeID string,
+) (string, error) {
+	// Only local paths are accepted. A provider scheme other than local://
+	// (e.g. s3://, minio://) means a cross-backend copy, which this service
+	// does not support. Legacy bare/absolute paths have no scheme and pass.
+	if i := strings.Index(srcPath, "://"); i >= 0 && srcPath[:i+3] != localScheme {
+		return "", fmt.Errorf("local file service cannot copy %q: %w", srcPath, ErrCrossBackendCopy)
+	}
+
+	// Validate and resolve the source path under baseDir (same guard as GetFile).
+	srcCandidate := s.normalizePathForBase(srcPath)
+	srcResolved, err := secutils.SafePathUnderBase(s.baseDir, srcCandidate)
+	if err != nil {
+		logger.Errorf(ctx, "Path traversal denied for CopyFile src: %v", err)
+		return "", fmt.Errorf("invalid source path: %w", err)
+	}
+
+	// Build destination path with the knowledge-owned layout.
+	dir := filepath.Join(s.baseDir, fmt.Sprintf("%d", tenantID), knowledgeID)
+	if _, err := secutils.SafePathUnderBase(s.baseDir, dir); err != nil {
+		logger.Errorf(ctx, "Path traversal denied for CopyFile dir: %v", err)
+		return "", fmt.Errorf("invalid path: %w", err)
+	}
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return "", fmt.Errorf("failed to create directory: %w", err)
+	}
+
+	ext := filepath.Ext(srcPath)
+	filename := fmt.Sprintf("%d%s", time.Now().UnixNano(), ext)
+	dstPath := filepath.Join(dir, filename)
+
+	src, err := os.Open(srcResolved)
+	if err != nil {
+		return "", fmt.Errorf("failed to open source file: %w", err)
+	}
+	defer src.Close()
+
+	dst, err := os.Create(dstPath)
+	if err != nil {
+		return "", fmt.Errorf("failed to create destination file: %w", err)
+	}
+	defer dst.Close()
+
+	if _, err := io.Copy(dst, src); err != nil {
+		return "", fmt.Errorf("failed to copy file content: %w", err)
+	}
+
+	relPath, _ := filepath.Rel(s.baseDir, dstPath)
+	newPath := localScheme + filepath.ToSlash(relPath)
+	logger.Infof(ctx, "Copied local file %s to %s", srcPath, newPath)
+	return newPath, nil
 }
 
 // SaveBytes saves bytes data to a file and returns the file path
@@ -221,15 +288,51 @@ func (s *localFileService) GetFileURL(ctx context.Context, filePath string) (str
 	return normalized, nil
 }
 
+// storageScopePrefixes matches the storage://<backend-id>/ scope wrapper that
+// backend-scoped file services prepend to every persisted path
+// (types.BuildStorageBackendPath). On chains assembled without the scoped
+// wrapper (e.g. the process-wide default file service used by KB deletion),
+// these scoped paths reach the raw local provider, where they used to fall
+// through to the relative-path branch, get joined under baseDir, and produce a
+// nonexistent path — silently leaking the physical file on delete. Path
+// normalization (filepath.Clean) may also collapse "storage://" into
+// "storage:/", so both forms are accepted.
+const storageScheme = "storage:"
+
+// trimStorageScope strips a leading "storage://<backend-id>/" (or the cleaned
+// "storage:/<backend-id>/") scope wrapper and returns the inner provider path.
+// Paths without the wrapper are returned unchanged.
+func trimStorageScope(path string) string {
+	if !strings.HasPrefix(path, storageScheme) {
+		return path
+	}
+	rest := strings.TrimPrefix(path, storageScheme)
+	// Tolerate "storage://", "storage:/" and even a bare "storage:" prefix —
+	// filepath.Clean collapses "//" to "/", so cleaned paths arrive single-slashed.
+	rest = strings.TrimLeft(rest, "/")
+	// Skip the backend-id segment; the remainder is the provider path.
+	if i := strings.Index(rest, "/"); i >= 0 {
+		return rest[i+1:]
+	}
+	return ""
+}
+
 // normalizePathForBase keeps backward compatibility for legacy file paths:
+// - storage-backend scope: "storage://<backend-id>/local://tenant/.." → baseDir/tenant/..
 // - provider scheme: "local://tenant/.." → baseDir/tenant/..
 // - absolute path: "/data/files/tenant/.."
 // - path under base dir: "tenant/.."
 // - legacy relative with base prefix: "data/files/tenant/.."
 func (s *localFileService) normalizePathForBase(filePath string) string {
-	// Handle provider:// format: local://{relPath}
-	if strings.HasPrefix(filePath, localScheme) {
-		relPath := strings.TrimPrefix(filePath, localScheme)
+	// Strip a storage-backend scope wrapper first: some chains (KB deletion
+	// uses the process-wide default file service) hand scoped paths straight
+	// to this provider, and the scoped prefix is not a filesystem component.
+	filePath = trimStorageScope(strings.TrimSpace(filePath))
+
+	// Handle provider scheme: local://{relPath}. Also tolerate the cleaned
+	// "local:/" single-slash form for the same reason as trimStorageScope.
+	if strings.HasPrefix(filePath, "local:") {
+		relPath := strings.TrimLeft(strings.TrimPrefix(filePath, "local:"), "/")
 		return filepath.Join(s.baseDir, filepath.FromSlash(relPath))
 	}
 

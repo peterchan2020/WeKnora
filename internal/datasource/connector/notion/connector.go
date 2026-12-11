@@ -3,11 +3,13 @@ package notion
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
 	"time"
 
+	"github.com/Tencent/WeKnora/internal/datasource"
 	"github.com/Tencent/WeKnora/internal/logger"
 	"github.com/Tencent/WeKnora/internal/types"
 )
@@ -40,20 +42,44 @@ func (c *Connector) Validate(ctx context.Context, config *types.DataSourceConfig
 		return err
 	}
 
-	client := newClient(notionCfg.APIKey, extractBaseURL(config))
+	client, err := newClient(notionCfg.APIKey, extractBaseURL(config))
+	if err != nil {
+		return err
+	}
 	return client.Ping(ctx)
+}
+
+// ResolveResourceAncestors has nothing to do for Notion: ListResources already
+// returns the full tree with parent links, so any pre-existing selection is
+// already present and revealed by the picker without on-demand loading.
+func (c *Connector) ResolveResourceAncestors(
+	ctx context.Context, config *types.DataSourceConfig, resourceIDs []string,
+) ([]string, error) {
+	return []string{}, nil
 }
 
 // ListResources lists all accessible Notion pages and databases as selectable resources.
 // Returns all objects with parent-child relationships populated, allowing the frontend
 // to render a tree view. Root objects have empty ParentID.
-func (c *Connector) ListResources(ctx context.Context, config *types.DataSourceConfig) ([]types.Resource, error) {
+func (c *Connector) ListResources(
+	ctx context.Context, config *types.DataSourceConfig, parentID string,
+) ([]types.Resource, error) {
+	// Notion returns the full hierarchy (with parent_id populated) in a single
+	// call, so children are already delivered with the root listing. Lazy-load
+	// requests for a specific parent therefore have nothing extra to return.
+	if parentID != "" {
+		return []types.Resource{}, nil
+	}
+
 	notionCfg, err := parseNotionConfig(config)
 	if err != nil {
 		return nil, err
 	}
 
-	client := newClient(notionCfg.APIKey, extractBaseURL(config))
+	client, err := newClient(notionCfg.APIKey, extractBaseURL(config))
+	if err != nil {
+		return nil, err
+	}
 	pages, err := client.SearchPages(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("search notion pages: %w", err)
@@ -113,20 +139,30 @@ func (c *Connector) FetchAll(ctx context.Context, config *types.DataSourceConfig
 		return nil, err
 	}
 
-	client := newClient(notionCfg.APIKey, extractBaseURL(config))
+	client, err := newClient(notionCfg.APIKey, extractBaseURL(config))
+	if err != nil {
+		return nil, err
+	}
 	visited := c.excludedSetFromListResources(ctx, config, resourceIDs)
 	var allItems []types.FetchedItem
 
 	for _, resourceID := range resourceIDs {
 		page, err := client.GetPage(ctx, resourceID)
 		if err == nil {
-			allItems = append(allItems, c.fetchPage(ctx, client, page, visited)...)
+			pageItems, _, err := c.fetchPage(ctx, client, page, visited)
+			if err != nil {
+				return nil, err
+			}
+			allItems = append(allItems, pageItems...)
 			continue
 		}
 		// Not a page — treat as database/data_source.
 		// fetchDatabase handles both data_source IDs (from search) and
 		// database container IDs (from child_database blocks).
-		items := c.fetchDatabase(ctx, client, resourceID, visited)
+		items, _, err := c.fetchDatabase(ctx, client, resourceID, visited)
+		if err != nil {
+			return nil, err
+		}
 		if len(items) == 0 {
 			logger.Warnf(ctx, "[Notion] failed to fetch resource %s as page or database", resourceID)
 		}
@@ -149,7 +185,10 @@ func (c *Connector) FetchIncremental(ctx context.Context, config *types.DataSour
 		return nil, nil, fmt.Errorf("no resource IDs configured")
 	}
 
-	client := newClient(notionCfg.APIKey, extractBaseURL(config))
+	client, err := newClient(notionCfg.APIKey, extractBaseURL(config))
+	if err != nil {
+		return nil, nil, err
+	}
 
 	// Parse previous cursor
 	var prevCursor notionCursor
@@ -190,20 +229,35 @@ func (c *Connector) FetchIncremental(ctx context.Context, config *types.DataSour
 
 	// Subsequent syncs: discover all pages, diff against cursor, fetch only changes
 	logger.Infof(ctx, "[Notion] incremental sync, discovering pages")
-	pages, fetchVisited := c.discoverAllResources(ctx, client, resourceIDs)
+	pages, fetchVisited, err := c.discoverAllResources(ctx, client, resourceIDs)
+	if err != nil {
+		return nil, nil, err
+	}
 	logger.Infof(ctx, "[Notion] discovered %d pages", len(pages))
 
-	newEditTimes := make(map[string]time.Time)
-	pageByID := make(map[string]*notionPage, len(pages))
+	// Process databases before standalone pages so fetchDatabaseIncremental marks
+	// member records in fetchVisited before the loop reaches them, instead of
+	// depending on random map iteration order.
+	sort.SliceStable(pages, func(i, j int) bool {
+		return pages[i].isDatabase() && !pages[j].isDatabase()
+	})
+
+	newEditTimes := make(map[string]time.Time, len(pages))
 	for i := range pages {
 		newEditTimes[pages[i].ID] = pages[i].LastEditedTime
-		pageByID[pages[i].ID] = &pages[i]
 	}
 
 	var changedItems []types.FetchedItem
 	changedCount := 0
+	// queryTruncated records whether any query this round came back capped by a
+	// vendor limit. A capped query only reports a prefix of its records, so the
+	// deletion pass must be skipped for the whole round.
+	var queryTruncated bool
 
-	for pageID, newTime := range newEditTimes {
+	for i := range pages {
+		pg := &pages[i]
+		pageID := pg.ID
+		newTime := pg.LastEditedTime
 		prevTime, existed := prevCursor.PageEditTimes[pageID]
 		if existed && newTime.Equal(prevTime) {
 			continue
@@ -212,22 +266,28 @@ func (c *Connector) FetchIncremental(ctx context.Context, config *types.DataSour
 			continue
 		}
 		changedCount++
-		pg := pageByID[pageID]
-		if pg == nil {
-			continue
-		}
 		logger.Debugf(ctx, "[Notion] changed: %s (%s, %s)", pg.Title, pg.ID, pg.Object)
 		if pg.isDatabase() {
 			// Incremental database sync: query records, diff against cursor,
 			// only fetch blocks for records whose edit time actually changed.
-			items, recordEditTimes := c.fetchDatabaseIncremental(ctx, client, pg.ID, prevCursor.PageEditTimes, fetchVisited)
+			items, recordEditTimes, truncated, err := c.fetchDatabaseIncremental(
+				ctx, client, pg.ID, prevCursor.PageEditTimes, fetchVisited)
+			if err != nil {
+				return nil, nil, err
+			}
+			queryTruncated = queryTruncated || truncated
 			changedItems = append(changedItems, items...)
 			// Merge record-level edit times into the cursor
 			for rid, rt := range recordEditTimes {
 				newEditTimes[rid] = rt
 			}
 		} else {
-			changedItems = append(changedItems, c.fetchPage(ctx, client, pg, fetchVisited)...)
+			items, truncated, err := c.fetchPage(ctx, client, pg, fetchVisited)
+			if err != nil {
+				return nil, nil, err
+			}
+			queryTruncated = queryTruncated || truncated
+			changedItems = append(changedItems, items...)
 		}
 	}
 
@@ -236,21 +296,36 @@ func (c *Connector) FetchIncremental(ctx context.Context, config *types.DataSour
 	// are still visible but no longer reachable from any selected root (i.e. the
 	// user deselected their ancestor) live in fetchVisited as the "excluded" set
 	// returned by discoverAllResources, and must NOT be reported as deletions.
-	for pageID := range prevCursor.PageEditTimes {
-		if _, exists := newEditTimes[pageID]; exists {
-			continue
+	//
+	// A truncated query reports only a prefix of its records, so a record absent
+	// from it is not evidence of a source-side deletion. When any query this
+	// round hit a vendor limit, skip deletion detection entirely instead of
+	// deleting live documents (same direction as aborting incremental sync when
+	// resource discovery fails, #3682).
+	if queryTruncated {
+		logger.Warnf(ctx, "[Notion] skipping deletion detection: at least one query was truncated at the vendor limit")
+	} else {
+		for pageID := range prevCursor.PageEditTimes {
+			if _, exists := newEditTimes[pageID]; exists {
+				continue
+			}
+			if fetchVisited[pageID] {
+				continue
+			}
+			changedItems = append(changedItems, types.FetchedItem{
+				ExternalID: pageID,
+				IsDeleted:  true,
+				Metadata:   map[string]string{"channel": types.ChannelNotion},
+			})
 		}
-		if fetchVisited[pageID] {
-			continue
-		}
-		changedItems = append(changedItems, types.FetchedItem{
-			ExternalID: pageID,
-			IsDeleted:  true,
-			Metadata:   map[string]string{"channel": types.ChannelNotion},
-		})
 	}
 
-	logger.Infof(ctx, "[Notion] incremental: %d changed, %d total items", changedCount, len(changedItems))
+	if queryTruncated {
+		logger.Warnf(ctx, "[Notion] incremental: %d changed, %d total items, result set truncated by the vendor",
+			changedCount, len(changedItems))
+	} else {
+		logger.Infof(ctx, "[Notion] incremental: %d changed, %d total items", changedCount, len(changedItems))
+	}
 
 	return changedItems, buildCursor(newEditTimes), nil
 }
@@ -274,17 +349,22 @@ func buildCursor(editTimes map[string]time.Time) *types.SyncCursor {
 
 // fetchPage fetches a single page's content and attachments.
 // If page is nil, it will be fetched from the API.
-func (c *Connector) fetchPage(ctx context.Context, client *notionClient, page *notionPage, visited map[string]bool) []types.FetchedItem {
+// The second result reports whether any query issued for this page (including
+// child databases) was truncated at a vendor limit.
+// A page block fetch error aborts the round without acknowledging its edit time.
+func (c *Connector) fetchPage(
+	ctx context.Context, client *notionClient, page *notionPage, visited map[string]bool,
+) ([]types.FetchedItem, bool, error) {
 	if page == nil {
-		return nil
+		return nil, false, nil
 	}
 	if visited[page.ID] {
-		return nil
+		return nil, false, nil
 	}
 	visited[page.ID] = true
 
 	if page.InTrash {
-		return nil
+		return nil, false, nil
 	}
 
 	// Database records store content in properties, not blocks — delegate to
@@ -299,25 +379,39 @@ func (c *Connector) fetchPage(ctx context.Context, client *notionClient, page *n
 			dbTitle = dbInfo.Page.Title
 		}
 		propNames := extractPropertySchema(*page)
-		if item := c.buildRecordItem(ctx, client, *page, propNames, dbTitle); item != nil {
-			return []types.FetchedItem{*item}
+		item, err := c.buildRecordItem(ctx, client, *page, propNames, dbTitle)
+		if err != nil {
+			return nil, false, err
 		}
-		return nil
+		if item != nil {
+			return []types.FetchedItem{*item}, false, nil
+		}
+		return nil, false, nil
 	}
 
 	blocks, err := client.GetBlockChildrenAll(ctx, page.ID)
 	if err != nil {
-		logger.Warnf(ctx, "[Notion] failed to get blocks for page %s: %v", page.ID, err)
-		return nil
+		return nil, false, fmt.Errorf("get blocks for notion page %s: %w", page.ID, err)
 	}
 
-	resolveFileUploads(ctx, client, blocks)
+	if err := resolveFileUploads(ctx, client, blocks); err != nil {
+		return nil, false, fmt.Errorf("resolve file uploads for notion page %s: %w", page.ID, err)
+	}
 
 	markdown, attachmentList := BlocksToMarkdown(blocks)
+	// A successfully cleared page still exists. Keep its title as content so
+	// ingestion replaces stale text instead of silently acknowledging the edit.
+	if len(blocks) == 0 {
+		title := strings.TrimSpace(page.Title)
+		if title == "" {
+			title = defaultUntitledName
+		}
+		markdown = "# " + title + "\n"
+	}
 
 	var items []types.FetchedItem
 
-	// Only skip truly empty pages (no content at all)
+	// Do not replace unreadable blocks or attachment-only pages with a title.
 	if strings.TrimSpace(markdown) != "" {
 		fileName := page.Title + ".md"
 		if page.Title == "" {
@@ -348,8 +442,11 @@ func (c *Connector) fetchPage(ctx context.Context, client *notionClient, page *n
 		}
 		data, err := client.DownloadFile(ctx, att.URL)
 		if err != nil {
-			logger.Warnf(ctx, "[Notion] failed to download attachment %s: %v", att.FileName, err)
-			continue
+			// The page cannot be stored completely: acknowledging its edit time
+			// here would drop the attachment until a full re-sync. Abort the
+			// round like a block fetch failure so the page is retried.
+			return nil, false, fmt.Errorf("%w: download attachment %s for notion page %s: %w",
+				datasource.ErrFetchFailed, att.FileName, page.ID, err)
 		}
 		items = append(items, types.FetchedItem{
 			ExternalID:       fmt.Sprintf("%s:%s", page.ID, att.FileName),
@@ -365,6 +462,7 @@ func (c *Connector) fetchPage(ctx context.Context, client *notionClient, page *n
 		})
 	}
 
+	truncated := false
 	for _, block := range blocks {
 		switch block.Type {
 		case "child_page":
@@ -373,30 +471,46 @@ func (c *Connector) fetchPage(ctx context.Context, client *notionClient, page *n
 				logger.Warnf(ctx, "[Notion] failed to get child page %s: %v", block.ID, err)
 				continue
 			}
-			items = append(items, c.fetchPage(ctx, client, childPage, visited)...)
+			childItems, childTruncated, err := c.fetchPage(ctx, client, childPage, visited)
+			if err != nil {
+				return nil, truncated || childTruncated, err
+			}
+			truncated = truncated || childTruncated
+			items = append(items, childItems...)
 		case "child_database":
-			items = append(items, c.fetchDatabase(ctx, client, block.ID, visited)...)
+			dbItems, dbTruncated, err := c.fetchDatabase(ctx, client, block.ID, visited)
+			if err != nil {
+				return nil, truncated || dbTruncated, err
+			}
+			truncated = truncated || dbTruncated
+			items = append(items, dbItems...)
 		}
 	}
 
-	return items
+	return items, truncated, nil
 }
 
 // fetchDatabase syncs each database record as an individual knowledge item (full sync).
 // Accepts either a data_source_id (from search) or database_id (from child_database blocks).
-func (c *Connector) fetchDatabase(ctx context.Context, client *notionClient, id string, visited map[string]bool) []types.FetchedItem {
+// The second result reports whether the record query was truncated at a vendor limit.
+func (c *Connector) fetchDatabase(
+	ctx context.Context, client *notionClient, id string, visited map[string]bool,
+) ([]types.FetchedItem, bool, error) {
 	if visited[id] {
-		return nil
+		return nil, false, nil
 	}
 	visited[id] = true
 
-	records, dbTitle, queryID, err := c.queryDatabaseRecords(ctx, client, id)
-	if err != nil || len(records) == 0 {
-		return nil
+	records, dbTitle, queryID, truncated, err := c.queryDatabaseRecords(ctx, client, id)
+	if err != nil {
+		return nil, false, nil
+	}
+	if len(records) == 0 {
+		return nil, truncated, nil
 	}
 	if queryID != "" && queryID != id {
 		if visited[queryID] {
-			return nil
+			return nil, truncated, nil
 		}
 		visited[queryID] = true
 	}
@@ -405,28 +519,39 @@ func (c *Connector) fetchDatabase(ctx context.Context, client *notionClient, id 
 		visited[record.ID] = true // Mark records as visited to avoid duplicate fetchPage calls
 	}
 
-	item := c.buildDatabaseItem(ctx, client, id, dbTitle, records)
-	if item != nil {
-		return []types.FetchedItem{*item}
+	if truncated {
+		logger.Warnf(ctx, "[Notion] database %s full sync used a truncated record set (%d records): "+
+			"records past the vendor query limit are missing from this run", id, len(records))
 	}
-	return nil
+
+	item, err := c.buildDatabaseItem(ctx, client, id, dbTitle, records)
+	if err != nil {
+		return nil, truncated, err
+	}
+	if item != nil {
+		return []types.FetchedItem{*item}, truncated, nil
+	}
+	return nil, truncated, nil
 }
 
 // fetchDatabaseIncremental syncs only changed records by comparing edit times against cursor.
-// Returns fetched items and a map of record_id → edit_time for cursor update.
-func (c *Connector) fetchDatabaseIncremental(ctx context.Context, client *notionClient, id string, prevEditTimes map[string]time.Time, visited map[string]bool) ([]types.FetchedItem, map[string]time.Time) {
+// Returns fetched items, a map of record_id → edit_time for cursor update, and whether the
+// record query was truncated at a vendor limit (in which case absence proves nothing).
+func (c *Connector) fetchDatabaseIncremental(
+	ctx context.Context, client *notionClient, id string, prevEditTimes map[string]time.Time, visited map[string]bool,
+) ([]types.FetchedItem, map[string]time.Time, bool, error) {
 	if visited[id] {
-		return nil, nil
+		return nil, nil, false, nil
 	}
 	visited[id] = true
 
-	records, dbTitle, queryID, err := c.queryDatabaseRecords(ctx, client, id)
+	records, dbTitle, queryID, truncated, err := c.queryDatabaseRecords(ctx, client, id)
 	if err != nil {
-		return nil, nil
+		return nil, nil, false, nil
 	}
 	if queryID != "" && queryID != id {
 		if visited[queryID] {
-			return nil, nil
+			return nil, nil, truncated, nil
 		}
 		visited[queryID] = true
 	}
@@ -448,26 +573,44 @@ func (c *Connector) fetchDatabaseIncremental(ctx context.Context, client *notion
 		}
 	}
 
-	logger.Infof(ctx, "[Notion] database %s incremental: %d changed out of %d records", id, changedCount, len(records))
+	if truncated {
+		logger.Warnf(ctx, "[Notion] database %s incremental: %d changed out of %d records "+
+			"(truncated at the vendor query limit: result set incomplete)", id, changedCount, len(records))
+	} else {
+		logger.Infof(ctx, "[Notion] database %s incremental: %d changed out of %d records",
+			id, changedCount, len(records))
+	}
 
 	// Rebuild the entire database table if any record changed, or if we don't have previous times (first sync)
 	if changedCount > 0 || len(prevEditTimes) == 0 {
-		item := c.buildDatabaseItem(ctx, client, id, dbTitle, records)
+		item, err := c.buildDatabaseItem(ctx, client, id, dbTitle, records)
+		if err != nil {
+			return nil, nil, truncated, err
+		}
 		if item != nil {
-			return []types.FetchedItem{*item}, recordEditTimes
+			return []types.FetchedItem{*item}, recordEditTimes, truncated, nil
 		}
 	}
 
-	return nil, recordEditTimes
+	return nil, recordEditTimes, truncated, nil
 }
 
 // queryDatabaseRecords resolves the database ID and queries all records.
-// Returns the records, the database title, and the canonical data_source_id used for the query.
-func (c *Connector) queryDatabaseRecords(ctx context.Context, client *notionClient, id string) ([]notionPage, string, string, error) {
+// Records are read through created_time windows, so a data source holding more
+// rows than one vendor query can return is still read in full.
+// Returns the records, the database title, the canonical data_source_id used for the
+// query, whether the result set is incomplete, and an error. An incomplete result
+// still returns the rows fetched so far, with truncated set and a nil error, because
+// the partial data remains usable as long as callers do not read absence as deletion.
+// Truncation is only reported when windowed reading cannot complete (see
+// notionClient.queryDataSourceAll).
+func (c *Connector) queryDatabaseRecords(
+	ctx context.Context, client *notionClient, id string,
+) ([]notionPage, string, string, bool, error) {
 	dbInfo, err := getDatabaseOrDataSourceInfo(ctx, client, id)
 	if err != nil {
 		logger.Warnf(ctx, "[Notion] failed to get database/data_source info %s: %v", id, err)
-		return nil, "", "", err
+		return nil, "", "", false, err
 	}
 
 	queryID := dbInfo.DataSourceID
@@ -475,18 +618,26 @@ func (c *Connector) queryDatabaseRecords(ctx context.Context, client *notionClie
 		queryID = id
 	}
 	records, err := client.QueryDatabaseAll(ctx, queryID)
-	if err != nil {
+	truncated := errors.Is(err, errQueryResultTruncated)
+	if err != nil && !truncated {
 		logger.Warnf(ctx, "[Notion] failed to query database %s: %v", id, err)
-		return nil, "", "", err
+		return nil, "", "", false, err
 	}
 
-	logger.Infof(ctx, "[Notion] database %s (%s): %d records", id, dbInfo.Page.Title, len(records))
-	return records, dbInfo.Page.Title, queryID, nil
+	if truncated {
+		logger.Warnf(ctx, "[Notion] database %s (%s): %d records, the vendor query limit was hit and the "+
+			"created_time window could not advance: result set incomplete", id, dbInfo.Page.Title, len(records))
+	} else {
+		logger.Infof(ctx, "[Notion] database %s (%s): %d records", id, dbInfo.Page.Title, len(records))
+	}
+	return records, dbInfo.Page.Title, queryID, truncated, nil
 }
 
 // buildRecordItem converts a single database record into a FetchedItem
 // with properties as header and block content as body.
-func (c *Connector) buildRecordItem(ctx context.Context, client *notionClient, record notionPage, propNames []string, dbTitle string) *types.FetchedItem {
+func (c *Connector) buildRecordItem(
+	ctx context.Context, client *notionClient, record notionPage, propNames []string, dbTitle string,
+) (*types.FetchedItem, error) {
 	var content strings.Builder
 	title := record.Title
 	if title == "" {
@@ -507,12 +658,22 @@ func (c *Connector) buildRecordItem(ctx context.Context, client *notionClient, r
 		}
 	}
 
-	// Database records may contain page-style block content beyond their properties
+	// Database records may contain page-style block content beyond their properties.
+	// Propagate non-404 block errors so transient failures do not overwrite an
+	// indexed record with empty body content while acknowledging its edit time.
 	blocks, err := client.GetBlockChildrenAll(ctx, record.ID)
 	if err != nil {
+		if !errors.Is(err, datasource.ErrResourceNotFound) {
+			return nil, fmt.Errorf("get blocks for notion record %s: %w", record.ID, err)
+		}
 		logger.Warnf(ctx, "[Notion] failed to get blocks for record %s: %v", record.ID, err)
 	} else if len(blocks) > 0 {
-		resolveFileUploads(ctx, client, blocks)
+		// Database records are ingested through their properties: their block
+		// files are not downloaded as attachments, so resolution here stays
+		// best-effort.
+		if err := resolveFileUploads(ctx, client, blocks); err != nil {
+			logger.Warnf(ctx, "[Notion] failed to resolve file uploads for record %s: %v", record.ID, err)
+		}
 		markdown, _ := BlocksToMarkdown(blocks)
 		if strings.TrimSpace(markdown) != "" {
 			content.WriteString("\n" + markdown)
@@ -521,7 +682,7 @@ func (c *Connector) buildRecordItem(ctx context.Context, client *notionClient, r
 
 	bodyStr := strings.TrimSpace(content.String())
 	if bodyStr == "" {
-		return nil
+		return nil, nil
 	}
 
 	return &types.FetchedItem{
@@ -537,13 +698,15 @@ func (c *Connector) buildRecordItem(ctx context.Context, client *notionClient, r
 			"object_type": objectTypePage,
 			"database":    dbTitle,
 		},
-	}
+	}, nil
 }
 
 // buildDatabaseItem converts a database into a single Markdown table document.
-func (c *Connector) buildDatabaseItem(ctx context.Context, client *notionClient, id string, dbTitle string, records []notionPage) *types.FetchedItem {
+func (c *Connector) buildDatabaseItem(
+	ctx context.Context, client *notionClient, id string, dbTitle string, records []notionPage,
+) (*types.FetchedItem, error) {
 	if len(records) == 0 {
-		return nil
+		return nil, nil
 	}
 
 	propNames := extractPropertySchema(records[0])
@@ -597,10 +760,19 @@ func (c *Connector) buildDatabaseItem(ctx context.Context, client *notionClient,
 		}
 		content.WriteString("|\n")
 
-		// Fetch blocks for the record, in case it has page content
+		// Fetch blocks for the record, in case it has page content.
+		// Propagate non-404 block errors instead of silently omitting the record
+		// body and acknowledging its edit time in the cursor.
 		blocks, err := client.GetBlockChildrenAll(ctx, record.ID)
-		if err == nil && len(blocks) > 0 {
-			resolveFileUploads(ctx, client, blocks)
+		if err != nil {
+			if !errors.Is(err, datasource.ErrResourceNotFound) {
+				return nil, fmt.Errorf("get blocks for notion record %s in database %s: %w", record.ID, id, err)
+			}
+			logger.Warnf(ctx, "[Notion] failed to get blocks for record %s: %v", record.ID, err)
+		} else if len(blocks) > 0 {
+			if resolveErr := resolveFileUploads(ctx, client, blocks); resolveErr != nil {
+				logger.Warnf(ctx, "[Notion] failed to resolve file uploads for record %s: %v", record.ID, resolveErr)
+			}
 			markdown, _ := BlocksToMarkdown(blocks)
 			if strings.TrimSpace(markdown) != "" {
 				extraContent.WriteString("\n## " + recordTitle + " 内容\n\n" + markdown + "\n")
@@ -614,7 +786,7 @@ func (c *Connector) buildDatabaseItem(ctx context.Context, client *notionClient,
 
 	bodyStr := strings.TrimSpace(content.String())
 	if bodyStr == "" {
-		return nil
+		return nil, nil
 	}
 
 	updatedAt := time.Now()
@@ -634,7 +806,7 @@ func (c *Connector) buildDatabaseItem(ctx context.Context, client *notionClient,
 			"channel":     types.ChannelNotion,
 			"object_type": objectTypeDatabase,
 		},
-	}
+	}, nil
 }
 
 // discoverAllResources uses the Search API to find all pages and data_sources,
@@ -642,11 +814,12 @@ func (c *Connector) buildDatabaseItem(ctx context.Context, client *notionClient,
 // Returns the included pages plus the excluded set (visible pages NOT under any
 // selected root) so callers can seed `visited` for child-block recursion without
 // a second SearchPages round-trip.
-func (c *Connector) discoverAllResources(ctx context.Context, client *notionClient, resourceIDs []string) (included []notionPage, excluded map[string]bool) {
+func (c *Connector) discoverAllResources(
+	ctx context.Context, client *notionClient, resourceIDs []string,
+) (included []notionPage, excluded map[string]bool, err error) {
 	allPages, err := client.SearchPages(ctx)
 	if err != nil {
-		logger.Warnf(ctx, "[Notion] failed to search pages for discovery: %v", err)
-		return nil, nil
+		return nil, nil, fmt.Errorf("discover notion resources: %w", err)
 	}
 
 	// data_source objects use database_parent for workspace hierarchy.
@@ -698,7 +871,7 @@ func (c *Connector) discoverAllResources(ctx context.Context, client *notionClie
 			excluded[id] = true
 		}
 	}
-	return included, excluded
+	return included, excluded, nil
 }
 
 // --- File upload resolution ---
@@ -706,7 +879,9 @@ func (c *Connector) discoverAllResources(ctx context.Context, client *notionClie
 // resolveFileUploads walks the block tree and resolves file_upload type files
 // by re-fetching the block to get a temporary download URL.
 // This mutates blocks in place, replacing file_upload RawContent with resolved URLs.
-func resolveFileUploads(ctx context.Context, client *notionClient, blocks []notionBlock) {
+// A resolution failure is returned: an unresolved file_upload leaves the file URL
+// empty, which silently drops the file the same way a failed download does.
+func resolveFileUploads(ctx context.Context, client *notionClient, blocks []notionBlock) error {
 	for i := range blocks {
 		if isFileBlock(blocks[i].Type) && blocks[i].RawContent != nil {
 			var file notionFile
@@ -714,16 +889,19 @@ func resolveFileUploads(ctx context.Context, client *notionClient, blocks []noti
 			if file.GetFileUploadID() != "" {
 				resolved, err := client.ResolveBlock(ctx, blocks[i].ID)
 				if err != nil {
-					logger.Warnf(ctx, "[Notion] failed to resolve file_upload in block %s: %v", blocks[i].ID, err)
-					continue
+					return fmt.Errorf("%w: resolve file upload in block %s: %w",
+						datasource.ErrFetchFailed, blocks[i].ID, err)
 				}
 				blocks[i].RawContent = resolved.RawContent
 			}
 		}
 		if len(blocks[i].Children) > 0 {
-			resolveFileUploads(ctx, client, blocks[i].Children)
+			if err := resolveFileUploads(ctx, client, blocks[i].Children); err != nil {
+				return err
+			}
 		}
 	}
+	return nil
 }
 
 func isFileBlock(blockType string) bool {
@@ -903,7 +1081,7 @@ func computeExcludedSet(visibleIDs []string, parentOf map[string]string, selecte
 // and computes the deselected set. Used by FetchAll where no other code path
 // already has the page list in hand.
 func (c *Connector) excludedSetFromListResources(ctx context.Context, config *types.DataSourceConfig, selectedIDs []string) map[string]bool {
-	visible, err := c.ListResources(ctx, config)
+	visible, err := c.ListResources(ctx, config, "")
 	if err != nil {
 		logger.Warnf(ctx, "[Notion] failed to list visible resources for exclusion: %v", err)
 		return map[string]bool{}

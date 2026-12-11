@@ -26,11 +26,12 @@ func (f *fakeStatusSvc) GetKnowledgeBase(_ context.Context, id string) (*sdk.Kno
 
 func TestRunStatus_ShallowFields(t *testing.T) {
 	svc := &fakeStatusSvc{kb: &sdk.KnowledgeBase{
-		ID:              "kb_x",
-		KnowledgeCount:  42,
-		ChunkCount:      100,
-		IsProcessing:    true,
-		ProcessingCount: 3,
+		ID:               "kb_x",
+		KnowledgeCount:   42,
+		ChunkCount:       100,
+		IsProcessing:     true,
+		ProcessingCount:  3,
+		EmbeddingModelID: "emb_1",
 	}}
 	res, err := runStatus(context.Background(), svc, "kb_x")
 	if err != nil {
@@ -41,6 +42,22 @@ func TestRunStatus_ShallowFields(t *testing.T) {
 	}
 	if res.KnowledgeCount != 42 || res.ChunkCount != 100 || res.ProcessingCount != 3 || !res.IsProcessing {
 		t.Errorf("got %+v", res)
+	}
+	if !res.RetrievalReady {
+		t.Error("RetrievalReady=false, want true when an embedding model is bound")
+	}
+}
+
+// A KB with no embedding model can never retrieve — the health probe must say
+// so (retrieval_ready=false), not report a silent all-green status.
+func TestRunStatus_RetrievalNotReadyWithoutEmbeddingModel(t *testing.T) {
+	svc := &fakeStatusSvc{kb: &sdk.KnowledgeBase{ID: "kb_x", KnowledgeCount: 1}}
+	res, err := runStatus(context.Background(), svc, "kb_x")
+	if err != nil {
+		t.Fatalf("runStatus: %v", err)
+	}
+	if res.RetrievalReady {
+		t.Error("RetrievalReady=true, want false when no embedding model is bound")
 	}
 }
 
@@ -65,16 +82,20 @@ func TestEmitStatus_JSON(t *testing.T) {
 	if err := emitStatus(res, fopts, &buf); err != nil {
 		t.Fatalf("emitStatus: %v", err)
 	}
-	var got StatusResult
-	if err := json.Unmarshal(buf.Bytes(), &got); err != nil {
+	var env struct {
+		OK   bool         `json:"ok"`
+		Data StatusResult `json:"data"`
+	}
+	if err := json.Unmarshal(buf.Bytes(), &env); err != nil {
 		t.Fatalf("not JSON: %v\n%s", err, buf.String())
 	}
+	got := env.Data
 	if got.ID != "kb_x" || got.KnowledgeCount != 5 {
 		t.Errorf("got %+v", got)
 	}
 }
 
-func TestEmitStatus_TextHuman(t *testing.T) {
+func TestEmitStatus_Text(t *testing.T) {
 	var buf bytes.Buffer
 	res := &StatusResult{ID: "kb_x", Reachable: true, KnowledgeCount: 5, ChunkCount: 20, IsProcessing: true, ProcessingCount: 1}
 	fopts := &cmdutil.FormatOptions{Mode: cmdutil.FormatText}
@@ -84,6 +105,24 @@ func TestEmitStatus_TextHuman(t *testing.T) {
 	for _, want := range []string{"kb_x", "5", "20", "true"} {
 		if !strings.Contains(buf.String(), want) {
 			t.Errorf("output missing %q:\n%s", want, buf.String())
+		}
+	}
+}
+
+func TestChunkCountDiagnostics(t *testing.T) {
+	for _, tc := range []struct {
+		kind  string
+		count int64
+		want  string
+	}{
+		{"document", 0, "not reported"}, {"faq", 0, "0"}, {"document", 5, "5"},
+	} {
+		var out bytes.Buffer
+		if err := writeChunkCount(&out, tc.kind, tc.count); err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(out.String(), tc.want) {
+			t.Errorf("%s: got %q, want %q", tc.kind, out.String(), tc.want)
 		}
 	}
 }

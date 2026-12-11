@@ -67,17 +67,24 @@ type ScoreComparable interface {
 // K: the type of key used for deduplication
 func DeduplicateWithScore[T ScoreComparable, K comparable](keyFunc func(T) K, items ...T) []T {
 	seen := make(map[K]T)
+	order := make([]K, 0, len(items))
 	for _, item := range items {
 		key := keyFunc(item)
 		if existing, exists := seen[key]; !exists {
 			seen[key] = item
+			order = append(order, key)
 		} else if item.GetScore() > existing.GetScore() {
 			seen[key] = item
 		}
 	}
-	result := slices.Collect(maps.Values(seen))
-	// Sort by score descending
-	slices.SortFunc(result, func(a, b T) int {
+	// Collect in first-appearance order: ranging over the map would make
+	// the order random, and ties would come out differently on every run.
+	var result []T
+	for _, key := range order {
+		result = append(result, seen[key])
+	}
+	// Sort by score descending, keeping first-appearance order for ties.
+	slices.SortStableFunc(result, func(a, b T) int {
 		scoreA := a.GetScore()
 		scoreB := b.GetScore()
 		if scoreA > scoreB {
@@ -96,6 +103,10 @@ func DeduplicateWithScore[T ScoreComparable, K comparable](keyFunc func(T) K, it
 // {"key": "value"}
 // ```
 // or regular JSON responses directly.
+// jsonCodeFenceRE extracts a JSON payload wrapped in a Markdown code fence.
+// Compiled once: ParseLLMJsonResponse runs on the graph-extraction path.
+var jsonCodeFenceRE = regexp.MustCompile("```(?:json)?\\s*([\\s\\S]*?)```")
+
 func ParseLLMJsonResponse(content string, target interface{}) error {
 	// First, try to parse directly as JSON
 	err := json.Unmarshal([]byte(content), target)
@@ -104,16 +115,81 @@ func ParseLLMJsonResponse(content string, target interface{}) error {
 	}
 
 	// If direct parsing fails, try to extract JSON from code blocks
-	re := regexp.MustCompile("```(?:json)?\\s*([\\s\\S]*?)```")
-	matches := re.FindStringSubmatch(content)
+	matches := jsonCodeFenceRE.FindStringSubmatch(content)
 	if len(matches) >= 2 {
 		// Extract the JSON content within the code block
 		jsonContent := strings.TrimSpace(matches[1])
-		return json.Unmarshal([]byte(jsonContent), target)
+		if fenceErr := json.Unmarshal([]byte(jsonContent), target); fenceErr == nil {
+			return nil
+		}
 	}
 
-	// If no code block found, return the original error
+	// Last resort: models often wrap the payload in prose ("Sure, here is
+	// the JSON: {...}"). Scan for a balanced object/array so trailing
+	// commentary — including bracket-like text such as "[1]" — cannot
+	// truncate the payload.
+	if extracted := ExtractBalancedJSON(content); extracted != "" {
+		if scanErr := json.Unmarshal([]byte(extracted), target); scanErr == nil {
+			return nil
+		}
+	}
+
+	// Report the direct-parse failure, which is the most descriptive one.
 	return err
+}
+
+// ExtractBalancedJSON returns the first balanced JSON object or array embedded
+// in s, or an empty string when there is none. Whichever bracket type opens
+// first wins, and quoted strings are skipped so braces inside string literals
+// do not unbalance the scan. The result is not validated as JSON; callers must
+// still unmarshal it.
+func ExtractBalancedJSON(s string) string {
+	objStart := strings.IndexByte(s, '{')
+	arrStart := strings.IndexByte(s, '[')
+	var open, closeCh byte
+	var start int
+	switch {
+	case objStart < 0 && arrStart < 0:
+		return ""
+	case objStart < 0:
+		open, closeCh, start = '[', ']', arrStart
+	case arrStart < 0:
+		open, closeCh, start = '{', '}', objStart
+	case objStart < arrStart:
+		open, closeCh, start = '{', '}', objStart
+	default:
+		open, closeCh, start = '[', ']', arrStart
+	}
+
+	depth := 0
+	inString := false
+	escaped := false
+	for i := start; i < len(s); i++ {
+		c := s[i]
+		if inString {
+			switch {
+			case escaped:
+				escaped = false
+			case c == '\\':
+				escaped = true
+			case c == '"':
+				inString = false
+			}
+			continue
+		}
+		switch c {
+		case '"':
+			inString = true
+		case open:
+			depth++
+		case closeCh:
+			depth--
+			if depth == 0 {
+				return strings.TrimSpace(s[start : i+1])
+			}
+		}
+	}
+	return ""
 }
 
 // CleanInvalidUTF8 移除字符串中的非法 UTF-8 字符和 \x00
@@ -221,4 +297,22 @@ func truncatePipelineValue(content string) string {
 
 func TruncateForLog(content string) string {
 	return truncatePipelineValue(content)
+}
+
+// TruncateUTF8Bytes shortens s to at most maxBytes bytes without splitting a
+// multi-byte rune. Plain string slicing cuts UTF-8 in the middle of a rune,
+// which leaves invalid text in error messages that are persisted or returned
+// to API clients. maxBytes <= 0 returns an empty string.
+func TruncateUTF8Bytes(s string, maxBytes int) string {
+	if maxBytes <= 0 {
+		return ""
+	}
+	if len(s) <= maxBytes {
+		return s
+	}
+	end := maxBytes
+	for end > 0 && !utf8.RuneStart(s[end]) {
+		end--
+	}
+	return s[:end]
 }

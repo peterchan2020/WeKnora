@@ -79,12 +79,12 @@ func envStoreReadonlyError() gin.H {
 
 // CreateStore godoc
 // @Summary      Create vector store
-// @Description  Create a new vector store configuration for the current tenant
+// @Description  Create a new vector store configuration for the current workspace
 // @Tags         VectorStore
 // @Accept       json
 // @Produce      json
 // @Param        request  body      CreateStoreRequest       true  "Vector store configuration"
-// @Success      201      {object}  map[string]interface{}   "Created vector store"
+// @Success      201      {object}  handler.DataResponse{data=types.VectorStoreResponse}   "Created vector store"
 // @Failure      400      {object}  errors.AppError          "Invalid request or validation error"
 // @Failure      401      {object}  map[string]interface{}   "Unauthorized"
 // @Failure      409      {object}  errors.AppError          "Duplicate endpoint and index"
@@ -96,7 +96,7 @@ func (h *VectorStoreHandler) CreateStore(c *gin.Context) {
 
 	tenantID := h.getTenantID(c)
 	if tenantID == 0 {
-		c.JSON(http.StatusUnauthorized, gin.H{"success": false, "error": "unauthorized: tenant context missing"})
+		c.JSON(http.StatusUnauthorized, gin.H{"success": false, "error": "unauthorized: workspace context missing"})
 		return
 	}
 
@@ -129,10 +129,10 @@ func (h *VectorStoreHandler) CreateStore(c *gin.Context) {
 
 // ListStores godoc
 // @Summary      List vector stores
-// @Description  List all vector stores for the current tenant, including environment-configured and user-created stores
+// @Description  List all vector stores for the current workspace, including environment-configured and user-created stores
 // @Tags         VectorStore
 // @Produce      json
-// @Success      200  {object}  map[string]interface{}   "List of vector stores (env + DB)"
+// @Success 200 {object} handler.DataResponse{data=[]types.VectorStoreResponse}   "List of vector stores (env + DB)"
 // @Failure      401  {object}  map[string]interface{}   "Unauthorized"
 // @Security     Bearer
 // @Security     ApiKeyAuth
@@ -142,7 +142,7 @@ func (h *VectorStoreHandler) ListStores(c *gin.Context) {
 
 	tenantID := h.getTenantID(c)
 	if tenantID == 0 {
-		c.JSON(http.StatusUnauthorized, gin.H{"success": false, "error": "unauthorized: tenant context missing"})
+		c.JSON(http.StatusUnauthorized, gin.H{"success": false, "error": "unauthorized: workspace context missing"})
 		return
 	}
 
@@ -178,7 +178,7 @@ func (h *VectorStoreHandler) ListStores(c *gin.Context) {
 // @Tags         VectorStore
 // @Produce      json
 // @Param        id   path      string  true  "Vector store ID"
-// @Success      200  {object}  map[string]interface{}   "Vector store details"
+// @Success      200  {object}  handler.DataResponse{data=types.VectorStoreResponse}   "Vector store details"
 // @Failure      401  {object}  map[string]interface{}   "Unauthorized"
 // @Failure      404  {object}  map[string]interface{}   "Vector store not found"
 // @Security     Bearer
@@ -189,7 +189,7 @@ func (h *VectorStoreHandler) GetStore(c *gin.Context) {
 
 	tenantID := h.getTenantID(c)
 	if tenantID == 0 {
-		c.JSON(http.StatusUnauthorized, gin.H{"success": false, "error": "unauthorized: tenant context missing"})
+		c.JSON(http.StatusUnauthorized, gin.H{"success": false, "error": "unauthorized: workspace context missing"})
 		return
 	}
 
@@ -242,7 +242,7 @@ func (h *VectorStoreHandler) UpdateStore(c *gin.Context) {
 
 	tenantID := h.getTenantID(c)
 	if tenantID == 0 {
-		c.JSON(http.StatusUnauthorized, gin.H{"success": false, "error": "unauthorized: tenant context missing"})
+		c.JSON(http.StatusUnauthorized, gin.H{"success": false, "error": "unauthorized: workspace context missing"})
 		return
 	}
 
@@ -299,7 +299,7 @@ func (h *VectorStoreHandler) UpdateStore(c *gin.Context) {
 // @Tags         VectorStore
 // @Produce      json
 // @Param        id   path      string  true  "Vector store ID"
-// @Success      200  {object}  map[string]interface{}   "Deletion success"
+// @Success      200  {object}  handler.SuccessResponse   "Deletion success"
 // @Failure      400  {object}  map[string]interface{}   "Env store cannot be deleted"
 // @Failure      401  {object}  map[string]interface{}   "Unauthorized"
 // @Failure      404  {object}  map[string]interface{}   "Vector store not found"
@@ -311,7 +311,7 @@ func (h *VectorStoreHandler) DeleteStore(c *gin.Context) {
 
 	tenantID := h.getTenantID(c)
 	if tenantID == 0 {
-		c.JSON(http.StatusUnauthorized, gin.H{"success": false, "error": "unauthorized: tenant context missing"})
+		c.JSON(http.StatusUnauthorized, gin.H{"success": false, "error": "unauthorized: workspace context missing"})
 		return
 	}
 
@@ -343,7 +343,7 @@ func (h *VectorStoreHandler) DeleteStore(c *gin.Context) {
 // @Description  Return supported engine types with connection and index field schemas for UI form generation
 // @Tags         VectorStore
 // @Produce      json
-// @Success      200  {object}  map[string]interface{}   "List of engine types with config schemas"
+// @Success 200 {object} handler.DataResponse{data=[]types.VectorStoreTypeInfo}
 // @Router       /vector-stores/types [get]
 func (h *VectorStoreHandler) ListStoreTypes(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{
@@ -358,7 +358,7 @@ func (h *VectorStoreHandler) ListStoreTypes(c *gin.Context) {
 // @Tags         VectorStore
 // @Produce      json
 // @Param        id   path      string  true  "Vector store ID"
-// @Success      200  {object}  map[string]interface{}   "Connection test result (success, version)"
+// @Success      200  {object}  handler.TestStoreByIDResponse   "Connection test result (success, version)"
 // @Failure      401  {object}  map[string]interface{}   "Unauthorized"
 // @Failure      404  {object}  map[string]interface{}   "Vector store not found"
 // @Security     Bearer
@@ -369,7 +369,7 @@ func (h *VectorStoreHandler) TestStoreByID(c *gin.Context) {
 
 	tenantID := h.getTenantID(c)
 	if tenantID == 0 {
-		c.JSON(http.StatusUnauthorized, gin.H{"success": false, "error": "unauthorized: tenant context missing"})
+		c.JSON(http.StatusUnauthorized, gin.H{"success": false, "error": "unauthorized: workspace context missing"})
 		return
 	}
 
@@ -423,7 +423,7 @@ func (h *VectorStoreHandler) TestStoreByID(c *gin.Context) {
 // @Accept       json
 // @Produce      json
 // @Param        request  body      TestStoreRequest         true  "Engine type and connection config"
-// @Success      200      {object}  map[string]interface{}   "Connection test result (success, version)"
+// @Success      200      {object}  handler.TestStoreRawResponse   "Connection test result (success, version)"
 // @Failure      400      {object}  errors.AppError          "Invalid request"
 // @Failure      401      {object}  map[string]interface{}   "Unauthorized"
 // @Security     Bearer
@@ -434,7 +434,7 @@ func (h *VectorStoreHandler) TestStoreRaw(c *gin.Context) {
 
 	tenantID := h.getTenantID(c)
 	if tenantID == 0 {
-		c.JSON(http.StatusUnauthorized, gin.H{"success": false, "error": "unauthorized: tenant context missing"})
+		c.JSON(http.StatusUnauthorized, gin.H{"success": false, "error": "unauthorized: workspace context missing"})
 		return
 	}
 
@@ -444,7 +444,10 @@ func (h *VectorStoreHandler) TestStoreRaw(c *gin.Context) {
 		return
 	}
 
-	version, err := h.service.TestConnection(ctx, req.EngineType, req.ConnectionConfig)
+	// Raw user input: TestRawConnection applies the engine-type allowlist,
+	// required-field, and SSRF checks before any dial (unlike TestStoreByID,
+	// which probes trusted stored/env configs).
+	version, err := h.service.TestRawConnection(ctx, req.EngineType, req.ConnectionConfig)
 	if err != nil {
 		logger.Warnf(ctx, "Vector store connection test failed: %v", err)
 		c.JSON(http.StatusOK, gin.H{"success": false, "error": err.Error()})

@@ -6,19 +6,23 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
+	"net/url"
+	"os"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/Tencent/WeKnora/internal/logger"
 	"github.com/Tencent/WeKnora/internal/types"
+	secutils "github.com/Tencent/WeKnora/internal/utils"
 )
 
 const (
 	PathRead        = "/read"
 	PathListEngines = "/list-engines"
+
+	reconnectProbeTimeout = 5 * time.Second
 )
 
 // --- JSON DTOs ---
@@ -52,6 +56,7 @@ type httpReadResponse struct {
 	ImageDirPath    string            `json:"image_dir_path,omitempty"`
 	Metadata        map[string]string `json:"metadata,omitempty"`
 	Error           string            `json:"error,omitempty"`
+	SourceBlocks    []wireSourceBlock `json:"source_blocks,omitempty"`
 }
 
 // HTTPDocumentReader implements DocumentReader over HTTP/JSON.
@@ -61,20 +66,70 @@ type HTTPDocumentReader struct {
 	client  *http.Client
 }
 
+// RedactDocReaderAddr strips credentials, path, query, and fragment from a
+// DocReader address so responses, audit entries, and logs only expose scheme
+// and host:port (or bare host:port for gRPC).
+func RedactDocReaderAddr(addr string) string {
+	addr = strings.TrimSpace(addr)
+	if addr == "" {
+		return ""
+	}
+	if strings.Contains(addr, "://") {
+		if u, err := url.Parse(addr); err == nil && u.Host != "" {
+			return strings.ToLower(u.Scheme) + "://" + u.Host
+		}
+	}
+	if idx := strings.LastIndex(addr, "@"); idx >= 0 {
+		addr = addr[idx+1:]
+	}
+	if idx := strings.IndexAny(addr, "/?#"); idx >= 0 {
+		addr = addr[:idx]
+	}
+	return addr
+}
+
+func defaultHTTPDocReaderScheme(currentBaseURL string) string {
+	if strings.HasPrefix(strings.ToLower(strings.TrimSpace(currentBaseURL)), "https://") {
+		return "https"
+	}
+	if strings.EqualFold(strings.TrimSpace(os.Getenv("DOCREADER_TRANSPORT")), "https") {
+		return "https"
+	}
+	return "http"
+}
+
+func normalizeHTTPDocReaderBaseURL(addr, defaultScheme string) string {
+	addr = strings.TrimSpace(addr)
+	if addr == "" {
+		return ""
+	}
+	if defaultScheme == "" {
+		defaultScheme = "http"
+	}
+	if !strings.Contains(addr, "://") {
+		addr = defaultScheme + "://" + addr
+	}
+	if idx := strings.Index(addr, "://"); idx >= 0 {
+		return addr[:idx+3] + strings.TrimRight(addr[idx+3:], "/")
+	}
+	return strings.TrimRight(addr, "/")
+}
+
 func NewHTTPDocumentReader(baseURL string) (*HTTPDocumentReader, error) {
+	baseURL = normalizeHTTPDocReaderBaseURL(baseURL, defaultHTTPDocReaderScheme(""))
+	if baseURL != "" {
+		if err := secutils.ValidateURLForSSRF(baseURL); err != nil {
+			return nil, fmt.Errorf("docreader address failed SSRF validation: %w", err)
+		}
+	}
+	clientCfg := secutils.DefaultSSRFSafeHTTPClientConfig()
+	clientCfg.Timeout = 5 * time.Minute
 	p := &HTTPDocumentReader{
-		baseURL: strings.TrimSuffix(baseURL, "/"),
-		client: &http.Client{
-			Timeout: 5 * time.Minute,
-			Transport: &http.Transport{
-				MaxIdleConns:        10,
-				IdleConnTimeout:     90 * time.Second,
-				MaxIdleConnsPerHost: 5,
-			},
-		},
+		baseURL: baseURL,
+		client:  secutils.NewSSRFSafeHTTPClient(clientCfg),
 	}
 	if p.baseURL != "" {
-		logger.Infof(context.Background(), "INFO: HTTP docreader base URL: %s", p.baseURL)
+		logger.Infof(context.Background(), "INFO: HTTP docreader base URL: %s", RedactDocReaderAddr(p.baseURL))
 	}
 	return p, nil
 }
@@ -85,11 +140,30 @@ func (p *HTTPDocumentReader) base() string {
 	return p.baseURL
 }
 
+// Addr returns the currently configured HTTP DocReader base URL.
+func (p *HTTPDocumentReader) Addr() string {
+	return p.base()
+}
+
 func (p *HTTPDocumentReader) Reconnect(addr string) error {
+	addr = normalizeHTTPDocReaderBaseURL(addr, defaultHTTPDocReaderScheme(p.base()))
+	if addr == "" {
+		return fmt.Errorf("docreader address cannot be empty")
+	}
+	if err := secutils.ValidateURLForSSRF(addr); err != nil {
+		return fmt.Errorf("docreader address failed SSRF validation: %w", err)
+	}
+
+	probeCtx, cancel := context.WithTimeout(context.Background(), reconnectProbeTimeout)
+	defer cancel()
+	if _, err := p.listEnginesAt(probeCtx, addr, nil); err != nil {
+		return fmt.Errorf("docreader probe failed: %w", err)
+	}
+
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	p.baseURL = strings.TrimSuffix(addr, "/")
-	logger.Infof(context.Background(), "INFO: HTTP docreader base URL set to %s", p.baseURL)
+	p.baseURL = addr
+	logger.Infof(context.Background(), "INFO: HTTP docreader base URL set to %s", RedactDocReaderAddr(p.baseURL))
 	return nil
 }
 
@@ -122,6 +196,15 @@ func (p *HTTPDocumentReader) ListEngines(ctx context.Context, overrides map[stri
 	if base == "" {
 		return nil, errNotConnected
 	}
+	return p.listEnginesAt(ctx, base, overrides)
+}
+
+func (p *HTTPDocumentReader) listEnginesAt(
+	ctx context.Context, base string, overrides map[string]string,
+) ([]types.ParserEngineInfo, error) {
+	if err := secutils.ValidateURLForSSRF(base); err != nil {
+		return nil, fmt.Errorf("docreader address failed SSRF validation: %w", err)
+	}
 
 	body := httpListEnginesRequest{ConfigOverrides: overrides}
 	jsonBody, err := json.Marshal(body)
@@ -141,12 +224,16 @@ func (p *HTTPDocumentReader) ListEngines(ctx context.Context, overrides map[stri
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		respBytes, _ := io.ReadAll(resp.Body)
-		return nil, fmt.Errorf("http list-engines status %d: %s", resp.StatusCode, string(respBytes))
+		preview := readErrorPreview(resp.Body)
+		return nil, fmt.Errorf("http list-engines status %d: %s", resp.StatusCode, preview)
 	}
 
+	bodyBytes, err := readCapped(resp.Body, maxJSONResponseBytes)
+	if err != nil {
+		return nil, fmt.Errorf("http list-engines response: %w", err)
+	}
 	var out httpListEnginesResponse
-	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+	if err := json.Unmarshal(bodyBytes, &out); err != nil {
 		return nil, fmt.Errorf("http decode list-engines response: %w", err)
 	}
 
@@ -169,6 +256,7 @@ func fromHTTPReadResponse(resp *httpReadResponse) *types.ReadResult {
 		ImageDirPath:    resp.ImageDirPath,
 		Metadata:        resp.Metadata,
 		Error:           resp.Error,
+		SourceBlocks:    sourceBlocksFromWire(resp.SourceBlocks),
 	}
 	for _, ref := range resp.ImageRefs {
 		result.ImageRefs = append(result.ImageRefs, types.ImageRef{
@@ -186,6 +274,9 @@ func (p *HTTPDocumentReader) Read(ctx context.Context, req *types.ReadRequest) (
 	base := p.base()
 	if base == "" {
 		return nil, errNotConnected
+	}
+	if err := secutils.ValidateURLForSSRF(base); err != nil {
+		return nil, fmt.Errorf("docreader address failed SSRF validation: %w", err)
 	}
 
 	body := httpReadRequest{
@@ -220,12 +311,25 @@ func (p *HTTPDocumentReader) Read(ctx context.Context, req *types.ReadRequest) (
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		bodyBytes, _ := io.ReadAll(resp.Body)
-		return nil, fmt.Errorf("http read status %d: %s", resp.StatusCode, string(bodyBytes))
+		preview := readErrorPreview(resp.Body)
+		return nil, fmt.Errorf("http read status %d: %s", resp.StatusCode, preview)
+	}
+	bodyBytes, err := readCapped(resp.Body, maxResultResponseBytes)
+	if err != nil {
+		return nil, fmt.Errorf("http read response: %w", err)
 	}
 	var out httpReadResponse
-	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+	if err := json.Unmarshal(bodyBytes, &out); err != nil {
 		return nil, fmt.Errorf("http decode read response: %w", err)
 	}
 	return fromHTTPReadResponse(&out), nil
+}
+
+// PreprocessImage is not offered over the HTTP transport: page straightening
+// lives in the docreader service, and this reader speaks to a different
+// surface. It reports that as a verdict — fallback=true, no error — so the
+// caller's single fallback (OCR the original bytes) is the only outcome, with
+// nothing logged that looks like a failure.
+func (p *HTTPDocumentReader) PreprocessImage(_ context.Context, _ []byte) ([]byte, bool, error) {
+	return nil, true, nil
 }

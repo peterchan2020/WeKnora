@@ -3,11 +3,15 @@ package agent
 import (
 	"context"
 	"encoding/base64"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
-	agentmemory "github.com/Tencent/WeKnora/internal/agent/memory"
+	"github.com/Tencent/WeKnora/internal/agent/collaboration"
+	"github.com/Tencent/WeKnora/internal/agent/compaction"
 	"github.com/Tencent/WeKnora/internal/agent/skills"
 	agenttoken "github.com/Tencent/WeKnora/internal/agent/token"
 	agenttools "github.com/Tencent/WeKnora/internal/agent/tools"
@@ -15,7 +19,10 @@ import (
 	appconfig "github.com/Tencent/WeKnora/internal/config"
 	"github.com/Tencent/WeKnora/internal/event"
 	"github.com/Tencent/WeKnora/internal/logger"
+	"github.com/Tencent/WeKnora/internal/mastery"
+	"github.com/Tencent/WeKnora/internal/modelcontext"
 	"github.com/Tencent/WeKnora/internal/models/chat"
+	"github.com/Tencent/WeKnora/internal/sandbox"
 	"github.com/Tencent/WeKnora/internal/tracing/langfuse"
 	"github.com/Tencent/WeKnora/internal/types"
 )
@@ -32,22 +39,89 @@ const langfuseQueryPreview = 2000
 // engine therefore does not maintain its own cache, system-prompt store, or
 // cross-turn buffer.
 type AgentEngine struct {
+	collaboration        *collaboration.Binding
 	config               *types.AgentConfig
 	toolRegistry         *agenttools.ToolRegistry
 	chatModel            chat.Chat
 	eventBus             *event.EventBus
-	knowledgeBasesInfo   []*KnowledgeBaseInfo      // Detailed knowledge base information for prompt
-	selectedDocs         []*SelectedDocumentInfo   // User-selected documents (via @ mention)
-	sessionID            string                    // Session ID for logging and event emission
-	systemPromptTemplate string                    // System prompt template (optional, uses default if empty)
-	skillsManager        *skills.Manager           // Skills manager for Progressive Disclosure (optional)
-	appConfig            *appconfig.Config         // Application config for prompt template resolution (optional)
-	imageDescriber       ImageDescriberFunc        // VLM function for describing images in tool results (optional)
-	tokenEstimator       *agenttoken.Estimator     // Token estimator for context window management
-	memoryConsolidator   *agentmemory.Consolidator // Memory consolidator for LLM-powered summarization (optional)
-	lastUsage            types.TokenUsage          // Token usage from the most recent LLM call
-	lastSentMsgCount     int                       // Number of messages sent in the most recent LLM call
+	knowledgeBasesInfo   []*KnowledgeBaseInfo    // Detailed knowledge base information for prompt
+	selectedDocs         []*SelectedDocumentInfo // User-selected documents (via @ mention)
+	pinnedMCPServices    []*PinnedMCPServiceInfo // User @mentioned MCP services for this turn
+	pinnedSkills         []*PinnedSkillInfo      // User @mentioned skills for this turn
+	questionOrigin       *QuestionOriginInfo     // Source of a picked suggested question, if any
+	pageContext          *PageContextInfo        // Page the user has open, if any
+	assistantName        string                  // Workspace name for the assistant, if renamed
+	sessionID            string                  // Session ID for logging and event emission
+	systemPromptTemplate string                  // System prompt template (optional, uses default if empty)
+	memoryPrompt         string                  // Long-term memory envelope appended to the system prompt
+	runNote              string                  // How this run was started; see SetRunNote
+	skillsManager        *skills.Manager         // Skills manager for Progressive Disclosure (optional)
+	appConfig            *appconfig.Config       // Application config for prompt template resolution (optional)
+	imageDescriber       ImageDescriberFunc      // VLM function for describing images in tool results (optional)
+	imageDescribeSlots   chan struct{}           // Bounds VLM calls across parallel tool calls
+	tokenEstimator       *agenttoken.Estimator   // Token estimator for context window management, calibrated
+	rawEstimator         *agenttoken.Estimator   // Same tokenizer at scale 1, for measuring the calibration
+	compactor            *compaction.Compactor   // Summarizes older history to fit the context window (nil = disabled)
+	lastUsage            types.TokenUsage        // Token usage from the most recent LLM call
+	lastSentMsgCount     int                     // Number of messages sent in the most recent LLM call
+	// overflowRecovered records that this turn already spent its one
+	// compact-and-retry on a context overflow. A second attempt would mean
+	// history size was never the problem, and looping on it burns the round
+	// budget without changing anything.
+	overflowRecovered bool
+	// compactionExhaustedAt is the message count at which compaction last
+	// reported it could free nothing. Below that count the answer has not
+	// changed, so there is no reason to spend another summarization call.
+	compactionExhaustedAt int
+	// checkpointSink, when set, persists compactions that end on a stored
+	// turn so later turns start from them. Nil keeps compaction turn-local.
+	checkpointSink types.ContextCheckpointSink
+	// calibration learns the provider's tokens per estimated token from
+	// consecutive requests (see calibrateEstimator).
+	calibration tokenCalibration
+	// contextRewrites counts compactions and tool-result trims. Either one
+	// changes messages an earlier request already sent, so the next request
+	// cannot be compared with that one for calibration.
+	contextRewrites int
+	modelContext    *modelcontext.Registry // single request-local boundary for every model handle
+	// steerSink, when set, lets users append messages into the running turn.
+	// Drained at every round boundary; nil disables mid-run injection.
+	steerSink         types.SteerSink
+	allowSteerOverrun bool // one extra ReAct round after a loop-end inject past MaxIterations
+	steerOverruns     int  // how many times this turn has already used the extra round
+	// backgroundRun, when set, supplies background-work notices and reminders
+	// at the same two boundaries as steer. Nil disables them.
+	backgroundRun   BackgroundRun
+	workspaceLayout sandbox.WorkspaceLayout
+	desktopEnabled  bool
+	// suspendable lets a user prompt end the run so it can be resumed later;
+	// suspendRequest is saved with the run for that (see EnableSuspension).
+	suspendable    bool
+	suspendRequest []byte
+	// collaborationOnlySuspension limits suspension to collaboration waits.
+	collaborationOnlySuspension bool
+	// mode: whether the client renders prompt cards and can answer them.
+	mode     types.RunMode
+	progress turnProgress
+	// Hold speculative parent prose until delegated work has been reviewed.
+	holdCollaborationAnswer bool
+	// masteryTurn is what a turn on a mastery path opens with, if any: the
+	// path's status as the turn reads it, and the rulings the engine made on
+	// the learner's card before the model was asked anything.
+	masteryTurn *types.MasteryTurnOpening
+	// masteryClosing reads the status of the path a turn is on as the turn
+	// leaves it, when the turn has a word to add on it; see SetMasteryClosing.
+	masteryClosing types.MasteryClosing
+	// masteryLesson reports, as a turn that opened on an objective only to be
+	// taught ends, whether its reply taught it; see SetMasteryLesson.
+	masteryLesson types.MasteryLesson
 }
+
+// maxSteerOverruns caps loop-end injects past MaxIterations. One extra round
+// lets a last-moment nudge (a steered message or a background reminder) revise
+// the answer; further injects stay queued for a follow-up turn instead of
+// stretching the same run indefinitely.
+const maxSteerOverruns = 1
 
 // ImageDescriberFunc generates a text description of an image.
 // Signature matches vlm.VLM.Predict so it can be injected without importing the vlm package.
@@ -71,6 +145,9 @@ func NewAgentEngine(
 	if err != nil {
 		return nil
 	}
+	// The previous turn's measured scale, so this turn's first compaction
+	// check is calibrated before it has a provider count of its own.
+	tokenEst.SetScale(config.ContextTokenScale)
 	engine := &AgentEngine{
 		config:               config,
 		toolRegistry:         toolRegistry,
@@ -81,16 +158,148 @@ func NewAgentEngine(
 		sessionID:            sessionID,
 		systemPromptTemplate: systemPromptTemplate,
 		tokenEstimator:       tokenEst,
+		rawEstimator:         tokenEst.Unscaled(),
+		modelContext:         modelcontext.NewRegistry(config.CitationsEnabled()),
 	}
 
-	// Initialize memory consolidator if context window management is configured
-	if config.MaxContextTokens > 0 {
-		engine.memoryConsolidator = agentmemory.NewConsolidator(
-			chatModel, tokenEst, config.MaxContextTokens, 0,
-		)
-	}
+	engine.compactor = compaction.New(chatModel, tokenEst, compaction.Settings{
+		Enabled:          true,
+		MaxContextTokens: config.MaxContextTokens,
+		ReserveTokens:    engine.contextReserveTokens(),
+		KeepRecentTokens: config.CompactionKeepRecentTokens,
+		MaxSummaryTokens: engine.getCompletionTokenBudget(),
+		StallTimeout:     engine.getLLMStallTimeout(),
+	})
 
 	return engine
+}
+
+// SetQuestionOrigin records the knowledge source of a suggested question the
+// user picked for this turn; nil clears it.
+func (e *AgentEngine) SetQuestionOrigin(origin *QuestionOriginInfo) {
+	e.questionOrigin = origin
+}
+
+// SetMasteryTurn records what a turn on a mastery path opens with: the path's
+// status as this turn reads it, and the rulings the engine made on the
+// learner's card before the model was asked anything; nil clears it.
+func (e *AgentEngine) SetMasteryTurn(turn *types.MasteryTurnOpening) {
+	e.masteryTurn = turn
+}
+
+// SetMasteryClosing records how a turn on a mastery path closes: the reader of
+// the route's status as the turn leaves it, asked once the tutor is done and
+// only of a turn that touched the path; nil clears it.
+func (e *AgentEngine) SetMasteryClosing(closing types.MasteryClosing) {
+	e.masteryClosing = closing
+}
+
+// SetMasteryLesson records how a turn on a mastery path reports its lesson:
+// asked once the tutor is done, and only of a turn that opened on an
+// objective nothing but teaching records (see MasteryTurnOpening.TeachOnly);
+// nil clears it.
+func (e *AgentEngine) SetMasteryLesson(lesson types.MasteryLesson) {
+	e.masteryLesson = lesson
+}
+
+// SetPageContext records the WeKnora page the user has open for this turn;
+// nil clears it.
+func (e *AgentEngine) SetPageContext(page *PageContextInfo) {
+	e.pageContext = page
+}
+
+// SetAssistantName records the name the workspace gave the assistant; empty
+// keeps the one in the system prompt.
+func (e *AgentEngine) SetAssistantName(name string) {
+	e.assistantName = name
+}
+
+// SetPinnedMentions sets per-turn @mention scope for MCP services and skills.
+func (e *AgentEngine) SetPinnedMentions(mcpServices []*PinnedMCPServiceInfo, skills []*PinnedSkillInfo) {
+	e.pinnedMCPServices = mcpServices
+	e.pinnedSkills = skills
+}
+
+// SetWorkspaceLayout injects the session's real workspace into the system
+// prompt. Host sessions must pass the user directory so the model does not
+// keep listing /workspace.
+func (e *AgentEngine) SetWorkspaceLayout(layout sandbox.WorkspaceLayout) {
+	if e == nil {
+		return
+	}
+	e.workspaceLayout = layout
+}
+
+// SetDesktopEnabled tells the system prompt that the session's sandbox has a
+// graphical desktop the user can watch.
+func (e *AgentEngine) SetDesktopEnabled(enabled bool) {
+	if e == nil {
+		return
+	}
+	e.desktopEnabled = enabled
+}
+
+func (e *AgentEngine) systemPromptOptions(ctx context.Context) *BuildSystemPromptOptions {
+	opts := &BuildSystemPromptOptions{
+		Language:         types.LanguageNameFromContext(ctx),
+		Config:           e.appConfig,
+		SkillInstallMode: e.config.SkillInstallMode(),
+		MemoryPrompt:     e.memoryPrompt,
+		ProtocolPrompt:   e.modelContext.ProtocolPrompt(),
+		WorkspaceLayout:  e.workspaceLayout,
+		DesktopEnabled:   e.desktopEnabled,
+	}
+	if e.skillsManager != nil && e.skillsManager.IsEnabled() {
+		opts.SkillsMetadata = e.skillsManager.GetAllMetadata()
+	}
+	if e.toolRegistry != nil {
+		opts.SelectedTools = e.toolRegistry.ListTools()
+		if _, err := e.toolRegistry.GetTool("local_browser"); err == nil {
+			metadata := make([]*skills.SkillMetadata, 0, len(opts.SkillsMetadata))
+			for _, item := range opts.SkillsMetadata {
+				if item != nil && item.Name != "browser" && item.Name != "browser-skill" {
+					metadata = append(metadata, item)
+				}
+			}
+			opts.SkillsMetadata = metadata
+		}
+		_, err := e.toolRegistry.GetTool(agenttools.ToolShellExec)
+		opts.ShellExecEnabled = err == nil
+	}
+	return opts
+}
+
+func (e *AgentEngine) buildSystemPrompt(ctx context.Context) string {
+	sections := BuildSystemPromptSections(
+		e.knowledgeBasesInfo,
+		e.config.WebSearchEnabled,
+		e.systemPromptOptions(ctx),
+		e.systemPromptTemplate,
+	)
+	for _, section := range sections {
+		logger.Debugf(ctx, "[Agent][Prompt] section=%s bytes=%d", section.Name, len(section.Content))
+	}
+	prompt := renderSystemPromptSections(sections) + e.collaborationGuidance()
+	if e.tutorsMastery() {
+		// The run shares repeated mastery state across its tool results
+		// (shareMasteryState); a reference is only as good as its reading.
+		prompt += mastery.StateReferenceNotice
+	}
+	if e.runNote != "" {
+		prompt += "\n\n" + e.runNote
+	}
+	return prompt
+}
+
+// SetRunNote adds note to the end of this run's system prompt.
+func (e *AgentEngine) SetRunNote(note string) {
+	e.runNote = strings.TrimSpace(note)
+}
+
+// SetMemoryPrompt supplies the long-term memory envelope for this run. Empty
+// input leaves the system prompt untouched.
+func (e *AgentEngine) SetMemoryPrompt(prompt string) {
+	e.memoryPrompt = prompt
 }
 
 // NewAgentEngineWithSkills creates a new agent engine with skills support
@@ -126,11 +335,28 @@ func (e *AgentEngine) SetAppConfig(cfg *appconfig.Config) {
 }
 
 // SetImageDescriber sets the VLM function for generating text descriptions of images
-// in tool results. When set, MCP tool result images are automatically analyzed and
-// their descriptions are appended to the tool message content.
-// This follows the same pattern as Handler.analyzeImageAttachments() in the handler layer.
+// in tool results. When set and the chat model cannot view images, tool result
+// images are described while their tool call runs and the descriptions are
+// appended to the tool message content.
 func (e *AgentEngine) SetImageDescriber(fn ImageDescriberFunc) {
 	e.imageDescriber = fn
+	e.imageDescribeSlots = make(chan struct{}, toolImageDescribeConcurrency)
+}
+
+// describeToolImages runs inside the tool call, so the UI keeps showing the
+// call as running while the vision model works and the description lands in
+// the tool result the user sees.
+func (e *AgentEngine) describeToolImages(ctx context.Context, result *types.ToolResult) {
+	if result == nil || !result.Success || len(result.Images) == 0 || e.imageDescriber == nil ||
+		(e.config != nil && e.config.ChatModelSupportsVision) {
+		return
+	}
+	if len(result.ImageDescriptions) != len(result.Images) {
+		result.ImageDescriptions = e.describeImages(ctx, result.Images, toolImagePrompts(result))
+	}
+	if result.Data != nil {
+		result.Data["image_descriptions"] = result.ImageDescriptions
+	}
 }
 
 // SetSkillsManager sets the skills manager for the engine
@@ -143,16 +369,48 @@ func (e *AgentEngine) GetSkillsManager() *skills.Manager {
 	return e.skillsManager
 }
 
-// estimateCurrentTokens returns the best estimate of the current context token count.
-// When API-reported usage from a previous round is available, it uses that as a
-// baseline and only BPE-estimates the delta (newly appended messages). Otherwise it
-// falls back to a full BPE estimation of all messages.
+// estimateCurrentTokens returns the best estimate of the current context token
+// count:
+//
+//   - When API usage from a previous round is available, that number is the
+//     baseline (the provider already billed tools + system + history) and only
+//     the messages appended since then are BPE-estimated.
+//   - Otherwise it is a pure message-size estimate. Tool schemas are NOT
+//     added here. Adding 232 tool schemas (~105k) to a 12k conversation made
+//     every round look over the 111k threshold even after a successful
+//     compaction.
+//
+// The baseline already contains the assistant reply, as the `output` half of
+// the round that produced it. So the delta must start *after* that reply.
 func (e *AgentEngine) estimateCurrentTokens(messages []chat.Message) int {
-	if e.lastUsage.TotalTokens > 0 && e.lastSentMsgCount > 0 && e.lastSentMsgCount < len(messages) {
-		delta := e.tokenEstimator.EstimateMessages(messages[e.lastSentMsgCount:])
-		return e.lastUsage.TotalTokens + delta
+	if baseline := contextTokensFromUsage(e.lastUsage); baseline > 0 &&
+		e.lastSentMsgCount > 0 && e.lastSentMsgCount <= len(messages) {
+		return baseline + e.tokenEstimator.EstimateMessages(messages[e.deltaStart(messages):])
 	}
 	return e.tokenEstimator.EstimateMessages(messages)
+}
+
+// deltaStart is the first message not already accounted for by e.lastUsage.
+func (e *AgentEngine) deltaStart(messages []chat.Message) int {
+	start := e.lastSentMsgCount
+	// The reply to the previous request lands here. Its tokens are the usage's
+	// completion half, so skip it — but only if it is really there, since a
+	// failed round appends nothing.
+	if start < len(messages) && messages[start].Role == "assistant" {
+		start++
+	}
+	return start
+}
+
+// contextTokensFromUsage reduces a usage report to the size of the context it
+// describes. Cache counters are not added in: WeKnora normalizes PromptTokens
+// to the provider's full input count, with read/write/miss as descriptive
+// subsets of it (see types.TokenUsage.SetPromptCacheUsage).
+func contextTokensFromUsage(usage types.TokenUsage) int {
+	if usage.TotalTokens > 0 {
+		return usage.TotalTokens
+	}
+	return usage.PromptTokens + usage.CompletionTokens
 }
 
 // Execute executes the agent with conversation history and streaming output
@@ -216,38 +474,19 @@ func (e *AgentEngine) Execute(
 		KnowledgeRefs: []*types.SearchResult{},
 		IsComplete:    false,
 		CurrentRound:  0,
+		// A turn that measures no scale of its own (no tool call, so no two
+		// requests to compare) passes on the one it started from, so the
+		// newest turn always carries the latest known scale and the loader
+		// never has to look past its first page for one.
+		TurnUsage: types.TokenUsage{ContextTokenScale: e.config.ContextTokenScale},
 	}
+	// What the engine ruled before the model was asked anything belongs to the
+	// turn's record from its first moment.
+	e.recordOpeningRulings(ctx, state, sessionID)
 
 	// Build system prompt using progressive RAG prompt
 	// If skills are enabled, include skills metadata (Level 1 - Progressive Disclosure)
-	// Extract user language from context for prompt placeholder
-	language := types.LanguageNameFromContext(ctx)
-	var systemPrompt string
-	if e.skillsManager != nil && e.skillsManager.IsEnabled() {
-		skillsMetadata := e.skillsManager.GetAllMetadata()
-		systemPrompt = BuildSystemPromptWithOptions(
-			e.knowledgeBasesInfo,
-			e.config.WebSearchEnabled,
-			e.selectedDocs,
-			&BuildSystemPromptOptions{
-				SkillsMetadata: skillsMetadata,
-				Language:       language,
-				Config:         e.appConfig,
-			},
-			e.systemPromptTemplate,
-		)
-	} else {
-		systemPrompt = BuildSystemPromptWithOptions(
-			e.knowledgeBasesInfo,
-			e.config.WebSearchEnabled,
-			e.selectedDocs,
-			&BuildSystemPromptOptions{
-				Language: language,
-				Config:   e.appConfig,
-			},
-			e.systemPromptTemplate,
-		)
-	}
+	systemPrompt := e.buildSystemPrompt(ctx)
 	logger.Debugf(ctx, "[Agent] SystemPrompt: %d chars", len(systemPrompt))
 
 	// Initialize messages with history
@@ -255,13 +494,18 @@ func (e *AgentEngine) Execute(
 	if len(imageURLs) > 0 {
 		imgs = imageURLs[0]
 	}
+	e.beginTurn(query, imgs, state)
 	messages := e.buildMessagesWithLLMContext(systemPrompt, query, sessionID, llmContext, imgs)
+	if e.toolRegistry != nil {
+		e.toolRegistry.RememberMCPHistory(messages)
+		e.toolRegistry.RefreshMCPTools(ctx)
+	}
 
 	// Get tool definitions for function calling
 	tools := e.buildToolsForLLM()
 	toolListStr := strings.Join(listToolNames(tools), ", ")
-	logger.Infof(ctx, "[Agent] Ready: %d messages, %d tools [%s], %d images",
-		len(messages), len(tools), toolListStr, len(imgs))
+	logger.Infof(ctx, "[Agent] Ready: %d messages, %d tools [%s], mcp_catalog=%d chars, %d images",
+		len(messages), len(tools), toolListStr, mcpCatalogDescriptionLen(tools), len(imgs))
 	common.PipelineInfo(ctx, "Agent", "tools_ready", map[string]interface{}{
 		"session_id": sessionID,
 		"tool_count": len(tools),
@@ -295,6 +539,177 @@ func (e *AgentEngine) Execute(
 	})
 	finishAgentSpan(agentSpan, state, nil)
 	return state, nil
+}
+
+// recordOpeningRulings puts the rulings the engine made before this turn
+// started on the turn's record, and publishes them as the tool results they
+// are.
+func (e *AgentEngine) recordOpeningRulings(ctx context.Context, state *types.AgentState, sessionID string) {
+	if e.masteryTurn == nil {
+		return
+	}
+	for _, step := range e.masteryTurn.Steps {
+		e.publishRuling(ctx, state, sessionID, step)
+	}
+}
+
+// recordClosingStatus keeps the route's status with the turn that finished
+// the route, or reopened it, and publishes it as the status tool's result —
+// after everything the tutor said, as the turn's last word on the route. Only
+// a turn that touched the path can have left it other than it opened, so only
+// such a turn is asked. Whatever goes wrong reading the status leaves the
+// turn as the tutor made it.
+func (e *AgentEngine) recordClosingStatus(ctx context.Context, state *types.AgentState, sessionID string) {
+	if e.masteryClosing == nil || !touchedMasteryPath(state.RoundSteps) {
+		return
+	}
+	step, err := e.masteryClosing(ctx, e.masteryTurn != nil && e.masteryTurn.Complete)
+	if err != nil {
+		logger.Warnf(ctx, "[Mastery] the route's status could not be read as the turn ended, session %s: %v",
+			sessionID, err)
+		return
+	}
+	if step == nil {
+		return
+	}
+	// It comes after the tutor's last round, and is kept there.
+	step.Iteration = state.CurrentRound
+	e.publishRuling(ctx, state, sessionID, *step)
+}
+
+// recordMasteryLesson reports the turn's lesson to the path, before the
+// status is read as the turn leaves it. Only a turn that opened on an
+// objective nothing but teaching records is asked (see
+// MasteryTurnOpening.TeachOnly), and whether it taught is lessonGiven's.
+func (e *AgentEngine) recordMasteryLesson(ctx context.Context, state *types.AgentState) {
+	if e.masteryLesson == nil || e.masteryTurn == nil || e.masteryTurn.TeachOnly == "" {
+		return
+	}
+	taught := e.lessonGiven(state)
+	if err := e.masteryLesson(ctx, taught); err != nil {
+		logger.Warnf(ctx, "[Mastery] the lesson on objective %s could not be recorded, session %s: %v",
+			e.masteryTurn.TeachOnly, e.sessionID, err)
+	}
+}
+
+// lessonGiven reports a turn that taught the objective it opened on. The turn
+// ended whole with an explanation standing as its answer — a turn cut short,
+// or one that answered something else in a line, taught nothing — it did not
+// move the route on from that objective, and the learner asked for the lesson
+// rather than for something else (see mastery.ContinuesLesson): a long reply
+// to "看一下学习进度" is a progress report, not a lesson. The route's own card
+// asks for the turn that starts it in its own words, which are the learner's
+// "go on".
+func (e *AgentEngine) lessonGiven(state *types.AgentState) bool {
+	if !state.IsComplete || lessonSetAside(state.RoundSteps) {
+		return false
+	}
+	if !mastery.Teaches(agenttools.StripThinkBlocks(state.FinalAnswer)) {
+		return false
+	}
+	return e.masteryTurn.Seed == mastery.ConfirmSeed || mastery.ContinuesLesson(e.turnQuery())
+}
+
+// lessonSetAside reports a turn that ran one of the tutor's tools that moves
+// the route on from the objective it opened on: a question declined, an
+// objective deferred, the route designed again. What the tutor taught after
+// that was the next objective, and is not the lesson this turn opened for.
+func lessonSetAside(steps types.AgentSteps) bool {
+	for _, step := range steps {
+		for _, call := range step.ToolCalls {
+			switch call.Name {
+			case agenttools.ToolMasterySkipQuestion, agenttools.ToolMasteryDeferObjective,
+				agenttools.ToolMasteryDesignPath:
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// touchedMasteryPath reports a turn that ran one of the tutor's tools on the
+// path other than the one that only reads it: the tutor's own call, or the
+// engine's ruling on a card. It is the service's rule for which run holds a
+// path (see masteryReachesAPath), read off what the turn did.
+func touchedMasteryPath(steps types.AgentSteps) bool {
+	for _, step := range steps {
+		for _, call := range step.ToolCalls {
+			if call.Name != agenttools.ToolMasteryStatus && agenttools.IsMasteryTool(call.Name) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// publishRuling puts one of the engine's own records on the turn's, and
+// publishes it as the tool result it is: the card the learner answered shows
+// its verdict at once, and again after a reload, since the record is what
+// persists. It is not the model's call — nothing here hands it to the model,
+// whose briefing states the ruling instead — and no round of the loop counts
+// it as work it did.
+func (e *AgentEngine) publishRuling(ctx context.Context, state *types.AgentState, sessionID string,
+	step types.AgentStep,
+) {
+	state.RoundSteps = append(state.RoundSteps, step)
+	for _, call := range step.ToolCalls {
+		e.eventBus.Emit(ctx, event.Event{
+			ID:        call.ID + "-tool-hint",
+			Type:      event.EventAgentToolCall,
+			SessionID: sessionID,
+			Data: event.AgentToolCallData{
+				ToolCallID: call.ID,
+				ToolName:   call.ExecutionName(),
+				Arguments: agenttools.SanitizeToolCallArgsForClient(
+					call.ExecutionName(), call.ExecutionArgs()),
+				Iteration: step.Iteration,
+				Hint:      formatToolHint(call.ExecutionName(), call.ExecutionArgs()),
+			},
+		})
+		e.emitToolOutcome(ctx, call, step.Iteration, sessionID)
+	}
+}
+
+// withTurnOpening keeps a mastery turn's opening with the turn's record: the
+// status snapshot it opened on and the engine's rulings, on the first step —
+// where the rulings already are when it made any. A later turn replays it, as
+// DeepTutor's tutor reads every earlier snapshot and seed; kept nowhere, the
+// next turn would know only what its own snapshot says now. A turn that
+// recorded no step gets one to carry it.
+func withTurnOpening(steps types.AgentSteps, opening *types.MasteryTurnOpening) types.AgentSteps {
+	// An opening that says the status is unknown keeps nothing: none of it
+	// was read, and the next turn reads the path again.
+	if opening == nil || opening.Unavailable != "" || (opening.Snapshot == "" && opening.Seed == "") {
+		return steps
+	}
+	for i := range steps {
+		if steps[i].Opening != nil {
+			return steps
+		}
+	}
+	kept := &types.TurnOpening{Snapshot: opening.Snapshot, Ruling: opening.Seed}
+	if len(steps) == 0 {
+		return types.AgentSteps{{Iteration: 0, Timestamp: time.Now().UTC(), Opening: kept}}
+	}
+	keptSteps := append(types.AgentSteps(nil), steps...)
+	keptSteps[0].Opening = kept
+	return keptSteps
+}
+
+// isOpeningRuling reports a step that holds only what the engine recorded
+// before the model was asked anything: rulings it made on the learner's card,
+// or a snapshot a turn opened on when it ruled nothing. The turn's record,
+// never the model's work, so it is not handed back as calls the model made.
+func isOpeningRuling(step types.AgentStep) bool {
+	if len(step.ToolCalls) == 0 {
+		return step.Opening != nil
+	}
+	for _, call := range step.ToolCalls {
+		if !types.IsMasteryToolCallID(call.ID) {
+			return false
+		}
+	}
+	return true
 }
 
 // finishAgentSpan records the final outcome of an agent execution onto the
@@ -338,6 +753,262 @@ func truncateRunes(s string, n int) string {
 	return string(r[:n]) + "…"
 }
 
+// withinIterationBudget reports whether another ReAct round is allowed.
+// A negative MaxIterations is unlimited: the loop still stops on a natural
+// finish, user cancel, empty-response retries, or a repeated-content stall.
+func (e *AgentEngine) withinIterationBudget(round int) bool {
+	if e.config == nil {
+		return false
+	}
+	if e.config.UnlimitedIterations() {
+		return true
+	}
+	return round < e.config.MaxIterations
+}
+
+// loopGuards is the per-turn state the ReAct loop uses to notice it is not
+// making progress. The counters cover empty answers, repeated answers,
+// completion-token cutoffs, and identical failed tool calls. It also follows
+// what became of a mastery quiz the turn selected.
+type loopGuards struct {
+	// emptyRetries counts nudges sent after a stop with no content.
+	emptyRetries         int
+	pendingRuntimeNotice string
+	childAnswerRevised   bool
+	// quizRequested is whether the model called mastery_quiz this turn, and
+	// cardPosted whether a mastery card of its reached the learner. A question
+	// is delivered by its card or not at all: with the first set and the second
+	// not, a reply in prose is not an answer.
+	quizRequested     bool
+	cardPosted        bool
+	quizDeliveryUrged bool
+	// consecutiveSameContent counts plain rounds that repeated the previous
+	// plain round verbatim, an identical lack of content included.
+	consecutiveSameContent int
+	// sawPlainRound records whether lastResponseContent holds a real
+	// observation yet, so the first plain round of a turn is never counted as
+	// a repeat of the zero value.
+	sawPlainRound       bool
+	lastResponseContent string
+	// consecutiveLength counts rounds in a row that the provider cut off at
+	// the completion-token cap.
+	consecutiveLength int
+	// failedToolCallSignature and consecutiveFailedToolCalls track identical
+	// failed calls across rounds. A single guidance message is sent per streak.
+	failedToolCallSignature    string
+	consecutiveFailedToolCalls int
+	failedToolCallNudged       bool
+}
+
+// recordFailedToolCall tracks consecutive failures of the same model-facing
+// tool name and arguments. A successful or different call breaks the streak.
+func (g *loopGuards) recordFailedToolCall(call types.ToolCall) (string, int, bool) {
+	if call.Result != nil && call.Result.Success {
+		g.resetFailedToolCallStreak()
+		return "", 0, false
+	}
+	if call.Name == "" {
+		g.resetFailedToolCallStreak()
+		return "", 0, false
+	}
+	args, err := json.Marshal(call.Args)
+	if err != nil {
+		g.resetFailedToolCallStreak()
+		return "", 0, false
+	}
+	signature := call.Name + "\x00" + string(args)
+	if signature != g.failedToolCallSignature {
+		g.failedToolCallSignature = signature
+		g.consecutiveFailedToolCalls = 1
+		g.failedToolCallNudged = false
+	} else {
+		g.consecutiveFailedToolCalls++
+	}
+	if g.consecutiveFailedToolCalls >= maxConsecutiveFailedToolCalls && !g.failedToolCallNudged {
+		g.failedToolCallNudged = true
+		return call.Name, g.consecutiveFailedToolCalls, true
+	}
+	return "", g.consecutiveFailedToolCalls, false
+}
+
+func (g *loopGuards) resetFailedToolCallStreak() {
+	g.failedToolCallSignature = ""
+	g.consecutiveFailedToolCalls = 0
+	g.failedToolCallNudged = false
+}
+
+// noteMasteryDelivery records what a round's mastery calls came to: a quiz the
+// model selected, and a card of its that reached the learner.
+func (g *loopGuards) noteMasteryDelivery(calls []types.ToolCall) {
+	for _, call := range calls {
+		// A call put back for teaching selected no question: the tutor owes
+		// no card and may end its turn with the explanation alone.
+		if agenttools.IsMasteryQuizTool(call.Name) && !agenttools.IsTeachFirstRefusal(call.Result) {
+			g.quizRequested = true
+		}
+	}
+	if masteryCardPosted(calls) {
+		g.cardPosted = true
+	}
+}
+
+// quizUndelivered reports whether the turn selected a mastery_quiz and has yet
+// to put its question on the learner's card. Such a turn is not answered by
+// prose: the learner answers the card, and there is none to answer.
+func (g *loopGuards) quizUndelivered() bool {
+	return g.quizRequested && !g.cardPosted
+}
+
+// questionOwed is the notice a finishing round is sent back with when the
+// turn leaves the learner without a question it led them to expect, or "" when
+// it leaves none. Two ways lead there, and both end in a learner reading an
+// answer with nothing to answer on: the turn selected mastery_quiz and no card
+// reached them, or — having selected nothing — the reply asks its question in
+// prose (see mastery.PosesQuestionInProse). A card that was posted this turn
+// settles either.
+func (e *AgentEngine) questionOwed(response *types.ChatResponse, guards *loopGuards) string {
+	if guards.cardPosted {
+		return ""
+	}
+	if guards.quizUndelivered() {
+		return quizUndeliveredNotice
+	}
+	if e.masteryTurn != nil &&
+		mastery.PosesQuestionInProse(agenttools.StripThinkBlocks(response.Content)) {
+		return proseQuestionNotice
+	}
+	return ""
+}
+
+// callsMasteryCard reports whether a reply asks for a mastery card.
+func callsMasteryCard(response *types.ChatResponse) bool {
+	for _, tc := range response.ToolCalls {
+		if agenttools.IsMasteryCardTool(tc.Function.Name) {
+			return true
+		}
+	}
+	return false
+}
+
+// masteryCardPosted reports whether any of the calls put a mastery card in
+// front of the learner: a call for one that succeeded.
+func masteryCardPosted(calls []types.ToolCall) bool {
+	for _, call := range calls {
+		if agenttools.IsMasteryCardTool(call.Name) && call.Result != nil && call.Result.Success {
+			return true
+		}
+	}
+	return false
+}
+
+// publishProgress retracts the round's plain text from the answer area: text
+// streamed live that the turn went on from was a preamble to further work, not
+// the answer. The progress event carries the answer's own event id, which is
+// how the stream handler and the client are told to relocate it, and the step
+// keeps it as the same thing. Nothing is published for a round without text.
+func (e *AgentEngine) publishProgress(
+	ctx context.Context, state *types.AgentState, response *types.ChatResponse,
+	step *types.AgentStep, sessionID string,
+) {
+	progress := agenttools.StripThinkBlocks(response.Content)
+	if strings.TrimSpace(progress) == "" {
+		return
+	}
+	step.Progress = progress
+	progressID := response.AnswerEventID
+	if progressID == "" {
+		progressID = generateEventID("collaboration-progress")
+	}
+	step.ProgressEventID = progressID
+	_ = e.eventBus.Emit(ctx, event.Event{
+		ID: progressID, Type: event.EventAgentProgress, SessionID: sessionID,
+		Data: event.AgentProgressData{Content: progress, Iteration: state.CurrentRound},
+	})
+}
+
+// closeAnswerStream emits the Done:true marker for an answer that is actually
+// finishing. Loop-end inject skips this so the client does not drop isReplying
+// while the engine continues. truncated rides along on the marker because an
+// answer streamed live only finds out about the completion cap at the close.
+func (e *AgentEngine) closeAnswerStream(ctx context.Context, sessionID, answerID string, truncated bool) {
+	if e.eventBus == nil || answerID == "" {
+		return
+	}
+	_ = e.eventBus.Emit(ctx, event.Event{
+		ID:        answerID,
+		Type:      event.EventAgentFinalAnswer,
+		SessionID: sessionID,
+		Data: event.AgentFinalAnswerData{
+			Content:   "",
+			Done:      true,
+			Truncated: truncated,
+		},
+	})
+}
+
+// finishStalledTurn ends a turn that a guard stopped rather than the model.
+// Whatever text the last round produced stands as the answer; when the round
+// produced none, a fallback says why instead of completing with an empty
+// message. The answer stream is closed here because no natural-stop path will
+// reach it once the loop breaks.
+func (e *AgentEngine) finishStalledTurn(
+	ctx context.Context,
+	state *types.AgentState,
+	sessionID string,
+	response *types.ChatResponse,
+	truncated bool,
+) {
+	// Text that arrived alongside tool calls is a preamble — "let me look that
+	// up" — from a round that meant to keep working. Presenting it as the final
+	// answer would show an opening line and call the turn finished, so the
+	// fallback speaks for it instead.
+	answer := response.Content
+	if len(response.ToolCalls) > 0 {
+		answer = ""
+	}
+	answerID := ""
+	if response.AnswerStreamed && answer != "" {
+		answerID = response.AnswerEventID
+	}
+	if strings.TrimSpace(answer) == "" {
+		answer = stalledAnswerFallback
+		if truncated {
+			answer = truncatedAnswerFallback
+		}
+		answerID = ""
+	}
+	// No answer stream reached the client for this text: the round never
+	// streamed it, or it is the fallback just chosen. Emit it once so the turn
+	// does not end on a Done marker for content the client never saw.
+	if answerID == "" && e.eventBus != nil {
+		answerID = generateEventID("answer")
+		_ = e.eventBus.Emit(ctx, event.Event{
+			ID:        answerID,
+			Type:      event.EventAgentFinalAnswer,
+			SessionID: sessionID,
+			Data: event.AgentFinalAnswerData{
+				Content:   answer,
+				Done:      false,
+				Truncated: truncated,
+			},
+		})
+	}
+	e.closeAnswerStream(ctx, sessionID, answerID, truncated)
+	state.FinalAnswer = answer
+	state.IsComplete = true
+}
+
+func (e *AgentEngine) maxIterationsDisplay() string {
+	if e.config != nil && e.config.UnlimitedIterations() {
+		return "unlimited"
+	}
+	n := 0
+	if e.config != nil {
+		n = e.config.MaxIterations
+	}
+	return fmt.Sprintf("%d", n)
+}
+
 // executeLoop executes the main ReAct loop
 // All events are emitted through EventBus with the given sessionID
 func (e *AgentEngine) executeLoop(
@@ -349,6 +1020,12 @@ func (e *AgentEngine) executeLoop(
 	sessionID string,
 	messageID string,
 ) (*types.AgentState, error) {
+	if e.collaboration != nil {
+		var stop func()
+		ctx, stop = e.collaboration.Start(ctx)
+		defer stop()
+		e.bindCollaborationInput(sessionID, messageID)
+	}
 	startTime := time.Now()
 	common.PipelineInfo(ctx, "Agent", "loop_start", map[string]interface{}{
 		"max_iterations": e.config.MaxIterations,
@@ -370,12 +1047,40 @@ func (e *AgentEngine) executeLoop(
 		e.emitCompletionEvent(context.WithoutCancel(ctx), state, sessionID, messageID, startTime)
 	}
 	defer emitCompletion()
+	if e.collaboration != nil {
+		defer func() {
+			b := e.collaboration
+			if b.Child == nil && ctx.Err() != nil && state.Suspended == nil {
+				g, err := b.Runtime.Store.Read(context.WithoutCancel(ctx), b.Scope)
+				if err == nil && g.Status == "active" && g.ParentWait != nil && g.ParentOwner == b.ParentOwner {
+					state.Suspended = &types.PromptSuspension{
+						PromptID: b.Scope.ID,
+						Kind:     "collaboration_wait",
+						Detached: true,
+					}
+				}
+			}
+			b.End(state.Suspended != nil)
+		}()
+	}
 
-	emptyRetries := 0
-	consecutiveSameContent := 0
-	lastResponseContent := ""
+	if e.collaboration != nil && e.collaboration.Child == nil {
+		if err := e.collaboration.Runtime.Store.Change(e.collaboration.Context(ctx),
+			e.collaboration.Scope,
+			func(g *collaboration.Group) error {
+				if g.RootQuery == "" {
+					g.RootQuery = string([]rune(query)[:min(len([]rune(query)), 16000)])
+				}
+				return nil
+			}); err != nil {
+			return state, err
+		}
+	}
+
+	guards := &loopGuards{}
 loop:
-	for state.CurrentRound < e.config.MaxIterations {
+	for e.withinIterationBudget(state.CurrentRound) || e.allowSteerOverrun {
+		e.allowSteerOverrun = false
 		// Check for context cancellation (request timeout, user cancel, etc.)
 		select {
 		case <-ctx.Done():
@@ -385,11 +1090,19 @@ loop:
 			if totalTC := countTotalToolCalls(state.RoundSteps); totalTC > 0 {
 				logger.Infof(ctx, "[Agent] Synthesizing final answer from %d existing tool results",
 					totalTC)
-				_ = e.streamFinalAnswerToEventBus(ctx, query, state, sessionID)
+				_ = e.streamFinalAnswerToEventBus(ctx, query, state, sessionID, messages)
 				state.IsComplete = true
 			}
 			return state, ctx.Err()
 		default:
+		}
+
+		// A slow startup, OAuth discovery or explicit refresh may have produced
+		// new definitions since the previous response. Publish them only here,
+		// after all previous tool calls have finished, and rebuild the wire list.
+		if e.toolRegistry != nil {
+			e.toolRegistry.RefreshMCPTools(ctx)
+			tools = e.buildToolsForLLM()
 		}
 
 		// Each iteration runs inside an "agent.round.<N>" Langfuse span.
@@ -397,7 +1110,7 @@ loop:
 		// every exit path (break/continue/next) without having to sprinkle
 		// manual finish calls throughout the many branches below.
 		outcome, iterErr := e.runReActIteration(ctx, state, &messages, tools,
-			sessionID, messageID, query, &emptyRetries, &consecutiveSameContent, &lastResponseContent)
+			sessionID, messageID, query, guards)
 		if iterErr != nil {
 			return state, iterErr
 		}
@@ -417,8 +1130,22 @@ loop:
 	// state.FinalAnswer to the generic "Sorry, I was unable to generate a
 	// complete answer." message, which then leaks to the UI as the final
 	// answer for a conversation the user deliberately stopped.
-	if !state.IsComplete && ctx.Err() == nil {
-		e.handleMaxIterations(ctx, query, state, sessionID)
+	// A suspended run has not finished either; it resumes once the user
+	// answers, so no answer is synthesized for it.
+	if !state.IsComplete && ctx.Err() == nil && state.Suspended == nil {
+		if e.collaboration != nil && e.collaboration.Child == nil && e.collaborationOwnsFailure(ctx) {
+			return state, fmt.Errorf("parent iteration budget exhausted; remaining delegated work was cancelled")
+		}
+		// A turn that ran out of rounds with its question never posted is not
+		// summed up as though one had been: the synthesis is told what it must
+		// not claim.
+		var guidance []string
+		if guards.quizUndelivered() {
+			guidance = append(guidance, quizUndeliveredSynthesis)
+		}
+		if err := e.handleMaxIterations(ctx, query, state, sessionID, messages, guidance...); err != nil {
+			return state, err
+		}
 	}
 
 	return state, nil
@@ -444,16 +1171,15 @@ const (
 // single `defer span.Finish()` scope — otherwise we'd need to sprinkle
 // manual finish calls across every break/continue/return branch.
 //
-// The mutable loop state (messages, empty-retry counter, stuck-loop detector)
-// is passed by pointer so iterations share progress.
+// The mutable loop state (messages and the no-progress guards) is shared
+// across iterations so each round can see what the previous ones did.
 func (e *AgentEngine) runReActIteration(
 	parentCtx context.Context,
 	state *types.AgentState,
 	messagesPtr *[]chat.Message,
 	tools []chat.Tool,
 	sessionID, assistantMessageID, query string,
-	emptyRetries, consecutiveSameContent *int,
-	lastResponseContent *string,
+	guards *loopGuards,
 ) (outcome iterOutcome, retErr error) {
 	roundStart := time.Now()
 	round := state.CurrentRound + 1
@@ -507,18 +1233,44 @@ func (e *AgentEngine) runReActIteration(
 		}, retErr)
 	}()
 
-	// Context window management: estimate current token count using
-	// the API-reported usage from the previous round plus a BPE delta
-	// for newly appended messages (assistant reply + tool results).
+	// Compact older history before the next assistant response when the
+	// estimate is over the threshold. The trigger is estimateCurrentTokens —
+	// usage+delta when a previous round reported one, otherwise the message
+	// list alone. Tool schemas are not added here.
 	currentTokens := e.estimateCurrentTokens(*messagesPtr)
-	beforeLen := len(*messagesPtr)
-	*messagesPtr = e.manageContextWindow(ctx, *messagesPtr, round, currentTokens)
-	if len(*messagesPtr) < beforeLen {
-		currentTokens = e.tokenEstimator.EstimateMessages(*messagesPtr)
+	managed, changed := e.manageContextWindow(ctx, *messagesPtr, round, currentTokens)
+	if changed {
+		*messagesPtr = managed
+		currentTokens = e.tokenEstimator.EstimateMessages(managed)
 	}
 
-	logger.Infof(ctx, "[Agent][Round-%d/%d] Starting: %d messages, %d tools, est_tokens=%d",
-		round, e.config.MaxIterations, len(*messagesPtr), len(tools), currentTokens)
+	// Mid-run steering: drain any user messages queued while the previous
+	// round was thinking/executing tools. Runs after compression (injected
+	// text stays inside the protected tail) and before lastSentMsgCount is
+	// updated (the injected text counts as new delta tokens for the next
+	// call), so the very next LLM call sees the user's addition.
+	e.drainSteerMessages(ctx, state, messagesPtr, sessionID, assistantMessageID)
+	if e.collaboration != nil {
+		events, err := e.collaboration.Poll(ctx)
+		if err != nil {
+			return iterOutcomeBreak, err
+		}
+		e.deliverCollaborationEvents(messagesPtr, events, len(state.RoundSteps), false)
+		e.holdCollaborationAnswer, err = e.collaboration.PendingAnswer(ctx)
+		if err != nil {
+			return iterOutcomeBreak, err
+		}
+	}
+	if guards.childAnswerRevised {
+		tools = nil
+	}
+	// Background-work context rides the same boundary for the same reasons,
+	// after the user's own messages.
+	e.injectBackground(ctx, state, messagesPtr, false)
+
+	logger.Infof(ctx, "[Agent][Round-%d/%s] Starting: %d messages, %d tools, est_tokens=%d",
+		round, e.maxIterationsDisplay(), len(*messagesPtr), len(tools), currentTokens)
+	e.logContextPrediction(ctx, round, *messagesPtr, tools, currentTokens)
 	common.PipelineInfo(ctx, "Agent", "round_start", map[string]interface{}{
 		"iteration":      state.CurrentRound,
 		"round":          round,
@@ -529,7 +1281,9 @@ func (e *AgentEngine) runReActIteration(
 
 	// 1. Think: Call LLM with function calling (includes retry + graceful degradation)
 	e.lastSentMsgCount = len(*messagesPtr)
-	resp, err := e.callLLMWithRetry(ctx, *messagesPtr, tools, state, query, state.CurrentRound, sessionID)
+	runtimeNotice := guards.pendingRuntimeNotice
+	guards.pendingRuntimeNotice = ""
+	resp, err := e.callLLMWithRetry(ctx, messagesPtr, tools, state, query, state.CurrentRound, sessionID, runtimeNotice)
 	if err != nil {
 		retErr = err
 		return iterOutcomeNext, err
@@ -537,43 +1291,145 @@ func (e *AgentEngine) runReActIteration(
 	if resp == nil {
 		return iterOutcomeBreak, nil
 	}
+
+	// The round's own token estimate can be wrong — history is estimated, not
+	// counted — so a request that looked safe can still come back having hit
+	// the window. Compacting and retrying once turns that into a recovered
+	// round instead of a wasted one. Once per turn: if the retry overflows
+	// too, the problem is not the history size.
+	if !e.overflowRecovered && e.responseHitContextLimit(resp) {
+		e.overflowRecovered = true
+		logger.Warnf(ctx, "[Agent][Round-%d] Response hit the context window (finish=%s, "+
+			"completion=%d of %d requested); compacting and retrying once",
+			round, resp.FinishReason, resp.Usage.CompletionTokens, e.getCompletionTokenBudget())
+		*messagesPtr = e.forceCompaction(ctx, *messagesPtr, round)
+		e.lastSentMsgCount = len(*messagesPtr)
+		resp, err = e.callLLMWithRetry(
+			ctx,
+			messagesPtr,
+			tools,
+			state,
+			query,
+			state.CurrentRound,
+			sessionID,
+			runtimeNotice,
+		)
+		if err != nil {
+			retErr = err
+			return iterOutcomeNext, err
+		}
+		if resp == nil {
+			return iterOutcomeBreak, nil
+		}
+	}
 	response = resp
+	e.logContextDrift(ctx, round, currentTokens, response.Usage)
+	// Calibration needs only a prompt count; some providers report no total.
+	e.calibrateEstimator(ctx, round, *messagesPtr, tools, response.Usage, state)
 	if response.Usage.TotalTokens > 0 {
 		e.lastUsage = response.Usage
-		logger.Debugf(ctx, "[Agent][Round-%d] Usage: prompt=%d, completion=%d, total=%d",
+		state.TurnUsage.Accumulate(response.Usage)
+		logger.Infof(ctx, "[Agent][Round-%d] Usage: prompt=%d, completion=%d, total=%d, "+
+			"cache_read=%d, cache_write=%d, cache_hit_rate=%.1f%%, cache_status=%s",
 			round, response.Usage.PromptTokens,
-			response.Usage.CompletionTokens, response.Usage.TotalTokens)
+			response.Usage.CompletionTokens, response.Usage.TotalTokens,
+			response.Usage.CacheReadTokens, response.Usage.CacheWriteTokens,
+			response.Usage.PromptCacheHitRate(), response.Usage.CacheStatus)
 	}
 
-	// Detect stuck loops: if the LLM keeps returning the same content
-	// without tool calls (e.g., an unhandled finish reason), break early.
-	if len(response.ToolCalls) == 0 && response.Content != "" {
-		if response.Content == *lastResponseContent {
-			*consecutiveSameContent++
-		} else {
-			*consecutiveSameContent = 0
-		}
-		*lastResponseContent = response.Content
-		if *consecutiveSameContent >= maxRepeatedResponseRounds {
-			logger.Warnf(ctx, "[Agent][Round-%d] Detected stuck loop: same content repeated %d times (finish=%s), stopping",
-				round, *consecutiveSameContent+1, response.FinishReason)
-			state.FinalAnswer = response.Content
-			state.IsComplete = true
+	// Every round in a row that the provider cut off at the completion cap.
+	// A truncated *answer* already ends the turn in analyzeResponse, so a run
+	// of these means the truncation keeps landing inside tool-call arguments:
+	// act.go refuses the calls, the model is told to re-issue them, writes an
+	// even longer call, and hits the cap again. Give up rather than spend the
+	// whole round budget on it (#3446).
+	if isLengthFinishReason(response.FinishReason) {
+		guards.consecutiveLength++
+		if guards.consecutiveLength >= maxConsecutiveLengthRounds {
+			logger.Warnf(ctx, "[Agent][Round-%d] %d consecutive rounds cut off at the completion cap "+
+				"(finish=%s, completion=%d of %d); stopping",
+				round, guards.consecutiveLength, response.FinishReason,
+				response.Usage.CompletionTokens, e.getCompletionTokenBudget())
+			common.PipelineWarn(ctx, "Agent", "consecutive_length_stop", map[string]interface{}{
+				"iteration":          state.CurrentRound,
+				"round":              round,
+				"consecutive_length": guards.consecutiveLength,
+			})
+			// Record the round the way every other round is recorded. The
+			// refused tool calls are also what tells the UI that this round's
+			// plain text was a preamble: without them the "let me look that
+			// up" line stays sitting in the answer area, exactly as if it were
+			// the answer.
+			step := types.AgentStep{
+				Iteration:        state.CurrentRound,
+				Thought:          response.Content,
+				ReasoningContent: response.ReasoningContent,
+				ToolCalls:        make([]types.ToolCall, 0),
+				Timestamp:        time.Now(),
+				Truncated:        true,
+			}
+			if len(response.ToolCalls) > 0 {
+				e.failTruncatedToolCalls(ctx, response, &step, state.CurrentRound, sessionID)
+			}
+			state.RoundSteps = append(state.RoundSteps, step)
+			if e.collaborationOwnsFailure(ctx) {
+				return iterOutcomeBreak, fmt.Errorf("collaboration stopped after repeated output truncation")
+			}
+			e.finishStalledTurn(ctx, state, sessionID, response, true)
 			return iterOutcomeBreak, nil
 		}
 	} else {
-		*consecutiveSameContent = 0
-		*lastResponseContent = ""
+		guards.consecutiveLength = 0
+	}
+
+	// Detect stuck loops: a round with no tool calls that repeats the previous
+	// such round is not making progress. An identical *lack* of content counts
+	// — a model burning its whole budget on reasoning returns empty every
+	// round, which used to land in the else branch and reset the counter, so
+	// the guard could never fire on the one shape that needs it most (#3446).
+	if len(response.ToolCalls) == 0 {
+		guards.resetFailedToolCallStreak()
+		if guards.sawPlainRound && response.Content == guards.lastResponseContent {
+			guards.consecutiveSameContent++
+		} else {
+			guards.consecutiveSameContent = 0
+		}
+		guards.sawPlainRound = true
+		guards.lastResponseContent = response.Content
+		if guards.consecutiveSameContent >= maxRepeatedResponseRounds {
+			logger.Warnf(
+				ctx,
+				"[Agent][Round-%d] Detected stuck loop: same content repeated %d times (finish=%s), stopping",
+				round,
+				guards.consecutiveSameContent+1,
+				response.FinishReason,
+			)
+			if e.collaborationOwnsFailure(ctx) {
+				return iterOutcomeBreak, fmt.Errorf("collaboration stopped after repeated responses without progress")
+			}
+			e.finishStalledTurn(ctx, state, sessionID, response, false)
+			return iterOutcomeBreak, nil
+		}
+	} else {
+		guards.consecutiveSameContent = 0
+		guards.sawPlainRound = false
+		guards.lastResponseContent = ""
 	}
 
 	// Create agent step
 	step := types.AgentStep{
-		Iteration:        state.CurrentRound,
-		Thought:          response.Content,
-		ReasoningContent: response.ReasoningContent,
-		ToolCalls:        make([]types.ToolCall, 0),
-		Timestamp:        time.Now(),
+		UserMessagesBefore:   state.PendingSteerMessages,
+		BackgroundInjections: state.PendingBackground,
+		Iteration:            state.CurrentRound,
+		Thought:              response.Content,
+		ReasoningContent:     response.ReasoningContent,
+		ReasoningSignature:   response.ReasoningSignature,
+		ReasoningMetadata:    response.ReasoningMetadata,
+		ToolCalls:            make([]types.ToolCall, 0),
+		Timestamp:            time.Now(),
 	}
+	state.PendingSteerMessages = nil
+	state.PendingBackground = nil
 
 	// If the request was cancelled while the LLM was streaming (e.g. the
 	// user pressed "stop"), the stream driver still returns a usable
@@ -588,58 +1444,392 @@ func (e *AgentEngine) runReActIteration(
 	if ctx.Err() != nil {
 		logger.Warnf(ctx, "[Agent][Round-%d] Context cancelled during LLM call; preserving partial step",
 			round)
-		if step.Thought != "" || len(step.ToolCalls) > 0 {
+		if step.Thought != "" || len(step.ToolCalls) > 0 || len(step.UserMessagesBefore) > 0 ||
+			len(step.BackgroundInjections) > 0 {
 			state.RoundSteps = append(state.RoundSteps, step)
 		}
 		return iterOutcomeBreak, nil
 	}
 
-	// 2. Analyze: Check for stop conditions (natural stop or final_answer tool)
-	verdict := e.analyzeResponse(ctx, response, step, state.CurrentRound, sessionID, roundStart)
+	// A delegated deliverable must not silently become a partial success. Give
+	// it one text-only revision using existing evidence; never re-run tools or
+	// create an unbounded continuation loop. The last truncated step remains
+	// explicit if the revision also hits its cap or no round remains.
+	if e.collaboration != nil && e.collaboration.Child != nil &&
+		isLengthFinishReason(response.FinishReason) && len(response.ToolCalls) == 0 &&
+		strings.TrimSpace(
+			response.Content,
+		) != "" && !guards.childAnswerRevised && e.withinIterationBudget(state.CurrentRound+1) {
+		guards.childAnswerRevised = true
+		state.FinalAnswer = response.Content // retain the partial deliverable if recovery fails
+		step.Truncated, step.IntermediateAnswer = true, true
+		state.RoundSteps = append(state.RoundSteps, step)
+		*messagesPtr = append(
+			*messagesPtr,
+			chat.Message{
+				Role: "assistant", Content: response.Content,
+				ReasoningContent:   response.ReasoningContent,
+				ReasoningSignature: response.ReasoningSignature,
+				ReasoningMetadata:  response.ReasoningMetadata,
+			},
+			chat.Message{
+				Role: "system",
+				Content: "The delegated draft reached the output token limit and is incomplete. Produce " +
+					"one shorter, self-contained final deliverable covering all requested sections " +
+					"using the evidence already collected. Do not repeat tool calls or claim missing " +
+					"sections are complete. Omit process narration and repeated source excerpts. If " +
+					"evidence is missing, say so explicitly. This is the only revision attempt.",
+			},
+		)
+		return iterOutcomeNext, nil
+	}
+
+	if guards.childAnswerRevised && len(response.ToolCalls) > 0 {
+		return iterOutcomeBreak, fmt.Errorf("delegated answer revision requested tools despite text-only recovery")
+	}
+
+	// 2. Analyze: Check for stop conditions (natural stop with no tool calls).
+	// An answer with terminal cards (page buttons, a posed mastery question)
+	// stops like a plain answer once the cards are offered; if one fails, the
+	// round goes on so the model can fix it. A mastery card ends the turn
+	// however the reply was shaped: posted with no text beside it, or beside
+	// tools that are not cards, the card is still what the turn was for.
+	analyzed, buttonsRan, cardAnswer := response, false, false
+	if answersWithTerminalCards(response) || callsMasteryCard(response) {
+		if e.runRoundTools(ctx, state, response, &step, sessionID, assistantMessageID) {
+			return iterOutcomeBreak, nil
+		}
+		buttonsRan = true
+		guards.noteMasteryDelivery(step.ToolCalls)
+		if toolCallsSucceeded(step.ToolCalls) || masteryCardPosted(step.ToolCalls) {
+			answer := *response
+			answer.ToolCalls, answer.FinishReason = nil, "stop"
+			if !answersWithTerminalCards(response) {
+				// Nothing the tutor wrote beside the card is the answer: text
+				// before a tool that is not a card was a preamble, which the
+				// stream dropped when that tool was called. The turn ends on
+				// an empty answer, and the card is what it shows.
+				e.publishProgress(ctx, state, response, &step, sessionID)
+				answer.Content, answer.AnswerStreamed, answer.AnswerEventID = "", false, ""
+				cardAnswer = true
+			}
+			analyzed = &answer
+		}
+	}
+	verdict := e.analyzeResponse(ctx, analyzed, step, state.CurrentRound, sessionID, roundStart)
+	if cardAnswer {
+		// The empty answer is the turn's real one, not the empty stop the loop
+		// retries, and it is closed like any other, so the client ends its
+		// turn over the card.
+		verdict.emptyContent = false
+		verdict.answerID = generateEventID("answer")
+	}
 	if verdict.isDone {
 		// Guard against empty content: when the LLM stops naturally with no
 		// content and no tool calls (e.g., thinking-only loop without KB),
-		// retry with a nudge message instead of accepting an empty answer.
+		// Retry with a runtime notice, without inventing a user request to
+		// finalize or preventing the next round from using tools/waiting.
 		if verdict.emptyContent {
-			*emptyRetries++
-			if *emptyRetries <= maxEmptyResponseRetries {
+			guards.emptyRetries++
+			if guards.emptyRetries <= maxEmptyResponseRetries {
+				state.PendingSteerMessages = step.UserMessagesBefore
+				state.PendingBackground = step.BackgroundInjections
 				logger.Warnf(ctx, "[Agent][Round-%d] Empty content with stop - retrying (%d/%d)",
-					round, *emptyRetries, maxEmptyResponseRetries)
-				*messagesPtr = append(*messagesPtr, chat.Message{
-					Role:    "user",
-					Content: "Please provide your answer by calling the final_answer tool.",
-				})
+					round, guards.emptyRetries, maxEmptyResponseRetries)
+				guards.pendingRuntimeNotice = emptyResponseRetryNotice
 				return iterOutcomeContinue, nil
 			}
-			// Retries exhausted — use fallback message rather than empty answer
+			// A fallback answer cannot replace unreviewed child results or mark
+			// an empty child deliverable as successful. Propagate a failure so
+			// runtime cleanup/parent notification follows the normal error path.
+			if e.collaborationOwnsFailure(ctx) {
+				return iterOutcomeBreak, fmt.Errorf("collaboration stopped after repeated empty answers")
+			}
+			// Retries exhausted — use fallback message rather than empty answer.
+			// analyzeResponse emitted nothing for the empty rounds (they were
+			// retryable), so the fallback must be emitted here as the turn's
+			// sole terminal answer event (#2906).
 			logger.Warnf(ctx, "[Agent][Round-%d] Empty content after %d retries - using fallback",
 				round, maxEmptyResponseRetries)
-			state.FinalAnswer = "I'm sorry, I was unable to generate a response. Please try again."
+			fallback := stalledAnswerFallback
+			answerID := generateEventID("answer")
+			_ = e.eventBus.Emit(ctx, event.Event{
+				ID:        answerID,
+				Type:      event.EventAgentFinalAnswer,
+				SessionID: sessionID,
+				Data: event.AgentFinalAnswerData{
+					Content: fallback,
+					Done:    false,
+				},
+			})
+			_ = e.eventBus.Emit(ctx, event.Event{
+				ID:        answerID,
+				Type:      event.EventAgentFinalAnswer,
+				SessionID: sessionID,
+				Data: event.AgentFinalAnswerData{
+					Content: "",
+					Done:    true,
+				},
+			})
+			state.FinalAnswer = fallback
 			state.IsComplete = true
 			state.RoundSteps = append(state.RoundSteps, verdict.step)
+			e.closeAnswerStream(ctx, sessionID, verdict.answerID, verdict.truncated)
 			return iterOutcomeBreak, nil
+		}
+		// The turn leaves the learner with a question to answer and no card to
+		// answer on: it selected a mastery_quiz that posted none, or it asked
+		// the question in the prose of its reply. A question is delivered by
+		// its card or not at all, so the round is sent back with that said
+		// plainly — once. A quiz the path cannot take is refused for good, and
+		// the tutor's account of why is then its answer. What it wrote stays
+		// on the record as progress, not as a final answer.
+		if owed := e.questionOwed(response, guards); owed != "" && !guards.quizDeliveryUrged &&
+			len(response.ToolCalls) == 0 && !verdict.truncated &&
+			response.FinishReason != "content_filter" &&
+			e.withinIterationBudget(state.CurrentRound+1) {
+			guards.quizDeliveryUrged = true
+			logger.Warnf(ctx, "[Agent][Round-%d] a question was not put on a card; "+
+				"sending the round back", round)
+			e.publishProgress(ctx, state, response, &step, sessionID)
+			state.RoundSteps = append(state.RoundSteps, step)
+			*messagesPtr = e.appendToolResults(*messagesPtr, step)
+			guards.pendingRuntimeNotice = owed
+			return iterOutcomeNext, nil
+		}
+		// Loop-end inject: a user message queued while this finishing round
+		// ran, or background work this run started that is still running,
+		// keeps the agent going instead of emitting a final answer.
+		// Content-filter stops are terminal and do not take this path.
+		// Past MaxIterations only the first inject gets an extra round;
+		// anything after that stays in the queue for a follow-up turn.
+		if response.FinishReason != "content_filter" {
+			nextRound := state.CurrentRound + 1
+			canContinue := e.withinIterationBudget(nextRound) || e.steerOverruns < maxSteerOverruns
+			if canContinue {
+				if cardAnswer {
+					// The turn said nothing after its card: the card's own
+					// round is what the transcript keeps of it.
+					*messagesPtr = e.appendToolResults(*messagesPtr, step)
+				} else {
+					*messagesPtr = append(*messagesPtr, chat.Message{
+						Role:               "assistant",
+						Content:            verdict.finalAnswer,
+						ReasoningContent:   response.ReasoningContent,
+						ReasoningSignature: response.ReasoningSignature,
+						ReasoningMetadata:  response.ReasoningMetadata,
+					})
+				}
+				injected := e.drainSteerMessages(ctx, state, messagesPtr, sessionID, assistantMessageID)
+				injected += e.injectBackground(ctx, state, messagesPtr, true)
+				if injected > 0 {
+					*messagesPtr = e.appendCollaborationDeliveryBoundary(*messagesPtr, verdict.finalAnswer)
+					if !cardAnswer {
+						verdict.step.IntermediateAnswer = true
+					}
+					state.RoundSteps = append(state.RoundSteps, verdict.step)
+					if !e.withinIterationBudget(nextRound) {
+						e.steerOverruns++
+						e.allowSteerOverrun = true
+					}
+					return iterOutcomeNext, nil
+				}
+			}
+		}
+		if e.collaboration != nil && response.FinishReason != "content_filter" {
+			if e.suspendable && e.collaboration.Child == nil {
+				checkpoint := RunSnapshot{
+					CollaborationDeliveries: e.progress.collaborationDeliveries,
+					CollaborationCursor:     e.collaborationCursor(),
+					MCPToolRefs:             e.toolRegistry.MCPExposureSnapshot(),
+					Version:                 RunSnapshotVersion,
+					CollaborationWait:       true,
+					BetweenRounds:           true,
+					Request:                 e.suspendRequest,
+					Query:                   e.progress.query,
+					ImageURLs:               e.progress.imageURLs,
+					UserMessages:            e.progress.userMessages,
+					CompletedSteps:          append([]types.AgentStep(nil), state.RoundSteps...),
+					KnowledgeRefs:           state.KnowledgeRefs,
+					CurrentRound:            state.CurrentRound + 1,
+					TurnUsage:               state.TurnUsage,
+				}
+				intermediate := verdict.step
+				intermediate.IntermediateAnswer = true
+				checkpoint.CompletedSteps = append(checkpoint.CompletedSteps, intermediate)
+				data, err := json.Marshal(checkpoint)
+				if err != nil {
+					return iterOutcomeBreak, err
+				}
+				if err = e.collaboration.SaveWait(ctx, data, time.Now().Add(time.Hour)); err != nil {
+					return iterOutcomeBreak, err
+				}
+			}
+			events, err := e.collaboration.BeforeFinish(ctx)
+			inputReady := errors.Is(err, collaboration.ErrInput)
+			if err != nil && !inputReady {
+				return iterOutcomeBreak, err
+			}
+			if len(events) > 0 || inputReady {
+				if err := e.collaboration.ClearWait(ctx); err != nil {
+					return iterOutcomeBreak, err
+				}
+				if !e.withinIterationBudget(state.CurrentRound + 1) {
+					if inputReady && e.steerOverruns < maxSteerOverruns {
+						e.steerOverruns++
+						e.allowSteerOverrun = true
+					} else {
+						return iterOutcomeBreak,
+							fmt.Errorf("agent iteration budget exhausted with unprocessed collaboration events")
+					}
+				}
+				*messagesPtr = e.appendCollaborationDeliveryBoundary(*messagesPtr, verdict.finalAnswer)
+				e.deliverCollaborationEvents(messagesPtr, events, len(state.RoundSteps)+1, true)
+				verdict.step.IntermediateAnswer = true
+				state.RoundSteps = append(state.RoundSteps, verdict.step)
+				return iterOutcomeNext, nil
+			}
+		}
+		// Nothing continues the turn from here: its answer is the one the
+		// notices go on. An assessment that recorded nothing says so in front
+		// of whatever the tutor wrote about it.
+		e.settleAssessmentNotice(ctx, &verdict, sessionID, cardAnswer)
+		if e.holdCollaborationAnswer && response.FinishReason != "content_filter" {
+			_ = e.eventBus.Emit(
+				ctx,
+				event.Event{
+					ID: verdict.answerID, Type: event.EventAgentFinalAnswer, SessionID: sessionID,
+					Data: event.AgentFinalAnswerData{Content: verdict.finalAnswer, Truncated: verdict.truncated},
+				},
+			)
 		}
 		state.FinalAnswer = verdict.finalAnswer
 		state.IsComplete = true
+		if buttonsRan && !cardAnswer {
+			// The text is the turn's answer; left on the step it would replay
+			// twice in later turns and show again as a step on reload.
+			verdict.step.Thought = ""
+		}
 		state.RoundSteps = append(state.RoundSteps, verdict.step)
+		e.closeAnswerStream(ctx, sessionID, verdict.answerID, verdict.truncated)
 		return iterOutcomeBreak, nil
 	}
 
+	// This round is non-terminal (it will execute tools and loop again). Any
+	// plain assistant text streamed live to the answer area this round was a
+	// preamble (e.g. "let me search the knowledge base…"), not the final
+	// answer. No explicit retraction signal is emitted: the agent only ends by
+	// stopping naturally with plain text and no tool calls, so the upcoming
+	// tool-call events are themselves the authoritative "that wasn't the final
+	// answer" marker. Both the stream handler and the UI treat any answer text
+	// preceding a tool call in the same stream as a preamble and relocate it
+	// into the steps tree. The preamble is still preserved as this round's
+	// Thought.
+	// A tool-bearing response is an intermediate user update. Publish it on its
+	// own channel, never as reasoning or as part of the final deliverable.
+	// Terminal cards that failed leave their answer text live, since the
+	// stream handler and the client keep text before a page button or a posed
+	// question; retract it the same way.
+	if buttonsRan || e.collaboration != nil && e.collaboration.Child == nil {
+		e.publishProgress(ctx, state, response, &step, sessionID)
+	}
+
 	// 3. Act: Execute tool calls
-	e.executeToolCalls(ctx, response, &step, state.CurrentRound, sessionID, assistantMessageID)
+	if !buttonsRan {
+		if e.runRoundTools(ctx, state, response, &step, sessionID, assistantMessageID) {
+			return iterOutcomeBreak, nil
+		}
+		guards.noteMasteryDelivery(step.ToolCalls)
+	}
 	toolCallCount = len(step.ToolCalls)
 
 	// 4. Observe: Add tool results to messages and write to context
+	var (
+		failedToolName     string
+		failedToolAttempts int
+	)
+	for _, toolCall := range step.ToolCalls {
+		if name, attempts, shouldNudge := guards.recordFailedToolCall(toolCall); shouldNudge {
+			failedToolName = name
+			failedToolAttempts = attempts
+		}
+	}
+
 	state.RoundSteps = append(state.RoundSteps, step)
 	*messagesPtr = e.appendToolResults(*messagesPtr, step)
+	*messagesPtr = e.appendToolImages(ctx, *messagesPtr, step)
+	if failedToolName != "" {
+		logger.Warnf(ctx, "[Agent][Round-%d] Repeated failed call to %q (%d attempts); "+
+			"asking the model to change strategy", round, failedToolName, failedToolAttempts)
+		guidance := fmt.Sprintf(
+			"The tool %q has failed %d consecutive times with identical arguments. "+
+				"Do not call it again with those arguments. Switch to a different tool "+
+				"or use another approach to complete the task.",
+			failedToolName, failedToolAttempts,
+		)
+		*messagesPtr = append(*messagesPtr, chat.Message{Role: "user", Content: guidance})
+	}
 	common.PipelineInfo(ctx, "Agent", "round_end", map[string]interface{}{
 		"iteration":   state.CurrentRound,
 		"round":       round,
 		"tool_calls":  toolCallCount,
 		"thought_len": len(step.Thought),
 	})
-
 	return iterOutcomeNext, nil
+}
+
+// runRoundTools executes the round's tool calls and reports whether the run
+// suspended on a prompt.
+func (e *AgentEngine) runRoundTools(
+	ctx context.Context,
+	state *types.AgentState,
+	response *types.ChatResponse,
+	step *types.AgentStep,
+	sessionID, assistantMessageID string,
+) bool {
+	e.beginRound(*step, response.ToolCalls, replyTeaches(response))
+	suspended := e.executeToolCalls(ctx, response, step, state.CurrentRound, sessionID, assistantMessageID)
+	e.endRound()
+	step.BackgroundSeenIDs = e.takeBackgroundSeen()
+	if suspended == nil {
+		return false
+	}
+	// The blocked call and the ones after it have not run, so the round is
+	// not part of the transcript yet; it is completed on resume.
+	logger.Infof(ctx, "[Agent][Round-%d] Suspended waiting on prompt %s",
+		state.CurrentRound+1, suspended.PromptID)
+	state.Suspended = suspended
+	state.SuspendedStep = step
+	return true
+}
+
+// answersWithTerminalCards reports whether a reply wrote its answer and only
+// offers terminal cards beside it: page buttons or a posed mastery question.
+// That is a final answer, not a step: the cards render under the text and
+// their results tell the model nothing that continues the turn — posing a
+// mastery question ends the turn by protocol, the learner's answer arriving
+// as the next message. If one card tool fails, the round goes on so the
+// model can fix the call.
+func answersWithTerminalCards(response *types.ChatResponse) bool {
+	if len(response.ToolCalls) == 0 || isLengthFinishReason(response.FinishReason) ||
+		strings.TrimSpace(agenttools.StripThinkBlocks(response.Content)) == "" {
+		return false
+	}
+	for _, tc := range response.ToolCalls {
+		if !agenttools.IsTerminalCardTool(tc.Function.Name) {
+			return false
+		}
+	}
+	return true
+}
+
+func toolCallsSucceeded(calls []types.ToolCall) bool {
+	for _, tc := range calls {
+		if tc.Result == nil || !tc.Result.Success {
+			return false
+		}
+	}
+	return true
 }
 
 // String returns a stable label for Langfuse output payloads.
@@ -660,36 +1850,93 @@ func (o iterOutcome) String() string {
 // Tool result image VLM description helpers
 // ---------------------------------------------------------------------------
 
-const toolImageAnalysisPrompt = "Describe the content of this image in detail. " +
-	"If it contains text, extract all readable text. " +
-	"If it contains charts or diagrams, describe the data and structure."
+const (
+	toolImageBriefPrompt = types.ImageReadBriefPrompt
+	toolImageFullPrompt  = types.ImageReadFullPrompt
+	toolImageFocusRunes  = types.ImageReadFocusRunes
+)
 
-// describeImages generates text descriptions for tool result images using the
-// configured imageDescriber (VLM). Each image is decoded from a data URI and
-// analyzed independently. Failures are logged and skipped gracefully.
-// This follows the same pattern as Handler.analyzeImageAttachments().
-func (e *AgentEngine) describeImages(ctx context.Context, imageDataURIs []string) []string {
-	if e.imageDescriber == nil {
-		return nil
+func toolImagePrompt(detail, focus string) string { return types.ImageReadPrompt(detail, focus) }
+func toolImagePrompts(result *types.ToolResult) []string {
+	prompt := toolImagePrompt(result.ImageDetail, result.ImageFocus)
+	prompts := make([]string, len(result.Images))
+	for i := range prompts {
+		prompts[i] = prompt
 	}
-	var descriptions []string
+	return prompts
+}
+
+const (
+	toolImageDescribeConcurrency = 4
+	toolImageDescribeTimeout     = 120 * time.Second
+)
+
+// DescribeDataURIImages turns user-uploaded data URIs into text with the
+// configured VLM. A chat model that cannot see images uses this instead of
+// dropping the upload. Uploads ask for a full read; tool results keep the
+// prompt that came with the tool call.
+func (e *AgentEngine) DescribeDataURIImages(ctx context.Context, imageDataURIs []string) []string {
+	prompts := make([]string, len(imageDataURIs))
+	for i := range prompts {
+		prompts[i] = toolImageFullPrompt
+	}
+	return e.describeImages(ctx, imageDataURIs, prompts)
+}
+
+// describeImages asks the configured VLM to describe tool result images, a
+// few at a time, each under its own timeout so a slow image cannot starve the
+// rest. prompts is aligned with the images (nil means a brief description for
+// each). The result is aligned with the input; an image that could not be
+// described is left empty.
+func (e *AgentEngine) describeImages(ctx context.Context, imageDataURIs, prompts []string) []string {
+	descriptions := make([]string, len(imageDataURIs))
+	if e.imageDescriber == nil {
+		return descriptions
+	}
+	sem := e.imageDescribeSlots
+	if sem == nil {
+		sem = make(chan struct{}, toolImageDescribeConcurrency)
+	}
+	var wg sync.WaitGroup
 	for i, dataURI := range imageDataURIs {
+		if ctx.Err() == nil {
+			select {
+			case sem <- struct{}{}:
+			case <-ctx.Done():
+			}
+		}
 		if ctx.Err() != nil {
-			logger.Warnf(ctx, "[Agent] Context cancelled, skipping remaining %d tool result images", len(imageDataURIs)-i)
+			logger.Warnf(
+				ctx,
+				"[Agent] Context cancelled, skipping remaining %d tool result images",
+				len(imageDataURIs)-i,
+			)
 			break
 		}
-		imgBytes, err := decodeDataURIBytes(dataURI)
-		if err != nil {
-			logger.Warnf(ctx, "[Agent] Failed to decode tool result image %d: %v", i, err)
-			continue
-		}
-		desc, err := e.imageDescriber(ctx, imgBytes, toolImageAnalysisPrompt)
-		if err != nil {
-			logger.Warnf(ctx, "[Agent] VLM analysis failed for tool result image %d: %v", i, err)
-			continue
-		}
-		descriptions = append(descriptions, strings.TrimSpace(desc))
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			defer func() { <-sem }()
+			imgBytes, err := decodeDataURIBytes(dataURI)
+			if err != nil {
+				logger.Warnf(ctx, "[Agent] Failed to decode tool result image %d: %v", i, err)
+				return
+			}
+			imageCtx, cancel := context.WithTimeout(ctx, toolImageDescribeTimeout)
+			defer cancel()
+			prompt := toolImageBriefPrompt
+			if i < len(prompts) {
+				prompt = prompts[i]
+			}
+			desc, err := e.imageDescriber(imageCtx, imgBytes, prompt)
+			if err != nil {
+				logger.Warnf(ctx, "[Agent] VLM analysis failed for tool result image %d: %v", i, err)
+				return
+			}
+			descriptions[i] = strings.TrimSpace(desc)
+		}()
 	}
+	wg.Wait()
 	return descriptions
 }
 

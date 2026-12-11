@@ -6,21 +6,26 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
 	"strings"
 	"time"
 
+	openSearchRepo "github.com/Tencent/WeKnora/internal/application/repository/retriever/opensearch"
 	"github.com/Tencent/WeKnora/internal/errors"
 	"github.com/Tencent/WeKnora/internal/logger"
 	"github.com/Tencent/WeKnora/internal/types"
+	secutils "github.com/Tencent/WeKnora/internal/utils"
 	"github.com/go-sql-driver/mysql"   // MySQL driver for database/sql, used by Doris connection test
 	_ "github.com/jackc/pgx/v5/stdlib" // pgx driver for database/sql
+	"github.com/milvus-io/milvus/client/v2/milvusclient"
 	"github.com/qdrant/go-client/qdrant"
 	"github.com/tencent/vectordatabase-sdk-go/tcvectordb"
 	"github.com/weaviate/weaviate-go-client/v5/weaviate"
 	"github.com/weaviate/weaviate-go-client/v5/weaviate/auth"
 	wgrpc "github.com/weaviate/weaviate-go-client/v5/weaviate/grpc"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 const connectionTestTimeout = 10 * time.Second
@@ -47,6 +52,8 @@ func (s *vectorStoreService) TestConnection(
 		return testWeaviateConnection(ctx, config)
 	case types.DorisRetrieverEngineType:
 		return testDorisConnection(ctx, config)
+	case types.OpenSearchRetrieverEngineType:
+		return testOpenSearchConnection(ctx, config)
 	case types.SQLiteRetrieverEngineType:
 		// SQLite is file-based, no remote connection to test
 		return "", nil
@@ -68,7 +75,15 @@ func testElasticsearchConnection(ctx context.Context, config types.ConnectionCon
 		req.SetBasicAuth(config.Username, config.Password)
 	}
 
-	client := &http.Client{Timeout: connectionTestTimeout}
+	clientCfg := secutils.DefaultSSRFSafeHTTPClientConfig()
+	clientCfg.Timeout = connectionTestTimeout
+	client := secutils.NewSSRFSafeHTTPClient(clientCfg)
+	client.CheckRedirect = func(*http.Request, []*http.Request) error {
+		// A health probe must not follow redirects: a malicious or compromised
+		// endpoint could return a 302 to an internal address, defeating the
+		// SSRF check that only validated the original (user-supplied) Addr.
+		return http.ErrUseLastResponse
+	}
 	resp, err := client.Do(req)
 	if err != nil {
 		logger.Warnf(ctx, "Elasticsearch connection test failed: %v", err)
@@ -144,6 +159,9 @@ func testQdrantConnection(ctx context.Context, config types.ConnectionConfig) (s
 		Port:   port,
 		APIKey: config.APIKey,
 		UseTLS: config.UseTLS,
+		GrpcOptions: []grpc.DialOption{
+			grpc.WithContextDialer(secutils.SSRFSafeGRPCDialer),
+		},
 	})
 	if err != nil {
 		return "", errors.NewBadRequestError("failed to create qdrant client: invalid configuration")
@@ -160,11 +178,8 @@ func testQdrantConnection(ctx context.Context, config types.ConnectionConfig) (s
 }
 
 func testMilvusConnection(ctx context.Context, config types.ConnectionConfig) (string, error) {
-	// Use TCP dial instead of the Milvus SDK to avoid protobuf namespace conflict
-	// between milvus-proto and qdrant-client (both register "common.proto").
-	// A TCP dial is sufficient for connectivity verification; the Milvus SDK client
-	// creation in container.go (PR 3) will validate full gRPC connectivity.
-	// Version detection is not possible with TCP dial alone.
+	// The same SDK handshake used by the runtime is needed here: a TCP dial can
+	// succeed even when Milvus rejects the configured credentials or database.
 	testCtx, cancel := context.WithTimeout(ctx, connectionTestTimeout)
 	defer cancel()
 
@@ -173,12 +188,37 @@ func testMilvusConnection(ctx context.Context, config types.ConnectionConfig) (s
 		addr = "localhost:19530"
 	}
 
-	conn, err := (&net.Dialer{}).DialContext(testCtx, "tcp", addr)
+	client, err := milvusclient.New(testCtx, &milvusclient.ClientConfig{
+		Address:  addr,
+		Username: config.Username,
+		Password: config.Password,
+		DBName:   config.Database,
+		DialOptions: []grpc.DialOption{
+			grpc.WithContextDialer(secutils.SSRFSafeGRPCDialer),
+		},
+	})
 	if err != nil {
-		logger.Warnf(ctx, "Milvus connection test failed: %v", err)
-		return "", errors.NewBadRequestError("failed to connect to milvus: connection refused or server unreachable")
+		logger.Warnf(ctx, "Milvus connection test failed (gRPC status: %s)", status.Code(err))
+		switch status.Code(err) {
+		case codes.Unauthenticated:
+			return "", errors.NewBadRequestError(
+				"failed to connect to milvus: authentication failed; check username and password",
+			)
+		case codes.PermissionDenied:
+			return "", errors.NewBadRequestError("failed to connect to milvus: permission denied; check user access")
+		case codes.NotFound:
+			return "", errors.NewBadRequestError("failed to connect to milvus: database not found; check database name")
+		default:
+			return "", errors.NewBadRequestError(
+				"failed to connect to milvus: server unreachable or connection configuration invalid",
+			)
+		}
 	}
-	defer conn.Close()
+	defer func() {
+		if closeErr := client.Close(context.Background()); closeErr != nil {
+			logger.Warnf(ctx, "Failed to close Milvus connection test client: %v", closeErr)
+		}
+	}()
 
 	return "", nil
 }
@@ -190,6 +230,9 @@ func testTencentVectorDBConnection(ctx context.Context, config types.ConnectionC
 	client, err := tcvectordb.NewRpcClient(config.Addr, config.Username, config.APIKey, &tcvectordb.ClientOption{
 		ReadConsistency: tcvectordb.EventualConsistency,
 		Timeout:         connectionTestTimeout,
+		Transport: &secutils.SSRFValidatingRoundTripper{
+			Base: secutils.NewSSRFSafeTransport(secutils.DefaultSSRFSafeHTTPClientConfig()),
+		},
 	})
 	if err != nil {
 		logger.Warnf(ctx, "Tencent VectorDB connection test failed: %v", err)
@@ -222,7 +265,8 @@ func testWeaviateConnection(ctx context.Context, config types.ConnectionConfig) 
 	}
 
 	weaviateCfg := weaviate.Config{
-		Host: host,
+		Host:             host,
+		ConnectionClient: secutils.NewSSRFSafeHTTPClient(secutils.DefaultSSRFSafeHTTPClientConfig()),
 		GrpcConfig: &wgrpc.Config{
 			Host: grpcAddress,
 		},
@@ -280,7 +324,8 @@ func testDorisConnection(ctx context.Context, config types.ConnectionConfig) (st
 	cfg := mysql.NewConfig()
 	cfg.User = config.Username
 	cfg.Passwd = config.Password
-	cfg.Net = "tcp"
+	secutils.RegisterMySQLSSRFDialer()
+	cfg.Net = secutils.MySQLSSRFNetwork
 	cfg.Addr = config.Addr
 	cfg.DBName = database
 	cfg.Timeout = 5 * time.Second
@@ -304,4 +349,24 @@ func testDorisConnection(ctx context.Context, config types.ConnectionConfig) (st
 		return strings.TrimSpace(version[i+len("Doris-"):]), nil
 	}
 	return version, nil
+}
+
+// testOpenSearchConnection verifies the cluster is reachable, runs a
+// supported OpenSearch version, and has the k-NN plugin installed. The driver
+// owns the probe logic; a generic message is returned on failure so cluster
+// internals are not surfaced to the API caller.
+func testOpenSearchConnection(ctx context.Context, config types.ConnectionConfig) (string, error) {
+	if config.Addr == "" {
+		return "", errors.NewBadRequestError("failed to create opensearch connection: addr is required")
+	}
+	testCtx, cancel := context.WithTimeout(ctx, connectionTestTimeout)
+	defer cancel()
+	if err := openSearchRepo.TestConnection(testCtx, &config); err != nil {
+		logger.Warnf(ctx, "OpenSearch connection test failed: %v", err)
+		return "", errors.NewBadRequestError(
+			"failed to connect to opensearch: check address, credentials, version (>= 2.4), and that the k-NN plugin is installed")
+	}
+	// Version is detected during the probe but not surfaced here; lazy index
+	// creation re-validates on first use.
+	return "", nil
 }

@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"regexp"
+	"slices"
 	"strings"
 	"sync"
 
@@ -49,12 +51,12 @@ func NewAdapter(client *Client, outgoingToken, botUserID string, postReplyToMain
 
 // outgoingPayload matches Mattermost outgoing webhook parameters (JSON or form).
 type outgoingPayload struct {
-	Token      string   `json:"token"`
-	UserID     string   `json:"user_id"`
-	UserName   string   `json:"user_name"`
-	ChannelID  string   `json:"channel_id"`
-	PostID     string   `json:"post_id"`
-	Text       string   `json:"text"`
+	Token      string          `json:"token"`
+	UserID     string          `json:"user_id"`
+	UserName   string          `json:"user_name"`
+	ChannelID  string          `json:"channel_id"`
+	PostID     string          `json:"post_id"`
+	Text       string          `json:"text"`
 	RootID     string          `json:"root_id"`
 	FileIDsRaw json.RawMessage `json:"file_ids"`
 }
@@ -67,7 +69,38 @@ func (a *Adapter) HandleURLVerification(c *gin.Context) bool {
 	return false
 }
 
+var mattermostID = regexp.MustCompile(`^[a-zA-Z0-9_-]+$`)
+
+func validMattermostID(id string) bool { return mattermostID.MatchString(id) }
+
+// The webhook token authenticates the integration. Verify attachment references
+// against the original post before exercising the bot's file permissions.
+func (a *Adapter) verifyAttachments(ctx context.Context, payload *outgoingPayload, files []string) error {
+	if payload.UserID == "" || payload.ChannelID == "" || a.client == nil {
+		return fmt.Errorf("missing Mattermost attachment identity")
+	}
+	post, err := a.client.getPostMetadata(ctx, payload.PostID)
+	if err != nil {
+		return fmt.Errorf("verify Mattermost attachment post: %w", err)
+	}
+	if post.ChannelID != payload.ChannelID || post.UserID != payload.UserID ||
+		(payload.RootID != "" && payload.RootID != post.RootID) {
+		return fmt.Errorf("mattermost attachment post identity mismatch")
+	}
+	for _, id := range files {
+		if !validMattermostID(id) || !slices.Contains(post.FileIDs, id) {
+			return fmt.Errorf("attachment is not part of the Mattermost post")
+		}
+	}
+	payload.RootID = post.RootID
+	if payload.RootID == "" {
+		payload.RootID = post.ID
+	}
+	return nil
+}
+
 func (a *Adapter) VerifyCallback(c *gin.Context) error {
+	im.LimitWebhookBody(c)
 	bodyBytes, err := io.ReadAll(c.Request.Body)
 	if err != nil {
 		return fmt.Errorf("read body: %w", err)
@@ -79,7 +112,7 @@ func (a *Adapter) VerifyCallback(c *gin.Context) error {
 		return fmt.Errorf("parse outgoing payload: %w", err)
 	}
 
-	if a.outgoingToken != "" && payload.Token != a.outgoingToken {
+	if a.outgoingToken == "" || payload.Token != a.outgoingToken {
 		return fmt.Errorf("invalid outgoing webhook token")
 	}
 
@@ -87,6 +120,7 @@ func (a *Adapter) VerifyCallback(c *gin.Context) error {
 }
 
 func (a *Adapter) ParseCallback(c *gin.Context) (*im.IncomingMessage, error) {
+	im.LimitWebhookBody(c)
 	bodyBytes, err := io.ReadAll(c.Request.Body)
 	if err != nil {
 		return nil, fmt.Errorf("read body: %w", err)
@@ -103,7 +137,13 @@ func (a *Adapter) ParseCallback(c *gin.Context) (*im.IncomingMessage, error) {
 		return nil, nil
 	}
 
-	if strings.TrimSpace(payload.Text) == "" && len(parseFileIDs(payload.FileIDsRaw)) == 0 {
+	fileIDs := parseFileIDs(payload.FileIDsRaw)
+	if len(fileIDs) > 0 {
+		if err := a.verifyAttachments(c.Request.Context(), payload, fileIDs); err != nil {
+			return nil, err
+		}
+	}
+	if strings.TrimSpace(payload.Text) == "" && len(fileIDs) == 0 {
 		logger.Infof(c.Request.Context(), "[Mattermost] Skip callback: empty text and no file_ids")
 		return nil, nil
 	}
@@ -140,7 +180,6 @@ func (a *Adapter) ParseCallback(c *gin.Context) (*im.IncomingMessage, error) {
 		},
 	}
 
-	fileIDs := parseFileIDs(payload.FileIDsRaw)
 	if len(fileIDs) > 0 {
 		msg.MessageType = im.MessageTypeFile
 		msg.FileKey = fileIDs[0]
@@ -262,7 +301,7 @@ func (a *Adapter) StartStream(ctx context.Context, incoming *im.IncomingMessage)
 		threadRoot = incoming.Extra[extraKeyThreadRoot]
 	}
 
-	postID, err := a.client.CreatePost(ctx, channelID, threadRoot, "正在思考...")
+	postID, err := a.client.CreatePost(ctx, channelID, threadRoot, im.ThinkingPlaceholder(ctx))
 	if err != nil {
 		return "", err
 	}
@@ -276,8 +315,8 @@ func (a *Adapter) StartStream(ctx context.Context, incoming *im.IncomingMessage)
 	return streamID, nil
 }
 
-func (a *Adapter) SendStreamChunk(ctx context.Context, incoming *im.IncomingMessage, streamID string, content string) error {
-	if content == "" {
+func (a *Adapter) UpdateStreamContent(ctx context.Context, incoming *im.IncomingMessage, streamID string, fullContent string) error {
+	if fullContent == "" {
 		return nil
 	}
 
@@ -289,15 +328,23 @@ func (a *Adapter) SendStreamChunk(ctx context.Context, incoming *im.IncomingMess
 	}
 
 	state.mu.Lock()
-	state.content.WriteString(content)
-	full := state.content.String()
+	state.content.Reset()
+	state.content.WriteString(fullContent)
 	postID := state.postID
 	state.mu.Unlock()
 
-	if err := a.client.PatchPostMessage(ctx, postID, full); err != nil {
+	if err := a.client.PatchPostMessage(ctx, postID, fullContent); err != nil {
 		logger.Warnf(ctx, "[Mattermost] Patch post failed: %v", err)
 	}
 	return nil
+}
+
+func (a *Adapter) FinalizeStream(ctx context.Context, incoming *im.IncomingMessage, streamID string, finalContent string) error {
+	return a.UpdateStreamContent(ctx, incoming, streamID, finalContent)
+}
+
+func (a *Adapter) SendStreamChunk(ctx context.Context, incoming *im.IncomingMessage, streamID string, content string) error {
+	return a.UpdateStreamContent(ctx, incoming, streamID, content)
 }
 
 func (a *Adapter) EndStream(ctx context.Context, incoming *im.IncomingMessage, streamID string) error {

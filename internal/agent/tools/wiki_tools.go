@@ -3,11 +3,17 @@ package tools
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"regexp"
+	"sort"
 	"strings"
 	"sync"
+	"unicode/utf8"
 
+	"github.com/Tencent/WeKnora/internal/application/repository"
+	"github.com/Tencent/WeKnora/internal/logger"
+	"github.com/Tencent/WeKnora/internal/searchutil"
 	"github.com/Tencent/WeKnora/internal/types"
 	"github.com/Tencent/WeKnora/internal/types/interfaces"
 )
@@ -99,20 +105,82 @@ func renderIndexOverviewForAgent(resp *types.WikiIndexResponse) string {
 //     When non-empty, a wiki page is only surfaced if its SourceRefs
 //     intersect this set. Used to honour user-level @mentions that pin the
 //     search to specific documents inside a KB.
+//   - TagIDs: OPTIONAL whitelist of document tags. When non-empty, a wiki page
+//     is only surfaced if at least one of its SourceRefs belongs to any tag.
 type WikiScope struct {
 	KnowledgeBaseID string
 	KnowledgeIDs    []string
+	TagIDs          []string
 }
 
 // NewWikiScopesFromKBIDs is a convenience constructor for callers that only
 // carry plain KB IDs and don't need per-document filtering (e.g. legacy tests).
 func NewWikiScopesFromKBIDs(kbIDs []string) []WikiScope {
-	scopes := make([]WikiScope, 0, len(kbIDs))
-	for _, id := range kbIDs {
-		if id == "" {
+	// Deduplicate defensively: resolveUniqueWikiPage counts one hit per scope
+	// as a distinct owner, so a duplicated KB ID would misreport a unique slug
+	// as ambiguous.
+	deduped := dedupNonEmptyStrings(kbIDs)
+	scopes := make([]WikiScope, 0, len(deduped))
+	for _, id := range deduped {
+		scopes = append(scopes, WikiScope{KnowledgeBaseID: id})
+	}
+	return scopes
+}
+
+// NewWikiScopesFromSearchTargets merges all targets for a Wiki KB into one
+// scope. SearchTargets are alternatives selected by the user, so document and
+// tag constraints are combined as a union; an unrestricted whole-KB target
+// supersedes narrower targets for that KB.
+func NewWikiScopesFromSearchTargets(searchTargets types.SearchTargets, wikiKBIDs []string) []WikiScope {
+	allowed := make(map[string]struct{}, len(wikiKBIDs))
+	for _, kbID := range dedupNonEmptyStrings(wikiKBIDs) {
+		allowed[kbID] = struct{}{}
+	}
+	type accumulatedScope struct {
+		WikiScope
+		unrestricted bool
+	}
+	byKB := make(map[string]*accumulatedScope, len(allowed))
+	for _, target := range searchTargets {
+		if target == nil {
 			continue
 		}
-		scopes = append(scopes, WikiScope{KnowledgeBaseID: id})
+		if _, ok := allowed[target.KnowledgeBaseID]; !ok {
+			continue
+		}
+		targetKnowledgeIDs, targetTagIDs := searchTargetScope(target)
+		wholeKB := searchTargetIsWholeKB(target)
+		if !wholeKB && len(targetKnowledgeIDs) == 0 && len(targetTagIDs) == 0 {
+			// A malformed empty document target must not silently become
+			// whole-KB authorization.
+			continue
+		}
+		scope := byKB[target.KnowledgeBaseID]
+		if scope == nil {
+			scope = &accumulatedScope{WikiScope: WikiScope{KnowledgeBaseID: target.KnowledgeBaseID}}
+			byKB[target.KnowledgeBaseID] = scope
+		}
+		if wholeKB {
+			scope.unrestricted = true
+			continue
+		}
+		scope.KnowledgeIDs = append(scope.KnowledgeIDs, targetKnowledgeIDs...)
+		scope.TagIDs = append(scope.TagIDs, targetTagIDs...)
+	}
+
+	scopes := make([]WikiScope, 0, len(allowed))
+	for _, kbID := range dedupNonEmptyStrings(wikiKBIDs) {
+		scope := byKB[kbID]
+		if scope == nil {
+			continue
+		}
+		if scope.unrestricted {
+			scopes = append(scopes, WikiScope{KnowledgeBaseID: kbID})
+			continue
+		}
+		scope.KnowledgeIDs = dedupNonEmptyStrings(scope.KnowledgeIDs)
+		scope.TagIDs = dedupNonEmptyStrings(scope.TagIDs)
+		scopes = append(scopes, scope.WikiScope)
 	}
 	return scopes
 }
@@ -139,39 +207,14 @@ func scopeKnowledgeFilter(scope WikiScope) (map[string]bool, bool) {
 	return set, true
 }
 
-// extractSourceKnowledgeIDs parses SourceRefs ("uuid" or "uuid|title") and
-// returns the bare knowledge IDs.
-func extractSourceKnowledgeIDs(page *types.WikiPage) []string {
-	if page == nil || len(page.SourceRefs) == 0 {
-		return nil
-	}
-	ids := make([]string, 0, len(page.SourceRefs))
-	for _, ref := range page.SourceRefs {
-		kid := ref
-		if pipeIdx := strings.Index(ref, "|"); pipeIdx > 0 {
-			kid = ref[:pipeIdx]
-		}
-		if kid != "" {
-			ids = append(ids, kid)
-		}
-	}
-	return ids
-}
-
-// isStructuralPage reports whether a page is a wiki-level structural/meta
-// page (index, log) rather than a content page tied to specific source
-// documents. Structural pages are never filtered by knowledge_ids scope —
-// they describe wiki topology (TOC, operation log) and must remain reachable
-// even when the user has pinned specific documents.
+// isStructuralPage reports whether a page is the wiki-level index rather than
+// a content page tied to specific source documents. The index is never
+// filtered by knowledge_ids scope because it describes wiki topology.
 func isStructuralPage(page *types.WikiPage) bool {
 	if page == nil {
 		return false
 	}
-	switch page.PageType {
-	case types.WikiPageTypeIndex, types.WikiPageTypeLog:
-		return true
-	}
-	return false
+	return page.PageType == types.WikiPageTypeIndex
 }
 
 // registerLinkedSlugs records the KB that owns this page for every slug the
@@ -203,28 +246,15 @@ func registerLinkedSlugs(foundKBs map[string][]string, page *types.WikiPage, kbI
 	}
 }
 
-// pageIntersectsKnowledgeIDs reports whether the page should pass the
-// knowledge-ID scope filter.
-//
-//   - Empty allowed set = "no filter" → always true.
-//   - Structural pages (index/log) are always surfaced so the model can still
-//     navigate wiki topology under a pinned-doc scope.
-//   - Pages with no SourceRefs at all are conservatively allowed through: the
-//     filter is meant to narrow document-derived content, not hide metadata
-//     pages that happen to have empty refs.
-//   - Otherwise, at least one of the page's SourceRefs must be in allowed.
+// pageIntersectsKnowledgeIDs reports whether at least one of the page's source
+// documents is in the allowed whitelist. Callers must already have established
+// that the page has attributable provenance; pagePassesWikiScope owns the
+// fail-closed handling of structural and uncited pages.
 func pageIntersectsKnowledgeIDs(page *types.WikiPage, allowed map[string]bool) bool {
 	if len(allowed) == 0 {
 		return true
 	}
-	if isStructuralPage(page) {
-		return true
-	}
-	ids := extractSourceKnowledgeIDs(page)
-	if len(ids) == 0 {
-		return true
-	}
-	for _, kid := range ids {
+	for _, kid := range page.SourceKnowledgeIDs() {
 		if allowed[kid] {
 			return true
 		}
@@ -232,159 +262,140 @@ func pageIntersectsKnowledgeIDs(page *types.WikiPage, allowed map[string]bool) b
 	return false
 }
 
-type wikiReadPageTool struct {
-	BaseTool
-	wikiService interfaces.WikiPageService
-	scopes      []WikiScope
-	seenLinks   map[string]bool
-	mu          sync.Mutex
+const (
+	// wikiScopedSearchOverfetch and wikiScopedSearchMaxFetch bound how many
+	// pages a scoped wiki_search asks for before filtering by scope.
+	wikiScopedSearchOverfetch = 5
+	wikiScopedSearchMaxFetch  = 100
+)
+
+// WikiPageInScope applies the same source-document and tag restrictions used
+// by Wiki reads to page metadata surfaced outside the tool execution path.
+func WikiPageInScope(
+	ctx context.Context, page *types.WikiPage, scope WikiScope, knowledgeService interfaces.KnowledgeService,
+) (bool, error) {
+	if page == nil || (page.KnowledgeBaseID != "" && page.KnowledgeBaseID != scope.KnowledgeBaseID) {
+		return false, nil
+	}
+	var fetchTags knowledgeTagsFetcher
+	if knowledgeService != nil {
+		fetchTags = knowledgeService.GetKnowledgeTags
+	}
+	return pagePassesWikiScope(ctx, page, scope, fetchTags)
 }
 
-func NewWikiReadPageTool(wikiService interfaces.WikiPageService, scopes []WikiScope) types.Tool {
-	return &wikiReadPageTool{
-		BaseTool: NewBaseTool(
-			ToolWikiReadPage,
-			`Read one or more wiki pages by their slugs. Returns the full markdown content, metadata, and links.
-Use this to read specific wiki pages when you know their slug (e.g. "entity/acme-corp", "concept/rag").
-When the same slug exists in multiple knowledge bases, all matching pages are returned (each tagged with its knowledge_base_id). Pass "knowledge_base_id" to limit to a specific KB.`,
-			json.RawMessage(`{
-  "type": "object",
-  "properties": {
-    "slugs": {
-      "type": "array",
-      "items": { "type": "string" },
-      "description": "List of wiki page slugs to read (e.g. ['entity/acme-corp', 'index'])"
-    },
-    "knowledge_base_id": {
-      "type": "string",
-      "description": "Optional: specific knowledge base ID. If omitted, reads the slug from every wiki KB in scope (all matches returned)."
-    }
-  },
-  "required": ["slugs"]
-}`),
-		),
-		wikiService: wikiService,
-		scopes:      scopes,
-		seenLinks:   make(map[string]bool),
+func pagePassesWikiScope(
+	ctx context.Context,
+	page *types.WikiPage,
+	scope WikiScope,
+	fetchTags knowledgeTagsFetcher,
+) (bool, error) {
+	allowed, hasKnowledgeFilter := scopeKnowledgeFilter(scope)
+	tagIDs := dedupNonEmptyStrings(scope.TagIDs)
+	if !hasKnowledgeFilter && len(tagIDs) == 0 {
+		return true, nil
 	}
+	// Under a document/tag-constrained scope, every surfaced page must prove
+	// provenance. Structural pages and uncited pages describe the whole Wiki
+	// and cannot be safely attributed to the selected subset; wiki_search is
+	// still available for scoped discovery.
+	if isStructuralPage(page) {
+		return false, nil
+	}
+	sourceKnowledgeIDs := page.SourceKnowledgeIDs()
+	if len(sourceKnowledgeIDs) == 0 {
+		return false, nil
+	}
+	if hasKnowledgeFilter && pageIntersectsKnowledgeIDs(page, allowed) {
+		return true, nil
+	}
+	if len(tagIDs) == 0 {
+		return false, nil
+	}
+	matches, err := knowledgeIDsMatchingAnyTag(ctx, sourceKnowledgeIDs, tagIDs, fetchTags)
+	if err != nil {
+		return false, err
+	}
+	return len(matches) > 0, nil
 }
 
-// seenLinkKey builds a dedupe key scoped to a knowledge base so that identical
-// slugs from different KBs are not collapsed into a single "already seen" entry.
-func seenLinkKey(kbID, slug string) string {
-	return kbID + "\x00" + slug
+const (
+	// wikiMaxLinkSummaries bounds how many neighbour summaries are inlined per
+	// link section, and wikiLinkSummaryMaxRunes bounds each one. A hub page can
+	// carry dozens of links, and inlining every full summary used to spend more
+	// of the output budget than the page bodies the caller asked for.
+	wikiMaxLinkSummaries    = 20
+	wikiLinkSummaryMaxRunes = 150
+
+	// wikiMinPageBody is the smallest body slice worth rendering. When the
+	// budget cannot give every resolved page at least this much, trailing pages
+	// are named in <omitted_pages> instead of being cut mid-tag: a half-rendered
+	// <wiki_page> is unparseable for the UI and silently misleading to the model.
+	wikiMinPageBody = 400
+
+	// wikiBudgetReserve holds back room for the <errors>, <truncated_pages> and
+	// <omitted_pages> trailers appended after the pages are rendered. It covers
+	// their fixed text and the few slugs an ordinary batch names; the slug lines
+	// themselves are charged exactly once they outgrow this reserve, because a
+	// wide batch can name a page per line (wikiReadPageTrailerBound).
+	wikiBudgetReserve = 600
+
+	// wikiOmittedBodyMarker stands in for a body the budget cannot start to
+	// hold. A page carrying it is the smallest render the page section can
+	// produce, so it also sets the floor below which a page is dropped by name
+	// instead of being emitted oversized.
+	wikiOmittedBodyMarker = "(body omitted: output budget exhausted)"
+
+	// wikiCompactTrailerMaxLines is the most slug lines the compact trailers
+	// list in total once the full trailers no longer fit the ceiling. Each list
+	// names up to its share of the allowance and summarises the rest as
+	// "... and N more": the count still tells the model that pages were cut or
+	// dropped, and the block keeps a size the page budget can be charged for.
+	wikiCompactTrailerMaxLines = 12
+
+	// wikiCompactErrorRunes clips one error line of the compact trailers.
+	// Errors carry free text, so a fixed per-line width is what keeps that
+	// block bounded.
+	wikiCompactErrorRunes = 80
+
+	// The trailers appended after the pages. Each names one slug per line, so
+	// their size grows with the batch and wikiBudgetReserve is only a floor.
+	wikiTruncatedTrailer = "\n\n<truncated_pages reason=\"output budget exceeded\">\n%s\n</truncated_pages>" +
+		"\n<hint>Only the head and tail of these pages are shown; the middle was cut to " +
+		"fit the output budget. Read each slug on its own before rewriting it with " +
+		"wiki_write_page, which replaces the whole page.</hint>"
+	wikiOmittedTrailer = "\n\n<omitted_pages reason=\"output budget exceeded\">\n%s\n</omitted_pages>" +
+		"\n<hint>These pages were resolved but not rendered. " +
+		"Call wiki_read_page again with fewer slugs to read them.</hint>"
+	wikiErrorsTrailer = "\n\n<errors>\n%s\n</errors>"
+
+	// The same trailers with one-line hints, used only when the ceiling is too
+	// small for the full text plus the page it describes. The tag names, order
+	// and reason attribute stay identical so the UI and the model read them the
+	// same way.
+	wikiTruncatedTrailerCompact = "\n\n<truncated_pages reason=\"output budget exceeded\">\n%s\n</truncated_pages>" +
+		"\n<hint>Only the head and tail of these pages are shown; read each one on its own " +
+		"before rewriting it with wiki_write_page.</hint>"
+	wikiOmittedTrailerCompact = "\n\n<omitted_pages reason=\"output budget exceeded\">\n%s\n</omitted_pages>" +
+		"\n<hint>These pages were not rendered; read them with fewer slugs at a time.</hint>"
+
+	// wikiTrailerMoreFormat summarises the slugs a compact trailer cannot name.
+	wikiTrailerMoreFormat = "... and %d more"
+)
+
+// pendingWikiPage is a resolved page whose neighbour summaries, sources and
+// body have been gathered but whose rendered size is not yet decided.
+type pendingWikiPage struct {
+	page     *types.WikiPage
+	kbID     string
+	outLinks []string
+	inLinks  []string
+	sources  []string
+	body     string
 }
 
-func (t *wikiReadPageTool) Execute(ctx context.Context, args json.RawMessage) (*types.ToolResult, error) {
-	var params struct {
-		Slug            any    `json:"slug"`
-		Slugs           any    `json:"slugs"`
-		KnowledgeBaseID string `json:"knowledge_base_id"`
-	}
-	if err := json.Unmarshal(args, &params); err != nil {
-		return &types.ToolResult{Success: false, Error: "Invalid parameters: " + err.Error()}, nil
-	}
-
-	var slugsToFetch []string
-	slugsToFetch = append(slugsToFetch, parseStringOrArray(params.Slugs)...)
-	slugsToFetch = append(slugsToFetch, parseStringOrArray(params.Slug)...)
-
-	if len(slugsToFetch) == 0 {
-		return &types.ToolResult{Success: false, Error: "Missing 'slugs' parameter"}, nil
-	}
-
-	// Build effective scope list. If the caller pinned a knowledge_base_id,
-	// limit to that KB while preserving any scope-level knowledge_ids filter
-	// (the filter itself is never exposed as a tool argument — it comes from
-	// the server-side scope so the model doesn't have to reason about it).
-	effectiveScopes := t.scopes
-	if params.KnowledgeBaseID != "" {
-		filtered := make([]WikiScope, 0, 1)
-		for _, sc := range t.scopes {
-			if sc.KnowledgeBaseID == params.KnowledgeBaseID {
-				filtered = append(filtered, sc)
-				break
-			}
-		}
-		if len(filtered) == 0 {
-			// Not in the agent's scope list — still allow direct addressing
-			// but without any pin (scopes were the source of the pin).
-			filtered = append(filtered, WikiScope{KnowledgeBaseID: params.KnowledgeBaseID})
-		}
-		effectiveScopes = filtered
-	}
-
-	var outputs []string
-	var errs []string
-	// Per-slug list of KB IDs where the slug was found. A slug may exist in
-	// multiple KBs when the agent has several wiki KBs in scope.
-	foundKBs := make(map[string][]string)
-
-	formatLinks := func(slugs []string, kbID string) []string {
-		var descs []string
-		for _, s := range slugs {
-			key := seenLinkKey(kbID, s)
-			t.mu.Lock()
-			seen := t.seenLinks[key]
-			t.seenLinks[key] = true
-			t.mu.Unlock()
-
-			if seen {
-				// We already injected the summary for this link in this session (within the same KB)
-				descs = append(descs, fmt.Sprintf("[[%s]] (summary omitted, already seen)", s))
-			} else {
-				if linkPage, err := t.wikiService.GetPageBySlug(ctx, kbID, s); err == nil && linkPage != nil {
-					descs = append(descs, fmt.Sprintf("[[%s]] (%s)", s, linkPage.Summary))
-				} else {
-					descs = append(descs, fmt.Sprintf("[[%s]]", s))
-				}
-			}
-		}
-		if len(descs) == 0 {
-			return []string{"(none)"}
-		}
-		return descs
-	}
-
-	renderPage := func(page *types.WikiPage, kbID string) string {
-		outLinksDesc := formatLinks(page.OutLinks, kbID)
-		inLinksDesc := formatLinks(page.InLinks, kbID)
-
-		// Render source refs
-		var sourcesDesc []string
-		if len(page.SourceRefs) > 0 {
-			for _, ref := range page.SourceRefs {
-				// SourceRefs might be "knowledgeID" or "knowledgeID|Title"
-				kid := ref
-				title := ""
-				if pipeIdx := strings.Index(ref, "|"); pipeIdx > 0 {
-					kid = ref[:pipeIdx]
-					title = ref[pipeIdx+1:]
-				}
-				if title != "" {
-					sourcesDesc = append(sourcesDesc, fmt.Sprintf(`<source knowledge_id="%s">%s</source>`, kid, title))
-				} else {
-					sourcesDesc = append(sourcesDesc, fmt.Sprintf(`<source knowledge_id="%s"/>`, kid))
-				}
-			}
-		}
-
-		// Index page special-case. wiki_pages.content used to hold
-		// "intro + full directory" markdown; on big KBs that was a
-		// multi-MB blob the LLM had no hope of reading end-to-end.
-		// After the index refactor, content holds only the intro, and
-		// the directory is assembled on demand. Surface a bounded
-		// top-K overview so the agent still sees the wiki's shape
-		// without overflowing its context window — the explicit hint
-		// steers the model to wiki_search for deeper exploration.
-		contentBody := page.Content
-		if page.PageType == types.WikiPageTypeIndex {
-			if overview, err := t.wikiService.GetIndexView(ctx, kbID, nil, wikiIndexAgentTopK, ""); err == nil && overview != nil {
-				contentBody = renderIndexOverviewForAgent(overview)
-			}
-		}
-
-		return fmt.Sprintf(`<wiki_page>
+func (p pendingWikiPage) render(body string) string {
+	return fmt.Sprintf(`<wiki_page>
 <metadata>
 <knowledge_base_id>%s</knowledge_base_id>
 <link>[[%s|%s]]</link>
@@ -405,61 +416,650 @@ func (t *wikiReadPageTool) Execute(ctx context.Context, args json.RawMessage) (*
 %s
 </content>
 </wiki_page>`,
-			kbID,
-			page.Slug, page.Title, page.PageType,
-			strings.Join(page.Aliases, ", "),
-			strings.Join(outLinksDesc, ", "),
-			strings.Join(inLinksDesc, ", "),
-			strings.Join(sourcesDesc, "\n"),
-			page.Summary,
-			contentBody,
-		)
+		p.kbID,
+		p.page.Slug, p.page.Title, p.page.PageType,
+		strings.Join(p.page.Aliases, ", "),
+		strings.Join(p.outLinks, ", "),
+		strings.Join(p.inLinks, ", "),
+		strings.Join(p.sources, "\n"),
+		p.page.Summary,
+		body,
+	)
+}
+
+// renderWikiPagesWithinBudget renders a batch of pages so that the result fits
+// the tool output ceiling with every page still well-formed. Pages are trimmed
+// by fair-sharing the body budget, and only when even a minimal body no longer
+// fits are trailing pages dropped — by name, so the model knows to re-read them.
+// The last page survives on a stub body; below that floor it is dropped by name
+// too, so the result never overruns the ceiling.
+//
+// reserve is the room held back for the trailers appended after the pages
+// (wikiBudgetReserve for a normal batch).
+//
+// It returns the joined output plus the slugs whose body was trimmed and the
+// slugs that were not rendered at all.
+// wikiResourceRefCollector deduplicates canonical resource:// handles returned
+// in rendered wiki output, pairing each handle with the exact knowledge base
+// that produced it so multi-KB batches never cross-attribute evidence.
+type wikiResourceRefCollector struct {
+	seen map[string]struct{}
+	refs []map[string]interface{}
+}
+
+func (c *wikiResourceRefCollector) addFromText(kbID, text string) {
+	kbID = strings.TrimSpace(kbID)
+	if kbID == "" || text == "" {
+		return
+	}
+	for _, ref := range types.ScanResourceReferences(text) {
+		key := kbID + "\x00" + ref
+		if c.seen == nil {
+			c.seen = make(map[string]struct{})
+		}
+		if _, exists := c.seen[key]; exists {
+			continue
+		}
+		c.seen[key] = struct{}{}
+		c.refs = append(c.refs, map[string]interface{}{
+			"knowledge_base_id": kbID,
+			"url":               ref,
+		})
+	}
+}
+
+func renderWikiPagesWithinBudget(
+	pages []pendingWikiPage, budget, reserve int,
+) (string, []string, []string, []map[string]interface{}) {
+	if len(pages) == 0 {
+		return "", nil, nil, nil
+	}
+
+	const separator = "\n\n"
+	separatorCost := utf8.RuneCountInString(separator)
+
+	rendered := make([]string, len(pages))
+	bodySizes := make([]int, len(pages))
+	overheads := make([]int, len(pages))
+	total := separatorCost * (len(pages) - 1)
+	for i, p := range pages {
+		rendered[i] = p.render(p.body)
+		size := utf8.RuneCountInString(rendered[i])
+		bodySizes[i] = utf8.RuneCountInString(p.body)
+		overheads[i] = size - bodySizes[i]
+		total += size
+	}
+
+	usable := budget - reserve
+	if usable <= 0 {
+		// No room for a page at all: name them all as omitted rather than hand
+		// back an oversized render for the registry to cut mid-tag.
+		omitted := make([]string, 0, len(pages))
+		for _, p := range pages {
+			omitted = append(omitted, p.page.Slug)
+		}
+		return "", nil, omitted, nil
+	}
+	if total <= usable {
+		var refs wikiResourceRefCollector
+		for i, p := range pages {
+			refs.addFromText(p.kbID, rendered[i])
+		}
+		return strings.Join(rendered, separator), nil, nil, refs.refs
+	}
+
+	fixedCost := func(keep int) int {
+		cost := separatorCost * (keep - 1)
+		for i := 0; i < keep; i++ {
+			cost += overheads[i]
+		}
+		return cost
+	}
+
+	keep := len(pages)
+	for keep > 1 && fixedCost(keep)+keep*wikiMinPageBody > usable {
+		keep--
+	}
+	// The last page survives on a stub body; when even that would overrun the
+	// ceiling the page is dropped by name instead of being emitted oversized.
+	if fixedCost(1)+utf8.RuneCountInString(wikiOmittedBodyMarker) > usable {
+		keep = 0
+	}
+	var omitted []string
+	for _, p := range pages[keep:] {
+		omitted = append(omitted, p.page.Slug)
+	}
+	if keep == 0 {
+		return "", nil, omitted, nil
+	}
+
+	caps := splitBudgetFairly(usable-fixedCost(keep), bodySizes[:keep])
+	outputs := make([]string, keep)
+	var truncated []string
+	var refs wikiResourceRefCollector
+	for i := 0; i < keep; i++ {
+		if caps[i] >= bodySizes[i] {
+			outputs[i] = rendered[i]
+			refs.addFromText(pages[i].kbID, outputs[i])
+			continue
+		}
+		body := wikiOmittedBodyMarker
+		if caps[i] > 0 {
+			body = TruncateToolOutput(pages[i].body, caps[i])
+		}
+		outputs[i] = pages[i].render(body)
+		refs.addFromText(pages[i].kbID, outputs[i])
+		truncated = append(truncated, pages[i].page.Slug)
+	}
+	return strings.Join(outputs, separator), truncated, omitted, refs.refs
+}
+
+// wikiReadPageTrailers renders the trailers appended after the pages: the slugs
+// whose body was cut, the slugs that were not rendered at all, and the lookup
+// errors.
+func wikiReadPageTrailers(errs, truncatedSlugs, omittedSlugs []string) string {
+	var trailers strings.Builder
+	if len(truncatedSlugs) > 0 {
+		fmt.Fprintf(&trailers, wikiTruncatedTrailer, strings.Join(truncatedSlugs, "\n"))
+	}
+	if len(omittedSlugs) > 0 {
+		fmt.Fprintf(&trailers, wikiOmittedTrailer, strings.Join(omittedSlugs, "\n"))
+	}
+	if len(errs) > 0 {
+		fmt.Fprintf(&trailers, wikiErrorsTrailer, strings.Join(errs, "\n"))
+	}
+	return trailers.String()
+}
+
+// wikiReadPageTrailerBound returns the rune size of the largest trailer this
+// batch can produce, for charging the slugs' lines to the page budget up front.
+// A page is either trimmed or dropped but never both, so even though either
+// list can grow to the whole batch, at most one line per resolved page is ever
+// named. The bound is therefore the fixed trailer text plus one line per slug.
+func wikiReadPageTrailerBound(pages []pendingWikiPage, errs []string) int {
+	// Formatting each trailer with an empty slug list yields its fixed text.
+	bound := utf8.RuneCountInString(fmt.Sprintf(wikiTruncatedTrailer, "")) +
+		utf8.RuneCountInString(fmt.Sprintf(wikiOmittedTrailer, ""))
+	if len(errs) > 0 {
+		bound += utf8.RuneCountInString(fmt.Sprintf(wikiErrorsTrailer, strings.Join(errs, "\n")))
+	}
+	for _, p := range pages {
+		bound += utf8.RuneCountInString(p.page.Slug) + 1
+	}
+	return bound
+}
+
+// wikiTrailerSlugBlock renders one entry per line, naming at most maxLines of
+// them and summarising the remainder by count. Nothing is dropped silently: the
+// entries left out are still reported through the tool's Data and the count
+// keeps the truncation visible in the output.
+func wikiTrailerSlugBlock(items []string, maxLines int) string {
+	if maxLines >= len(items) {
+		return strings.Join(items, "\n")
+	}
+	more := fmt.Sprintf(wikiTrailerMoreFormat, len(items)-maxLines)
+	if maxLines <= 0 {
+		return more
+	}
+	return strings.Join(items[:maxLines], "\n") + "\n" + more
+}
+
+// wikiCompactAllowance splits the compact line allowance between the two slug
+// lists, so a batch that both cuts and drops pages still names a page from each
+// category before either list falls back to a count.
+func wikiCompactAllowance(maxLines int) (truncated, omitted int) {
+	truncated = (maxLines + 1) / 2
+	return truncated, maxLines - truncated
+}
+
+// wikiCompactErrorsBlock renders the <errors> body of the compact trailers: one
+// clipped line per error, with the overflow counted.
+func wikiCompactErrorsBlock(errs []string, maxLines int) string {
+	lines := make([]string, 0, len(errs))
+	for _, err := range errs {
+		lines = append(lines, truncateRunes(err, wikiCompactErrorRunes))
+	}
+	return wikiTrailerSlugBlock(lines, maxLines)
+}
+
+// wikiReadPageCompactTrailers renders the same three trailers with bounded
+// lists: each of <truncated_pages> and <omitted_pages> names up to its share of
+// maxLines slugs and counts the rest.
+func wikiReadPageCompactTrailers(errs, truncatedSlugs, omittedSlugs []string, maxLines int) string {
+	truncatedLines, omittedLines := wikiCompactAllowance(maxLines)
+	var trailers strings.Builder
+	if len(truncatedSlugs) > 0 {
+		fmt.Fprintf(&trailers, wikiTruncatedTrailerCompact, wikiTrailerSlugBlock(truncatedSlugs, truncatedLines))
+	}
+	if len(omittedSlugs) > 0 {
+		fmt.Fprintf(&trailers, wikiOmittedTrailerCompact, wikiTrailerSlugBlock(omittedSlugs, omittedLines))
+	}
+	if len(errs) > 0 {
+		fmt.Fprintf(&trailers, wikiErrorsTrailer, wikiCompactErrorsBlock(errs, maxLines))
+	}
+	return trailers.String()
+}
+
+// wikiCompactTrailerBound returns the rune size of the largest trailer the
+// compact form can produce for this batch, so the page budget can be charged
+// for it before rendering. The split between cut and dropped pages is only
+// known after rendering, so both lists are charged their full allowance and
+// both summary lines, even though only one list may end up needing them.
+func wikiCompactTrailerBound(pages []pendingWikiPage, errs []string, maxLines int) int {
+	bound := utf8.RuneCountInString(fmt.Sprintf(wikiTruncatedTrailerCompact, "")) +
+		utf8.RuneCountInString(fmt.Sprintf(wikiOmittedTrailerCompact, ""))
+	if len(errs) > 0 {
+		// The errors are known before the pages are rendered, so their block is
+		// charged exactly rather than bounded.
+		bound += utf8.RuneCountInString(fmt.Sprintf(wikiErrorsTrailer, wikiCompactErrorsBlock(errs, maxLines)))
+	}
+	longest := 0
+	for _, p := range pages {
+		if n := utf8.RuneCountInString(p.page.Slug); n > longest {
+			longest = n
+		}
+	}
+	truncatedLines, omittedLines := wikiCompactAllowance(maxLines)
+	bound += truncatedLines*(longest+1) + omittedLines*(longest+1)
+	more := utf8.RuneCountInString(fmt.Sprintf(wikiTrailerMoreFormat, len(pages))) + 1
+	if truncatedLines < len(pages) {
+		bound += more
+	}
+	if omittedLines < len(pages) {
+		bound += more
+	}
+	return bound
+}
+
+// wikiReadPageRender is one candidate rendering of a batch: the joined output,
+// the slugs it cut and dropped, and whether it stayed within the ceiling. Every
+// candidate renders a different amount of trailer text, so each one leaves the
+// page section a different amount of room; renderWikiReadPageOutput measures
+// them and keeps the one that shows the model the most pages.
+type wikiReadPageRender struct {
+	output    string
+	truncated []string
+	omitted   []string
+	refs      []map[string]interface{}
+	ok        bool
+}
+
+// betterThan reports whether r shows the model strictly more pages than other,
+// or other did not fit the ceiling at all. Ties are not better: the caller
+// keeps the candidate whose trailers say more.
+func (r wikiReadPageRender) betterThan(other wikiReadPageRender) bool {
+	if !r.ok {
+		return false
+	}
+	if !other.ok {
+		return true
+	}
+	return len(r.omitted) < len(other.omitted)
+}
+
+// wikiReadPageFullRender renders the pages and their complete trailers, charging
+// reserve to the trailers.
+func wikiReadPageFullRender(pages []pendingWikiPage, errs []string, budget, reserve int) wikiReadPageRender {
+	output, truncatedSlugs, omittedSlugs, refs := renderWikiPagesWithinBudget(pages, budget, reserve)
+	trailers := wikiReadPageTrailers(errs, truncatedSlugs, omittedSlugs)
+	return wikiReadPageRender{
+		output:    output + trailers,
+		truncated: truncatedSlugs,
+		omitted:   omittedSlugs,
+		refs:      refs,
+		ok:        utf8.RuneCountInString(output)+utf8.RuneCountInString(trailers) <= budget,
+	}
+}
+
+// wikiCompactLines returns the largest slug-line allowance whose trailer bound
+// still fits room, or 0 when not even one line does.
+func wikiCompactLines(pages []pendingWikiPage, errs []string, room int) int {
+	for lines := wikiCompactTrailerMaxLines; lines > 0; lines-- {
+		if wikiCompactTrailerBound(pages, errs, lines) <= room {
+			return lines
+		}
+	}
+	return 0
+}
+
+// renderWikiPagesCompact renders a batch against a ceiling too small to hold
+// the pages plus the full trailers. The largest compact trailer that still
+// leaves the first page its stub body is charged up front, so pages plus
+// trailers are within budget by construction. When even the compact trailers do
+// not fit, a plain sentence stands in for the whole result: it carries no paired
+// markup, so nothing can be left unbalanced.
+func renderWikiPagesCompact(pages []pendingWikiPage, errs []string, budget int) wikiReadPageRender {
+	pageFloor := utf8.RuneCountInString(pages[0].render(wikiOmittedBodyMarker))
+	maxLines := wikiCompactLines(pages, errs, budget-pageFloor)
+	if maxLines == 0 {
+		// No line fits beside the page floor, so the page is out of reach
+		// either way; spend the ceiling on naming as many dropped pages as the
+		// summaries allow.
+		maxLines = wikiCompactLines(pages, errs, budget)
+	}
+	reserve := wikiCompactTrailerBound(pages, errs, maxLines)
+	output, truncatedSlugs, omittedSlugs, refs := renderWikiPagesWithinBudget(pages, budget, reserve)
+	trailers := wikiReadPageCompactTrailers(errs, truncatedSlugs, omittedSlugs, maxLines)
+	if utf8.RuneCountInString(output)+utf8.RuneCountInString(trailers) <= budget {
+		return wikiReadPageRender{
+			output:    output + trailers,
+			truncated: truncatedSlugs,
+			omitted:   omittedSlugs,
+			refs:      refs,
+			ok:        true,
+		}
+	}
+	return wikiReadPageRender{
+		output:    wikiReadPageTinyBudgetNote(len(pages), budget),
+		truncated: truncatedSlugs,
+		omitted:   omittedSlugs,
+		ok:        true,
+	}
+}
+
+// renderWikiReadPageOutput renders the resolved pages and their trailers into
+// one result of at most budget runes, with every <wiki_page> still paired.
+//
+// wikiBudgetReserve is only a floor: <truncated_pages> and <omitted_pages> name
+// one slug per line, so a wide batch outgrows it. The render is therefore also
+// charged the batch-wide trailer bound. When even that leaves room for no page
+// at all, a compact trailer form — capped lists with "... and N more" — is
+// measured too, because a ceiling too small for the full trailers may still
+// hold a page plus the compact ones. Whichever candidate survives shows the
+// model the most pages; the registry's head/tail fallback, which cuts through
+// the page pairs, is never reached.
+func renderWikiReadPageOutput(
+	ctx context.Context,
+	pages []pendingWikiPage,
+	errs []string,
+	budget int,
+) (string, []string, []string, []map[string]interface{}) {
+	first := wikiReadPageFullRender(pages, errs, budget, wikiBudgetReserve)
+	if first.ok && len(first.omitted) == 0 {
+		return first.output, first.truncated, first.omitted, first.refs
+	}
+
+	best := first
+	if reserve := wikiReadPageTrailerBound(pages, errs); reserve < budget {
+		if full := wikiReadPageFullRender(pages, errs, budget, reserve); full.betterThan(best) {
+			best = full
+		}
+	}
+	compacted := false
+	if !best.ok || len(best.omitted) == len(pages) {
+		// The full trailers showed no page at all. The compact ones cost less,
+		// so they may still fit one; when they do not either, the full result
+		// stands because it names every slug in full.
+		if compact := renderWikiPagesCompact(pages, errs, budget); !best.ok || len(compact.omitted) < len(pages) {
+			best, compacted = compact, true
+		}
+	}
+	if compacted {
+		logger.Warnf(ctx, "[Tool][WikiReadPage] output ceiling %d is too small for the full trailers; "+
+			"compacted them over %d resolved page(s), %d rendered",
+			budget, len(pages), len(pages)-len(best.omitted))
+	}
+	return best.output, best.truncated, best.omitted, best.refs
+}
+
+// wikiReadPageTinyBudgetNote is the last resort for a ceiling smaller than the
+// compact trailers themselves. It deliberately uses no tags: a paired tag would
+// have to be cut somewhere, and a half tag is worse than a clipped sentence.
+func wikiReadPageTinyBudgetNote(pages, budget int) string {
+	note := fmt.Sprintf(
+		"wiki_read_page: %d resolved page(s) not shown; the %d rune output budget is too small.",
+		pages, budget,
+	)
+	runes := []rune(note)
+	if budget < len(runes) {
+		runes = runes[:max(budget, 0)]
+	}
+	return string(runes)
+}
+
+type wikiReadPageTool struct {
+	BaseTool
+	wikiService      interfaces.WikiPageService
+	knowledgeService interfaces.KnowledgeService
+	scopes           []WikiScope
+	routes           *WikiRouteResolver
+	seenLinks        map[string]bool
+	mu               sync.Mutex
+}
+
+func NewWikiReadPageTool(
+	wikiService interfaces.WikiPageService,
+	knowledgeService interfaces.KnowledgeService,
+	scopes []WikiScope,
+	routes *WikiRouteResolver,
+) types.Tool {
+	if routes == nil {
+		routes = NewWikiRouteResolver()
+	}
+	return &wikiReadPageTool{
+		BaseTool: NewBaseTool(
+			ToolWikiReadPage,
+			`Read one or more wiki pages by their slugs. Returns the full markdown content, metadata, and links.
+Use this to read specific wiki pages when you know their slug (e.g. "entity/acme-corp", "concept/rag").
+Knowledge-base routing is automatic. Known link/search provenance is preferred; otherwise every wiki knowledge base in scope is checked and ambiguous matches are returned.`,
+			json.RawMessage(`{
+  "type": "object",
+  "properties": {
+    "slugs": {
+      "type": "array",
+      "items": { "type": "string" },
+      "description": "List of wiki page slugs to read (e.g. ['entity/acme-corp', 'index'])"
+    }
+  },
+  "required": ["slugs"]
+}`),
+		),
+		wikiService:      wikiService,
+		knowledgeService: knowledgeService,
+		scopes:           scopes,
+		routes:           routes,
+		seenLinks:        make(map[string]bool),
+	}
+}
+
+// seenLinkKey builds a dedupe key scoped to a knowledge base so that identical
+// slugs from different KBs are not collapsed into a single "already seen" entry.
+func seenLinkKey(kbID, slug string) string {
+	return kbID + "\x00" + slug
+}
+
+func (t *wikiReadPageTool) Execute(ctx context.Context, args json.RawMessage) (*types.ToolResult, error) {
+	var params struct {
+		Slug  any `json:"slug"`
+		Slugs any `json:"slugs"`
+	}
+	if err := json.Unmarshal(args, &params); err != nil {
+		return &types.ToolResult{Success: false, Error: "Invalid parameters: " + err.Error()}, nil
+	}
+
+	var slugsToFetch []string
+	slugsToFetch = append(slugsToFetch, parseStringOrArray(params.Slugs)...)
+	slugsToFetch = append(slugsToFetch, parseStringOrArray(params.Slug)...)
+	// A slug repeated inside `slugs`, or echoed in both `slug` and `slugs`,
+	// would otherwise be rendered twice and spend budget a distinct page needs.
+	slugsToFetch = dedupNonEmptyStrings(slugsToFetch)
+
+	if len(slugsToFetch) == 0 {
+		return &types.ToolResult{Success: false, Error: "Missing 'slugs' parameter"}, nil
+	}
+
+	var pending []pendingWikiPage
+	var errs []string
+	// Per-slug list of KB IDs where the slug was found. A slug may exist in
+	// multiple KBs when the agent has several wiki KBs in scope.
+	foundKBs := make(map[string][]string)
+
+	formatLinks := func(slugs []string, kbID string) []string {
+		var descs []string
+		inlined := 0
+		for _, s := range slugs {
+			if s == "" {
+				continue
+			}
+			// Past the cap the slug alone is enough: the model can always read
+			// a neighbour explicitly, whereas an unbounded link section costs
+			// one query per entry and crowds out the bodies actually requested.
+			if inlined >= wikiMaxLinkSummaries {
+				descs = append(descs, fmt.Sprintf("[[%s]]", s))
+				continue
+			}
+
+			key := seenLinkKey(kbID, s)
+			t.mu.Lock()
+			seen := t.seenLinks[key]
+			t.mu.Unlock()
+			if seen {
+				// We already injected the summary for this link in this session (within the same KB)
+				descs = append(descs, fmt.Sprintf("[[%s]] (summary omitted, already seen)", s))
+				continue
+			}
+
+			linkPage, err := t.wikiService.GetPageBySlug(ctx, kbID, s)
+			if err != nil || linkPage == nil || linkPage.Summary == "" {
+				descs = append(descs, fmt.Sprintf("[[%s]]", s))
+				continue
+			}
+			descs = append(descs, fmt.Sprintf("[[%s]] (%s)", s, truncateRunes(linkPage.Summary, wikiLinkSummaryMaxRunes)))
+			inlined++
+			t.mu.Lock()
+			t.seenLinks[key] = true
+			t.mu.Unlock()
+		}
+		if len(descs) == 0 {
+			return []string{"(none)"}
+		}
+		return descs
+	}
+
+	// resolvePage gathers everything needed to render a page except its final
+	// size. Rendering is deferred until every requested slug has been resolved
+	// so the output budget can be shared across the whole batch.
+	resolvePage := func(page *types.WikiPage, kbID string) pendingWikiPage {
+		resolved := pendingWikiPage{
+			page:     page,
+			kbID:     kbID,
+			outLinks: formatLinks(page.OutLinks, kbID),
+			inLinks:  formatLinks(page.InLinks, kbID),
+			body:     page.Content,
+		}
+
+		for _, ref := range page.SourceRefs {
+			kid, title := types.ParseWikiSourceRef(ref)
+			if kid == "" {
+				continue
+			}
+			if title != "" {
+				resolved.sources = append(resolved.sources, fmt.Sprintf(`<source knowledge_id="%s">%s</source>`, kid, title))
+			} else {
+				resolved.sources = append(resolved.sources, fmt.Sprintf(`<source knowledge_id="%s"/>`, kid))
+			}
+		}
+
+		// Index page special-case. wiki_pages.content used to hold
+		// "intro + full directory" markdown; on big KBs that was a
+		// multi-MB blob the LLM had no hope of reading end-to-end.
+		// After the index refactor, content holds only the intro, and
+		// the directory is assembled on demand. Surface a bounded
+		// top-K overview so the agent still sees the wiki's shape
+		// without overflowing its context window — the explicit hint
+		// steers the model to wiki_search for deeper exploration.
+		if page.PageType == types.WikiPageTypeIndex {
+			if overview, err := t.wikiService.GetIndexView(ctx, kbID, nil, wikiIndexAgentTopK, ""); err == nil && overview != nil {
+				resolved.body = renderIndexOverviewForAgent(overview)
+				for _, group := range overview.Groups {
+					for _, item := range group.Items {
+						t.routes.remember(item.Slug, kbID)
+					}
+				}
+			}
+		}
+
+		return resolved
 	}
 
 	// Track slugs that were found in the raw lookup but filtered out by a
 	// knowledge_ids whitelist, so we can surface a clearer error.
 	filteredOut := make(map[string][]string) // slug -> list of KB IDs where filtered
+	lookupFailed := make(map[string]bool)
+	var fetchTags knowledgeTagsFetcher
+	if t.knowledgeService != nil {
+		fetchTags = t.knowledgeService.GetKnowledgeTags
+	}
 	for _, slug := range slugsToFetch {
 		var hits []struct {
 			page *types.WikiPage
 			kbID string
 		}
-		for _, sc := range effectiveScopes {
-			kbID := sc.KnowledgeBaseID
-			if kbID == "" {
-				continue
-			}
-			page, err := t.wikiService.GetPageBySlug(ctx, kbID, slug)
-			if err != nil || page == nil {
-				continue
-			}
-			actualKBID := kbID
-			if page.KnowledgeBaseID != "" {
-				actualKBID = page.KnowledgeBaseID
-			}
+		cachedScopes := t.routes.scopesForSlug(slug, t.scopes)
+		// Provenance is an ordering hint, never an authority boundary. Always
+		// inspect every legal scope so a cached hit cannot hide a duplicate slug
+		// in another Wiki KB and make the model act on an apparently unique page.
+		effectiveScopes := append(
+			append([]WikiScope(nil), cachedScopes...),
+			scopesOutsideKBs(t.scopes, cachedScopes)...,
+		)
 
-			// Apply server-enforced knowledge-ID scope (silent; never exposed
-			// to the model as a tool argument).
-			if allowed, has := scopeKnowledgeFilter(sc); has {
-				if !pageIntersectsKnowledgeIDs(page, allowed) {
+		lookupScopes := func(scopes []WikiScope) {
+			for _, sc := range scopes {
+				kbID := sc.KnowledgeBaseID
+				if kbID == "" {
+					continue
+				}
+				page, err := t.wikiService.GetPageBySlug(ctx, kbID, slug)
+				if err != nil {
+					if !errors.Is(err, repository.ErrWikiPageNotFound) {
+						lookupFailed[slug] = true
+						errs = append(errs, fmt.Sprintf("Failed to read Wiki page '%s' in KB %s: %v", slug, kbID, err))
+					}
+					continue
+				}
+				if page == nil {
+					continue
+				}
+				if page.KnowledgeBaseID != "" && page.KnowledgeBaseID != kbID {
+					lookupFailed[slug] = true
+					errs = append(errs, fmt.Sprintf(
+						"Wiki page '%s' returned KB %s while resolving allowed KB %s",
+						slug, page.KnowledgeBaseID, kbID,
+					))
+					continue
+				}
+				actualKBID := kbID
+
+				// Apply server-enforced source-document / tag scope (silent; never
+				// exposed to the model as a tool argument).
+				passesScope, scopeErr := pagePassesWikiScope(ctx, page, sc, fetchTags)
+				if scopeErr != nil {
+					errs = append(errs, fmt.Sprintf("Failed to validate wiki scope for '%s' in KB %s: %v", slug, actualKBID, scopeErr))
+					continue
+				}
+				if !passesScope {
 					filteredOut[slug] = append(filteredOut[slug], actualKBID)
 					continue
 				}
-			}
 
-			hits = append(hits, struct {
-				page *types.WikiPage
-				kbID string
-			}{page, actualKBID})
-			foundKBs[slug] = append(foundKBs[slug], actualKBID)
-			// Also register the page's neighbours so that when the model
-			// echoes a link like `[[summary/xyz]]` from this page's body,
-			// the frontend can resolve it to the same KB without guessing.
-			registerLinkedSlugs(foundKBs, page, actualKBID)
-			t.mu.Lock()
-			t.seenLinks[seenLinkKey(actualKBID, slug)] = true
-			t.mu.Unlock()
+				hits = append(hits, struct {
+					page *types.WikiPage
+					kbID string
+				}{page, actualKBID})
+				t.routes.rememberPage(page, actualKBID)
+				foundKBs[slug] = append(foundKBs[slug], actualKBID)
+				// Also register the page's neighbours so that when the model
+				// echoes a link like `[[summary/xyz]]` from this page's body,
+				// the frontend can resolve it to the same KB without guessing.
+				registerLinkedSlugs(foundKBs, page, actualKBID)
+				t.mu.Lock()
+				t.seenLinks[seenLinkKey(actualKBID, slug)] = true
+				t.mu.Unlock()
+			}
 		}
+
+		lookupScopes(effectiveScopes)
 
 		if len(hits) == 0 {
 			if kbs := filteredOut[slug]; len(kbs) > 0 {
@@ -467,28 +1067,25 @@ func (t *wikiReadPageTool) Execute(ctx context.Context, args json.RawMessage) (*
 					"Wiki page '%s' exists in %v but none of its source documents are within the scope pinned by the user",
 					slug, kbs,
 				))
-			} else {
+			} else if !lookupFailed[slug] {
 				errs = append(errs, fmt.Sprintf("Wiki page '%s' not found", slug))
 			}
 			continue
 		}
 
-		// When the same slug exists in multiple KBs (and the caller did not
-		// specify a knowledge_base_id), emit all pages so the model can pick
-		// the right one or compare them explicitly.
+		// When routing remains ambiguous, emit every matched page so the model
+		// can use or compare them explicitly.
 		for _, h := range hits {
-			outputs = append(outputs, renderPage(h.page, h.kbID))
+			pending = append(pending, resolvePage(h.page, h.kbID))
 		}
 	}
 
-	if len(outputs) == 0 {
+	if len(pending) == 0 {
 		return &types.ToolResult{Success: false, Error: strings.Join(errs, "; ")}, nil
 	}
 
-	finalOutput := strings.Join(outputs, "\n\n")
-	if len(errs) > 0 {
-		finalOutput += fmt.Sprintf("\n\n<errors>\n%s\n</errors>", strings.Join(errs, "\n"))
-	}
+	budget := OutputBudget(ctx)
+	finalOutput, truncatedSlugs, omittedSlugs, resourceRefs := renderWikiReadPageOutput(ctx, pending, errs, budget)
 
 	// Surface ambiguous slugs so the caller (and logs) can see when a slug
 	// resolved to more than one KB.
@@ -499,13 +1096,19 @@ func (t *wikiReadPageTool) Execute(ctx context.Context, args json.RawMessage) (*
 		}
 	}
 
+	data := map[string]interface{}{
+		"found_kbs":       foundKBs,
+		"ambiguous_slugs": ambiguous,
+		"truncated_slugs": truncatedSlugs,
+		"omitted_slugs":   omittedSlugs,
+	}
+	if len(resourceRefs) > 0 {
+		data["resource_references"] = resourceRefs
+	}
 	return &types.ToolResult{
 		Success: true,
 		Output:  finalOutput,
-		Data: map[string]interface{}{
-			"found_kbs":       foundKBs,
-			"ambiguous_slugs": ambiguous,
-		},
+		Data:    data,
 	}, nil
 }
 
@@ -513,92 +1116,141 @@ func (t *wikiReadPageTool) Execute(ctx context.Context, args json.RawMessage) (*
 
 type wikiSearchTool struct {
 	BaseTool
-	wikiService interfaces.WikiPageService
-	scopes      []WikiScope
-	seenSlugs   map[string]bool
-	mu          sync.Mutex
+	wikiService      interfaces.WikiPageService
+	knowledgeService interfaces.KnowledgeService
+	scopes           []WikiScope
+	routes           *WikiRouteResolver
+	seenSlugs        map[string]bool
+	mu               sync.Mutex
 }
 
-func NewWikiSearchTool(wikiService interfaces.WikiPageService, scopes []WikiScope) types.Tool {
+func NewWikiSearchTool(
+	wikiService interfaces.WikiPageService,
+	knowledgeService interfaces.KnowledgeService,
+	scopes []WikiScope,
+	routes *WikiRouteResolver,
+) types.Tool {
+	if routes == nil {
+		routes = NewWikiRouteResolver()
+	}
 	return &wikiSearchTool{
 		BaseTool: NewBaseTool(
 			ToolWikiSearch,
-			`Search wiki pages using PostgreSQL POSIX regular expressions (~* operator, case-insensitive).
-STRONGLY PREFER using regex to search for multiple concepts at once rather than simple plain text queries.
-Returns matching pages with titles, slugs, and summaries (each tagged with its knowledge_base_id).
-Examples:
-- Alternation (RECOMMENDED): "stardust|skyvault" (matches either word)
-- Multiple terms (RECOMMENDED): "psionic.*engine" (matches both words in order)
-- Prefix matching: "^entity/.*" (finds all entities)
-- Plain text: "engine" (matches anywhere in title/content/slug/summary)
-IMPORTANT — JSON escaping: every backslash in a regex MUST be written as \\ inside the JSON tool arguments (e.g. to search for literal "C++" write "C\\+\\+", NOT "C\+\+"; for "\d+" write "\\d+"). Plain "\+" / "\d" etc. are invalid JSON escapes and will fail to parse.
-Use this to find relevant wiki pages when you don't know the exact slug.`,
+			"Search the wiki pages of the knowledge bases in scope by title, slug, alias, summary and content. "+
+				"Returns page slugs with summaries; read a page with wiki_read_page.\n"+
+				"query is a case-insensitive POSIX regular expression (for example \"stardust|skyvault\" matches "+
+				"either term); text that is not a valid regular expression, such as \"C++\", is matched literally. "+
+				"Set regex=false to force a literal match. Pass knowledge_base_ids to restrict the search.",
 			json.RawMessage(`{
   "type": "object",
   "properties": {
-    "queries": {
+    "query": {
+      "type": "string",
+      "description": "Case-insensitive POSIX regular expression; invalid patterns are matched literally",
+      "minLength": 1
+    },
+    "regex": {
+      "type": "boolean",
+      "description": "false forces a literal match; true requires a valid regular expression (default: auto)"
+    },
+    "knowledge_base_ids": {
       "type": "array",
       "items": { "type": "string" },
-      "description": "List of regex search queries to run"
+      "description": "Optional kb://N knowledge-base handles to restrict the search"
     },
     "limit": {
       "type": "integer",
-      "description": "Max results to return per query (default 10)"
-    },
-    "knowledge_base_id": {
-      "type": "string",
-      "description": "Optional: restrict search to a single knowledge base ID in scope."
+      "description": "Maximum pages to return per knowledge base (default 10, max 50)",
+      "minimum": 1,
+      "maximum": 50
     }
   },
-  "required": ["queries"]
+  "required": ["query"]
 }`),
 		),
-		wikiService: wikiService,
-		scopes:      scopes,
-		seenSlugs:   make(map[string]bool),
+		wikiService:      wikiService,
+		knowledgeService: knowledgeService,
+		scopes:           scopes,
+		routes:           routes,
+		seenSlugs:        make(map[string]bool),
 	}
 }
 
 func (t *wikiSearchTool) Execute(ctx context.Context, args json.RawMessage) (*types.ToolResult, error) {
 	var params struct {
-		Query           any    `json:"query"`
-		Queries         any    `json:"queries"`
-		Limit           int    `json:"limit"`
-		KnowledgeBaseID string `json:"knowledge_base_id"`
+		Query            any      `json:"query"`
+		Queries          any      `json:"queries"` // legacy alias
+		Regex            *bool    `json:"regex"`
+		Limit            int      `json:"limit"`
+		KnowledgeBaseIDs []string `json:"knowledge_base_ids"`
+		KnowledgeBaseID  string   `json:"knowledge_base_id"` // legacy alias
 	}
 	if err := json.Unmarshal(args, &params); err != nil {
 		return &types.ToolResult{Success: false, Error: "Invalid parameters: " + err.Error()}, nil
 	}
 
 	var queriesToRun []string
-	queriesToRun = append(queriesToRun, parseStringOrArray(params.Queries)...)
 	queriesToRun = append(queriesToRun, parseStringOrArray(params.Query)...)
+	queriesToRun = append(queriesToRun, parseStringOrArray(params.Queries)...)
+	queriesToRun = dedupNonEmptyStrings(queriesToRun)
 
 	if len(queriesToRun) == 0 {
-		return &types.ToolResult{Success: false, Error: "Missing 'queries' parameter"}, nil
+		return &types.ToolResult{Success: false, Error: "Missing 'query' parameter"}, nil
 	}
 
 	if params.Limit <= 0 {
 		params.Limit = 10
 	}
+	if params.Limit > 50 {
+		params.Limit = 50
+	}
 
-	// Restrict scopes by knowledge_base_id arg if provided.
+	// Restrict scopes by knowledge_base_ids if provided.
+	requestedKBs := dedupNonEmptyStrings(append(append([]string{}, params.KnowledgeBaseIDs...), params.KnowledgeBaseID))
 	effectiveScopes := t.scopes
-	if params.KnowledgeBaseID != "" {
-		filtered := make([]WikiScope, 0, 1)
+	if len(requestedKBs) > 0 {
+		wanted := make(map[string]bool, len(requestedKBs))
+		for _, kbID := range requestedKBs {
+			wanted[kbID] = true
+		}
+		filtered := make([]WikiScope, 0, len(requestedKBs))
 		for _, sc := range t.scopes {
-			if sc.KnowledgeBaseID == params.KnowledgeBaseID {
+			if wanted[sc.KnowledgeBaseID] {
 				filtered = append(filtered, sc)
-				break
+				delete(wanted, sc.KnowledgeBaseID)
 			}
 		}
-		if len(filtered) == 0 {
-			filtered = append(filtered, WikiScope{KnowledgeBaseID: params.KnowledgeBaseID})
+		if len(wanted) > 0 || len(filtered) == 0 {
+			missing := make([]string, 0, len(wanted))
+			for kbID := range wanted {
+				missing = append(missing, kbID)
+			}
+			sort.Strings(missing)
+			return &types.ToolResult{
+				Success: false,
+				Error: fmt.Sprintf(
+					"knowledge base %s is not within the current wiki scope", strings.Join(missing, ", "),
+				),
+			}, nil
 		}
 		effectiveScopes = filtered
 	}
 
-	var allOutputs []string
+	var outputBuilder strings.Builder
+	outputRunes := 0
+	appendOutput := func(s string) {
+		outputBuilder.WriteString(s)
+		outputRunes += utf8.RuneCountInString(s)
+	}
+	type wikiSearchHitSpan struct {
+		kbID      string
+		text      string
+		startRune int
+		endRune   int
+	}
+	var hitSpans []wikiSearchHitSpan
+	var searchErrors []string
+	successfulSearchCalls := 0
 	// Per-slug list of KB IDs that produced a match. Multiple KBs may share a
 	// slug when the agent has several wiki KBs in scope, so we keep the full list.
 	foundKBs := make(map[string][]string)
@@ -607,49 +1259,93 @@ func (t *wikiSearchTool) Execute(ctx context.Context, args json.RawMessage) (*ty
 		page *types.WikiPage
 		kbID string
 	}
+	var fetchTags knowledgeTagsFetcher
+	if t.knowledgeService != nil {
+		fetchTags = t.knowledgeService.GetKnowledgeTags
+	}
 
 	for _, query := range queriesToRun {
 		var allHits []searchHit
 		filteredCount := 0
+		pattern, literal, perr := wikiSearchPattern(query, params.Regex)
+		if perr != nil {
+			return &types.ToolResult{Success: false, Error: perr.Error()}, nil
+		}
 		for _, sc := range effectiveScopes {
 			kbID := sc.KnowledgeBaseID
 			if kbID == "" {
 				continue
 			}
-			allowed, hasFilter := scopeKnowledgeFilter(sc)
-
-			pages, err := t.wikiService.SearchPages(ctx, kbID, query, params.Limit)
+			// A document- or tag-scoped search filters pages after the store
+			// returns them, so asking for exactly limit pages let
+			// out-of-scope pages fill the page and hide in-scope ones ranked
+			// just below. Over-fetch, then keep the first limit in scope.
+			fetchLimit := params.Limit
+			if _, hasKnowledgeFilter := scopeKnowledgeFilter(sc); hasKnowledgeFilter || len(sc.TagIDs) > 0 {
+				fetchLimit = max(params.Limit, min(params.Limit*wikiScopedSearchOverfetch, wikiScopedSearchMaxFetch))
+			}
+			kept := 0
+			var pages []*types.WikiPage
+			var err error
+			if literal {
+				pages, err = t.wikiService.SearchPagesLiteral(ctx, kbID, query, fetchLimit)
+			} else {
+				pages, err = t.wikiService.SearchPages(ctx, kbID, pattern, fetchLimit)
+			}
 			if err != nil {
+				searchErrors = append(searchErrors, fmt.Sprintf("Wiki search %q failed in KB %s: %v", query, kbID, err))
 				continue
 			}
+			successfulSearchCalls++
 			for _, p := range pages {
-				if p == nil {
+				if p == nil || kept >= params.Limit {
 					continue
 				}
-				if hasFilter && !pageIntersectsKnowledgeIDs(p, allowed) {
+				passesScope, scopeErr := pagePassesWikiScope(ctx, p, sc, fetchTags)
+				if scopeErr != nil {
+					searchErrors = append(searchErrors, fmt.Sprintf(
+						"Failed to validate Wiki search result %q in KB %s: %v", p.Slug, kbID, scopeErr,
+					))
+					continue
+				}
+				if !passesScope {
 					filteredCount++
 					continue
 				}
-				actualKBID := kbID
-				if p.KnowledgeBaseID != "" {
-					actualKBID = p.KnowledgeBaseID
+				if p.KnowledgeBaseID != "" && p.KnowledgeBaseID != kbID {
+					searchErrors = append(searchErrors, fmt.Sprintf(
+						"Wiki search result %q returned KB %s while resolving allowed KB %s",
+						p.Slug, p.KnowledgeBaseID, kbID,
+					))
+					continue
 				}
+				actualKBID := kbID
+				kept++
 				allHits = append(allHits, searchHit{page: p, kbID: actualKBID})
+				t.routes.rememberPage(p, actualKBID)
 				foundKBs[p.Slug] = append(foundKBs[p.Slug], actualKBID)
 				// Register neighbour slugs so links surfaced from this
 				// page's body can be routed to the same KB by the frontend.
 				registerLinkedSlugs(foundKBs, p, actualKBID)
 			}
 		}
-		_ = filteredCount // reserved for future debug surface
-
+		if outputBuilder.Len() > 0 {
+			appendOutput("\n\n")
+		}
 		if len(allHits) == 0 {
-			allOutputs = append(allOutputs, fmt.Sprintf("<search_results count=\"0\" query=\"%s\" />", query))
+			if filteredCount > 0 {
+				// Say why the result is empty: pages matched, but none cites
+				// the selected documents or tags.
+				appendOutput(fmt.Sprintf(
+					"<search_results count=\"0\" query=\"%s\" filtered_out_of_scope=\"%d\" />",
+					query, filteredCount))
+				continue
+			}
+			appendOutput(fmt.Sprintf("<search_results count=\"0\" query=\"%s\" />", query))
 			continue
 		}
 
-		var sb strings.Builder
-		fmt.Fprintf(&sb, "<search_results count=\"%d\" query=\"%s\">\n", len(allHits), query)
+		appendOutput(fmt.Sprintf("<search_results count=\"%d\" query=\"%s\">\n", len(allHits), query))
 		for _, h := range allHits {
 			p := h.page
 			key := seenLinkKey(h.kbID, p.Slug)
@@ -658,7 +1354,7 @@ func (t *wikiSearchTool) Execute(ctx context.Context, args json.RawMessage) (*ty
 			t.seenSlugs[key] = true
 			t.mu.Unlock()
 
-			snippet := extractSnippet(p.Content, query)
+			snippet := searchutil.ExtractSnippet(p.Content, pattern)
 			snippetTag := ""
 			if snippet != "" {
 				snippetTag = fmt.Sprintf("\n<match_snippet>%s</match_snippet>", snippet)
@@ -673,22 +1369,83 @@ func (t *wikiSearchTool) Execute(ctx context.Context, args json.RawMessage) (*ty
 			if seen {
 				summary = "(summary omitted, already seen in previous search)"
 			}
-			fmt.Fprintf(&sb,
+			entry := fmt.Sprintf(
 				"<page>\n<knowledge_base_id>%s</knowledge_base_id>\n<link>[[%s|%s]]</link>\n<type>%s</type>%s\n<summary>%s</summary>%s\n</page>\n",
 				h.kbID, p.Slug, p.Title, p.PageType, aliasesTag, summary, snippetTag,
 			)
+			startRune := outputRunes
+			appendOutput(entry)
+			hitSpans = append(hitSpans, wikiSearchHitSpan{
+				kbID:      h.kbID,
+				text:      entry,
+				startRune: startRune,
+				endRune:   outputRunes,
+			})
 		}
-		sb.WriteString("</search_results>")
-		allOutputs = append(allOutputs, sb.String())
+		appendOutput("</search_results>")
 	}
 
+	if successfulSearchCalls == 0 && len(searchErrors) > 0 {
+		return &types.ToolResult{Success: false, Error: strings.Join(searchErrors, "; ")}, nil
+	}
+	if len(searchErrors) > 0 {
+		appendOutput("\n\n<errors>\n" + strings.Join(searchErrors, "\n") + "\n</errors>")
+	}
+	output := outputBuilder.String()
+	budget := OutputBudget(ctx)
+	keptRanges := truncatedOutputKeptRanges(outputRunes, budget)
+	if budget > 0 && outputRunes > budget {
+		output = TruncateToolOutput(output, budget)
+	}
+	var resourceRefs wikiResourceRefCollector
+	for _, span := range hitSpans {
+		var spanRunes []rune
+		for _, kept := range keptRanges {
+			lo := max(span.startRune, kept[0])
+			hi := min(span.endRune, kept[1])
+			if lo >= hi {
+				continue
+			}
+			if lo == span.startRune && hi == span.endRune {
+				resourceRefs.addFromText(span.kbID, span.text)
+				continue
+			}
+			if spanRunes == nil {
+				spanRunes = []rune(span.text)
+			}
+			resourceRefs.addFromText(span.kbID, string(spanRunes[lo-span.startRune:hi-span.startRune]))
+		}
+	}
+	data := map[string]interface{}{
+		"found_kbs": foundKBs,
+	}
+	if len(resourceRefs.refs) > 0 {
+		data["resource_references"] = resourceRefs.refs
+	}
 	return &types.ToolResult{
 		Success: true,
-		Output:  strings.Join(allOutputs, "\n\n"),
-		Data: map[string]interface{}{
-			"found_kbs": foundKBs,
-		},
+		Output:  output,
+		Data:    data,
 	}, nil
+}
+
+// wikiSearchPattern turns the query into the POSIX pattern the repository
+// runs with ~*. Without an explicit regex flag the query keeps its historical
+// meaning as a regular expression, and only text that does not compile (for
+// example "C++") is escaped and matched literally, so every query that worked
+// before still behaves the same. regex=false always escapes; regex=true
+// rejects an invalid pattern instead of silently changing its meaning.
+func wikiSearchPattern(query string, regex *bool) (string, bool, error) {
+	if regex != nil && !*regex {
+		return regexp.QuoteMeta(query), true, nil
+	}
+	if _, err := regexp.Compile("(?i)" + query); err != nil {
+		if regex != nil && *regex {
+			return "", false, fmt.Errorf("invalid regular expression %q: %v", query, err)
+		}
+		return regexp.QuoteMeta(query), true, nil
+	}
+	return query, false, nil
 }
 
 // --- Helper ---
@@ -725,77 +1482,6 @@ func parseStringOrArray(val any) []string {
 		return res
 	}
 	return nil
-}
-
-// resolveSourceRefs enriches plain knowledge UUIDs to "uuid|title" format.
-// Refs already in "uuid|title" format are left unchanged.
-func resolveSourceRefs(ctx context.Context, knowledgeService interfaces.KnowledgeService, refs []string) []string {
-	if len(refs) == 0 || knowledgeService == nil {
-		return refs
-	}
-	resolved := make([]string, 0, len(refs))
-	for _, ref := range refs {
-		if strings.Contains(ref, "|") {
-			resolved = append(resolved, ref)
-			continue
-		}
-		kn, err := knowledgeService.GetKnowledgeByIDOnly(ctx, ref)
-		if err != nil || kn == nil {
-			resolved = append(resolved, ref)
-			continue
-		}
-		title := kn.Title
-		if title == "" {
-			title = kn.FileName
-		}
-		if title != "" {
-			resolved = append(resolved, ref+"|"+title)
-		} else {
-			resolved = append(resolved, ref)
-		}
-	}
-	return resolved
-}
-
-func extractSnippet(content string, query string) string {
-	if content == "" || query == "" {
-		return ""
-	}
-	re, err := regexp.Compile("(?i)" + query)
-	if err != nil {
-		return ""
-	}
-	loc := re.FindStringIndex(content)
-	if loc == nil {
-		return ""
-	}
-
-	matchStr := content[loc[0]:loc[1]]
-	before := content[:loc[0]]
-	after := content[loc[1]:]
-
-	beforeRunes := []rune(before)
-	if len(beforeRunes) > 60 {
-		beforeRunes = beforeRunes[len(beforeRunes)-60:]
-	}
-
-	afterRunes := []rune(after)
-	if len(afterRunes) > 60 {
-		afterRunes = afterRunes[:60]
-	}
-
-	matchRunes := []rune(matchStr)
-	if len(matchRunes) > 100 {
-		matchRunes = append(matchRunes[:100], []rune("...")...)
-	}
-
-	snippet := string(beforeRunes) + string(matchRunes) + string(afterRunes)
-	snippet = strings.ReplaceAll(snippet, "\n", " ")
-	for strings.Contains(snippet, "  ") {
-		snippet = strings.ReplaceAll(snippet, "  ", " ")
-	}
-
-	return "... " + strings.TrimSpace(snippet) + " ..."
 }
 
 func truncateRunes(s string, maxRunes int) string {

@@ -16,13 +16,18 @@ import (
 // relevant fields here are the id and the new pin state.
 var kbPinFields = []string{"id", "is_pinned"}
 
-type PinOptions struct{}
+type PinOptions struct {
+	DryRun bool
+}
 
 // PinService is the narrow SDK surface this command depends on. The CLI
-// reads current state before toggling so `pin`/`unpin` are idempotent -
-// the server endpoint is only a non-idempotent toggle.
+// reads current state before toggling so `pin`/`unpin` are idempotent — the
+// server endpoint is only a toggle. Pin state is read from the LIST endpoint:
+// the single-KB GET does not carry per-user pin state (pin is a per-user
+// list-ordering preference, surfaced where the user sees it — in `kb list`),
+// so the list is the canonical source.
 type PinService interface {
-	GetKnowledgeBase(ctx context.Context, id string) (*sdk.KnowledgeBase, error)
+	ListKnowledgeBases(ctx context.Context) ([]sdk.KnowledgeBase, error)
 	TogglePinKnowledgeBase(ctx context.Context, id string) (*sdk.KnowledgeBase, error)
 }
 
@@ -49,6 +54,16 @@ func newPinCmd(f *cmdutil.Factory, use string, want bool, short string) *cobra.C
 				return err
 			}
 			fopts.ResolveDefault(iostreams.IO.IsStdoutTTY())
+			action := "kb.pin"
+			if !want {
+				action = "kb.unpin"
+			}
+			if handled, err := cmdutil.HandleDryRun(c, opts.DryRun, cmdutil.DryRunPlan{
+				Action: action,
+				Args:   map[string]any{"kb": args[0]},
+			}); handled {
+				return err
+			}
 			cli, err := f.Client()
 			if err != nil {
 				return err
@@ -57,6 +72,13 @@ func newPinCmd(f *cmdutil.Factory, use string, want bool, short string) *cobra.C
 		},
 	}
 	cmdutil.AddFormatFlag(cmd, kbPinFields...)
+	cmdutil.AddDryRunFlag(cmd, &opts.DryRun)
+	cmdutil.SetAgentHelp(cmd, cmdutil.AgentHelp{
+		UsedFor:       use + " a knowledge base (idempotent: a no-op if it is already in the target state)",
+		RequiredFlags: []string{"<kb-id> (positional)"},
+		Examples:      []string{"weknora kb " + use + " kb_abc"},
+		Output:        "envelope.data is the KnowledgeBase with is_pinned reflecting the new state",
+	})
 	return cmd
 }
 
@@ -65,9 +87,23 @@ func runPin(ctx context.Context, opts *PinOptions, fopts *cmdutil.FormatOptions,
 	if !want {
 		verb = "unpin"
 	}
-	current, err := svc.GetKnowledgeBase(ctx, id)
+	// Read the current pin state from the list (the canonical per-user pin
+	// source); the single-KB GET doesn't carry it. This makes pin/unpin
+	// idempotent: we toggle only when the state actually needs to change.
+	kbs, err := svc.ListKnowledgeBases(ctx)
 	if err != nil {
-		return cmdutil.WrapHTTP(err, "get knowledge base %s", id)
+		return cmdutil.WrapHTTP(err, "list knowledge bases")
+	}
+	var current *sdk.KnowledgeBase
+	for i := range kbs {
+		if kbs[i].ID == id {
+			current = &kbs[i]
+			break
+		}
+	}
+	if current == nil {
+		return cmdutil.NewError(cmdutil.CodeResourceNotFound,
+			fmt.Sprintf("knowledge base not found: %s", id))
 	}
 	if current.IsPinned == want {
 		state := "pinned"
@@ -76,10 +112,10 @@ func runPin(ctx context.Context, opts *PinOptions, fopts *cmdutil.FormatOptions,
 		}
 		// No-op path: the resource is already in the requested state. We
 		// emit the current resource so callers see the canonical shape on
-		// both fresh-toggle and no-op paths. Human path prints a confirming
+		// both fresh-toggle and no-op paths. Text path prints a confirming
 		// line; agents observe via the unchanged is_pinned field.
 		if fopts.WantsJSON() {
-			return fopts.Emit(iostreams.IO.Out, current)
+			return fopts.Emit(iostreams.IO.Out, current, nil)
 		}
 		fmt.Fprintf(iostreams.IO.Out, "✓ %s is already %s\n", id, state)
 		return nil
@@ -90,7 +126,7 @@ func runPin(ctx context.Context, opts *PinOptions, fopts *cmdutil.FormatOptions,
 		return cmdutil.WrapHTTP(err, "%s knowledge base %s", verb, id)
 	}
 	if fopts.WantsJSON() {
-		return fopts.Emit(iostreams.IO.Out, updated)
+		return fopts.Emit(iostreams.IO.Out, updated, nil)
 	}
 	state := "pinned"
 	if !updated.IsPinned {

@@ -1,6 +1,7 @@
 package handler
 
 import (
+	stderrors "errors"
 	"net/http"
 
 	"github.com/Tencent/WeKnora/internal/application/service"
@@ -42,12 +43,14 @@ func NewChunkHandler(service interfaces.ChunkService, kgService interfaces.Knowl
 // @Tags         分块管理
 // @Accept       json
 // @Produce      json
-// @Param        id   path      string  true  "分块ID"
-// @Success      200  {object}  map[string]interface{}  "分块详情"
+// @Param        id   path      string  true  "分块ID" extensions(x-agent=chunk_id)
+// @Success      200  {object}  handler.DataResponse{data=handler.AgentChunkDetail}  "分块详情"
 // @Failure      400  {object}  errors.AppError         "请求参数错误"
 // @Failure      404  {object}  errors.AppError         "分块不存在"
 // @Security     Bearer
 // @Security     ApiKeyAuth
+// @x-agent {"id":"chunk.get","risk":"read"}
+// @x-agent-hint "Read a chunk before editing. knowledge_id identifies its parent document; content_revision is required as expected_revision for changes. If truncated, do not reconstruct missing content."
 // @Router       /chunks/by-id/{id} [get]
 func (h *ChunkHandler) GetChunkByIDOnly(c *gin.Context) {
 	ctx := c.Request.Context()
@@ -75,11 +78,6 @@ func (h *ChunkHandler) GetChunkByIDOnly(c *gin.Context) {
 		return
 	}
 
-	// 对 chunk 内容进行安全清理
-	if chunk.Content != "" {
-		chunk.Content = secutils.SanitizeForDisplay(chunk.Content)
-	}
-
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
 		"data":    chunk,
@@ -88,17 +86,22 @@ func (h *ChunkHandler) GetChunkByIDOnly(c *gin.Context) {
 
 // ListKnowledgeChunks godoc
 // @Summary      获取知识分块列表
-// @Description  获取指定知识下的所有分块列表，支持分页
+// @Description  获取指定知识下的所有分块列表，支持分页。chunk_type 可重复，缺省 text
+// @Description  取值 text, parent_text, image_ocr, image_caption, image_vector, summary, entity,
+// @Description  relationship, faq, web_search, table_summary, table_column, wiki_page
 // @Tags         分块管理
 // @Accept       json
 // @Produce      json
-// @Param        knowledge_id  path      string  true   "知识ID"
-// @Param        page          query     int     false  "页码"  default(1)
-// @Param        page_size     query     int     false  "每页数量"  default(10)
-// @Success      200           {object}  map[string]interface{}  "分块列表"
+// @Param        knowledge_id  path      string  true   "知识ID"  extensions(x-agent)
+// @Param        page          query     int     false  "页码"  default(1)  minimum(1)  extensions(x-agent,x-agent-maximum=10000)
+// @Param        page_size     query     int     false  "每页数量"  default(10)  minimum(1)  maximum(100)  extensions(x-agent,x-agent-maximum=20)
+// @Param        chunk_type    query     []string  false  "分块类型，可重复，缺省 text"  collectionFormat(multi)  Enums(text,parent_text,image_ocr,image_caption,image_vector,summary,entity,relationship,faq,web_search,table_summary,table_column,wiki_page)  extensions(x-agent)
+// @Success      200           {object}  handler.PageResponse{data=[]types.Chunk}  "分块列表"
 // @Failure      400           {object}  errors.AppError         "请求参数错误"
 // @Security     Bearer
 // @Security     ApiKeyAuth
+// @x-agent      {"id":"chunk.list","risk":"read"}
+// @x-agent-hint "The chunks a document was split into, in order; use it to check how a document was parsed. meta.total counts every chunk."
 // @Router       /chunks/{knowledge_id} [get]
 func (h *ChunkHandler) ListKnowledgeChunks(c *gin.Context) {
 	ctx := c.Request.Context()
@@ -128,7 +131,14 @@ func (h *ChunkHandler) ListKnowledgeChunks(c *gin.Context) {
 		pagination.PageSize = 100
 	}
 
+	// Default to text chunks; callers may override via ?chunk_type=image_caption etc.
 	chunkType := []types.ChunkType{types.ChunkTypeText}
+	if queryTypes := c.QueryArray("chunk_type"); len(queryTypes) > 0 {
+		chunkType = make([]types.ChunkType, 0, len(queryTypes))
+		for _, qt := range queryTypes {
+			chunkType = append(chunkType, types.ChunkType(qt))
+		}
+	}
 
 	// The route-level guard has rewritten the request's tenant context
 	// to the effective tenant for shared KBs.
@@ -137,13 +147,6 @@ func (h *ChunkHandler) ListKnowledgeChunks(c *gin.Context) {
 		logger.ErrorWithFields(ctx, err, nil)
 		c.Error(errors.NewInternalServerError(err.Error()))
 		return
-	}
-
-	// 对 chunk 内容进行安全清理
-	for _, chunk := range result.Data.([]*types.Chunk) {
-		if chunk.Content != "" {
-			chunk.Content = secutils.SanitizeForDisplay(chunk.Content)
-		}
 	}
 
 	c.JSON(http.StatusOK, gin.H{
@@ -157,13 +160,12 @@ func (h *ChunkHandler) ListKnowledgeChunks(c *gin.Context) {
 
 // UpdateChunkRequest defines the request structure for updating a chunk
 type UpdateChunkRequest struct {
-	Content    string    `json:"content"`
-	Embedding  []float32 `json:"embedding"`
-	ChunkIndex int       `json:"chunk_index"`
-	IsEnabled  bool      `json:"is_enabled"`
-	StartAt    int       `json:"start_at"`
-	EndAt      int       `json:"end_at"`
-	ImageInfo  string    `json:"image_info"`
+	// Complete replacement content; omitted keeps the existing content.
+	Content *string `json:"content" extensions:"x-agent,x-agent-max-bytes=32000"`
+	// Whether this chunk participates in retrieval; omitted keeps its state.
+	IsEnabled *bool `json:"is_enabled" extensions:"x-agent"`
+	// Current content_revision from chunk.get; a stale value fails with HTTP 409.
+	ExpectedRevision *int `json:"expected_revision" minimum:"0" extensions:"x-agent,x-agent-required"`
 }
 
 // fetchChunkAndVerifyOwnership fetches a chunk by ID and verifies it
@@ -207,14 +209,16 @@ func (h *ChunkHandler) fetchChunkAndVerifyOwnership(c *gin.Context) (*types.Chun
 // @Tags         分块管理
 // @Accept       json
 // @Produce      json
-// @Param        knowledge_id  path      string              true  "知识ID"
-// @Param        id            path      string              true  "分块ID"
+// @Param        knowledge_id  path      string              true  "知识ID" extensions(x-agent)
+// @Param        id            path      string              true  "分块ID" extensions(x-agent=chunk_id)
 // @Param        request       body      UpdateChunkRequest  true  "更新请求"
-// @Success      200           {object}  map[string]interface{}  "更新后的分块"
+// @Success      200           {object}  handler.UpdateChunkResponse  "更新后的分块"
 // @Failure      400           {object}  errors.AppError         "请求参数错误"
 // @Failure      404           {object}  errors.AppError         "分块不存在"
 // @Security     Bearer
 // @Security     ApiKeyAuth
+// @x-agent {"id":"chunk.update","risk":"write","target":"chunk.get","label":"chunk_id","require_complete_target":true}
+// @x-agent-hint "Edit the complete content of a document chunk or set is_enabled; omitted fields stay unchanged. Read chunk.get first and pass its content_revision as expected_revision. Do not edit truncated content. A conflict requires rereading and reconciling edits. Reindexes affected content and preserves revision history; FAQ and wiki chunks use their own editors."
 // @Router       /chunks/{knowledge_id}/{id} [put]
 func (h *ChunkHandler) UpdateChunk(c *gin.Context) {
 	ctx := c.Request.Context()
@@ -232,24 +236,161 @@ func (h *ChunkHandler) UpdateChunk(c *gin.Context) {
 		return
 	}
 
-	if req.Content != "" {
-		chunk.Content = req.Content
-	}
-
-	chunk.IsEnabled = req.IsEnabled
-
-	if err := h.service.UpdateChunk(ctx, chunk); err != nil {
+	chunk, err = h.service.UpdateDocumentChunk(ctx, chunk.ID, req.Content, req.IsEnabled, req.ExpectedRevision)
+	if err != nil {
 		logger.ErrorWithFields(ctx, err, nil)
-		c.Error(errors.NewInternalServerError(err.Error()))
+		if stderrors.Is(err, service.ErrChunkRevisionConflict) {
+			c.Error(errors.NewConflictError("Chunk was modified by another user; refresh and retry"))
+			return
+		}
+		var appErr *errors.AppError
+		if stderrors.As(err, &appErr) {
+			_ = c.Error(appErr)
+		} else {
+			_ = c.Error(errors.NewInternalServerError(err.Error()))
+		}
 		return
 	}
 
 	logger.Infof(ctx, "Knowledge chunk updated successfully, knowledge ID: %s, chunk ID: %s",
 		secutils.SanitizeForLog(knowledgeID), secutils.SanitizeForLog(chunk.ID))
-	c.JSON(http.StatusOK, gin.H{
-		"success": true,
-		"data":    chunk,
-	})
+	knowledge, getErr := h.kgService.GetKnowledgeByID(ctx, knowledgeID)
+	if getErr != nil {
+		logger.Warnf(ctx, "Chunk updated but failed to reload summary status for %s: %v", knowledgeID, getErr)
+	}
+	response := gin.H{"success": true, "data": chunk}
+	if knowledge != nil {
+		response["summary_status"] = knowledge.SummaryStatus
+		response["description"] = knowledge.Description
+	}
+	c.JSON(http.StatusOK, response)
+}
+
+// ListChunkRevisions godoc
+// @Summary 获取分块历史版本
+// @Tags 分块管理
+// @Accept json
+// @Produce json
+// @Param knowledge_id path string true "知识ID" extensions(x-agent)
+// @Param id path string true "分块ID" extensions(x-agent=chunk_id)
+// @Success 200 {object} handler.DataResponse{data=[]types.ChunkRevision}
+// @Security Bearer
+// @Security ApiKeyAuth
+// @x-agent {"id":"chunk.list_revisions","risk":"read"}
+// @x-agent-hint "Read saved earlier revisions of a document chunk. Current revision is returned by chunk.get."
+// @Router /chunks/{knowledge_id}/{id}/revisions [get]
+func (h *ChunkHandler) ListChunkRevisions(c *gin.Context) {
+	chunk, _, err := h.fetchChunkAndVerifyOwnership(c)
+	if err != nil {
+		c.Error(err)
+		return
+	}
+	items, err := h.service.ListChunkRevisions(c.Request.Context(), chunk.ID)
+	if err != nil {
+		c.Error(errors.NewInternalServerError(err.Error()))
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"success": true, "data": items})
+}
+
+type RevertChunkRequest struct {
+	// Historical revision number from chunk.list_revisions to restore.
+	Revision *int `json:"revision" binding:"required" minimum:"0" extensions:"x-agent"`
+	// Current content_revision from chunk.get; a stale value fails with HTTP 409.
+	ExpectedRevision *int `json:"expected_revision" minimum:"0" extensions:"x-agent,x-agent-required"`
+}
+
+// RevertChunk godoc
+// @Summary 恢复分块历史版本
+// @Tags 分块管理
+// @Accept json
+// @Produce json
+// @Param knowledge_id path string true "知识ID" extensions(x-agent)
+// @Param id path string true "分块ID" extensions(x-agent=chunk_id)
+// @Param request body RevertChunkRequest true "恢复请求"
+// @Success 200 {object} handler.DataResponse{data=types.Chunk}
+// @Security Bearer
+// @Security ApiKeyAuth
+// @x-agent {"id":"chunk.revert","risk":"write","target":"chunk.get","label":"chunk_id"}
+// @x-agent-hint "Restore content and enabled state from a saved revision, creating a new revision and reindexing. Get revision from chunk.list_revisions and expected_revision from chunk.get; on conflict reread before retrying."
+// @Router /chunks/{knowledge_id}/{id}/revert [post]
+func (h *ChunkHandler) RevertChunk(c *gin.Context) {
+	chunk, knowledgeID, err := h.fetchChunkAndVerifyOwnership(c)
+	if err != nil {
+		c.Error(err)
+		return
+	}
+	var req RevertChunkRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.Error(errors.NewBadRequestError(err.Error()))
+		return
+	}
+	if req.Revision == nil || *req.Revision < 0 {
+		c.Error(errors.NewBadRequestError("revision must be a non-negative integer"))
+		return
+	}
+	updated, err := h.service.RevertDocumentChunk(c.Request.Context(), chunk.ID, *req.Revision, req.ExpectedRevision)
+	if stderrors.Is(err, service.ErrChunkRevisionConflict) {
+		c.Error(errors.NewConflictError("Chunk was modified by another user; refresh and retry"))
+		return
+	}
+	if err != nil {
+		var appErr *errors.AppError
+		if stderrors.As(err, &appErr) {
+			_ = c.Error(appErr)
+		} else {
+			_ = c.Error(errors.NewBadRequestError(err.Error()))
+		}
+		return
+	}
+	knowledge, getErr := h.kgService.GetKnowledgeByID(c.Request.Context(), knowledgeID)
+	if getErr != nil {
+		logger.Warnf(c.Request.Context(), "Chunk reverted but failed to reload summary status for %s: %v", knowledgeID, getErr)
+	}
+	response := gin.H{"success": true, "data": updated}
+	if knowledge != nil {
+		response["summary_status"] = knowledge.SummaryStatus
+		response["description"] = knowledge.Description
+	}
+	c.JSON(http.StatusOK, response)
+}
+
+type UpsertGeneratedQuestionRequest struct {
+	QuestionID string `json:"question_id"`
+	Question   string `json:"question" binding:"required"`
+}
+
+func (h *ChunkHandler) UpsertGeneratedQuestion(c *gin.Context) {
+	chunkID := secutils.SanitizeForLog(c.Param("id"))
+	if chunkID == "" {
+		c.Error(errors.NewBadRequestError("Chunk ID is required"))
+		return
+	}
+	var req UpsertGeneratedQuestionRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.Error(errors.NewBadRequestError(err.Error()))
+		return
+	}
+	item, err := h.service.UpsertGeneratedQuestion(c.Request.Context(), chunkID, req.QuestionID, req.Question)
+	if err != nil {
+		c.Error(errors.NewBadRequestError(err.Error()))
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"success": true, "data": item})
+}
+
+func (h *ChunkHandler) RegenerateGeneratedQuestions(c *gin.Context) {
+	chunkID := secutils.SanitizeForLog(c.Param("id"))
+	if chunkID == "" {
+		c.Error(errors.NewBadRequestError("Chunk ID is required"))
+		return
+	}
+	items, err := h.kgService.RegenerateChunkQuestions(c.Request.Context(), chunkID)
+	if err != nil {
+		c.Error(errors.NewBadRequestError(err.Error()))
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"success": true, "data": items})
 }
 
 // DeleteChunk godoc
@@ -260,7 +401,7 @@ func (h *ChunkHandler) UpdateChunk(c *gin.Context) {
 // @Produce      json
 // @Param        knowledge_id  path      string  true  "知识ID"
 // @Param        id            path      string  true  "分块ID"
-// @Success      200           {object}  map[string]interface{}  "删除成功"
+// @Success      200           {object}  handler.MessageResponse  "删除成功"
 // @Failure      400           {object}  errors.AppError         "请求参数错误"
 // @Failure      404           {object}  errors.AppError         "分块不存在"
 // @Security     Bearer
@@ -295,7 +436,7 @@ func (h *ChunkHandler) DeleteChunk(c *gin.Context) {
 // @Accept       json
 // @Produce      json
 // @Param        knowledge_id  path      string  true  "知识ID"
-// @Success      200           {object}  map[string]interface{}  "删除成功"
+// @Success      200           {object}  handler.MessageResponse  "删除成功"
 // @Failure      400           {object}  errors.AppError         "请求参数错误"
 // @Security     Bearer
 // @Security     ApiKeyAuth
@@ -331,7 +472,7 @@ func (h *ChunkHandler) DeleteChunksByKnowledgeID(c *gin.Context) {
 // @Produce      json
 // @Param        id       path      string                       true  "分块ID"
 // @Param        request  body      object{question_id=string}   true  "问题ID"
-// @Success      200      {object}  map[string]interface{}       "删除成功"
+// @Success      200      {object}  handler.MessageResponse       "删除成功"
 // @Failure      400      {object}  errors.AppError              "请求参数错误"
 // @Failure      404      {object}  errors.AppError              "分块不存在"
 // @Security     Bearer
@@ -369,4 +510,11 @@ func (h *ChunkHandler) DeleteGeneratedQuestion(c *gin.Context) {
 		"success": true,
 		"message": "Generated question deleted",
 	})
+}
+
+// AgentChunkDetail describes the same chunk JSON with a larger detail projection.
+// Lists keep their compact content preview; edits require a complete detail read.
+type AgentChunkDetail struct {
+	types.Chunk
+	Content string `json:"content" extensions:"x-agent,x-agent-max-runes=8000"`
 }

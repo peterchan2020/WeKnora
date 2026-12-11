@@ -63,7 +63,11 @@ func (p *PluginSearch) OnEvent(ctx context.Context,
 	eventType types.EventType, chatManage *types.ChatManage, next func() *PluginError,
 ) *PluginError {
 	// Check if we have search targets or web search enabled
-	hasKBTargets := len(chatManage.SearchTargets) > 0 || len(chatManage.KnowledgeBaseIDs) > 0 || len(chatManage.KnowledgeIDs) > 0
+	hasKBTargets := types.HasKnowledgeRetrievalScope(
+		chatManage.SearchTargets,
+		chatManage.KnowledgeBaseIDs,
+		chatManage.KnowledgeIDs,
+	)
 	if !hasKBTargets && !chatManage.WebSearchEnabled {
 		pipelineError(ctx, "Search", "kb_not_found", map[string]interface{}{
 			"session_id": chatManage.SessionID,
@@ -89,12 +93,14 @@ func (p *PluginSearch) OnEvent(ctx context.Context,
 	var wg sync.WaitGroup
 	var mu sync.Mutex
 	allResults := make([]*types.SearchResult, 0)
+	var kbSearchErr error
 
 	wg.Add(2)
 	// Goroutine 1: Knowledge base search using SearchTargets
 	go func() {
 		defer wg.Done()
-		kbResults := p.searchByTargets(ctx, chatManage)
+		kbResults, err := p.searchByTargets(ctx, chatManage)
+		kbSearchErr = err
 		if len(kbResults) > 0 {
 			mu.Lock()
 			allResults = append(allResults, kbResults...)
@@ -114,6 +120,18 @@ func (p *PluginSearch) OnEvent(ctx context.Context,
 	}()
 
 	wg.Wait()
+	if kbSearchErr != nil && len(allResults) == 0 {
+		pipelineError(ctx, "Search", "kb_search_failed", map[string]interface{}{
+			"error": kbSearchErr.Error(),
+		})
+		return ErrSearch.WithError(kbSearchErr)
+	}
+	if kbSearchErr != nil {
+		pipelineWarn(ctx, "Search", "kb_search_partial_failure", map[string]interface{}{
+			"error":        kbSearchErr.Error(),
+			"result_count": len(allResults),
+		})
+	}
 
 	chatManage.SearchResult = allResults
 
@@ -164,7 +182,7 @@ func getSearchResultFromHistory(chatManage *types.ChatManage) []*types.SearchRes
 
 func removeDuplicateResults(results []*types.SearchResult) []*types.SearchResult {
 	seen := make(map[string]bool)
-	contentSig := make(map[string]string) // sig -> first chunk ID
+	contentSig := make(map[string]*types.SearchResult) // sig -> first chunk
 	var uniqueResults []*types.SearchResult
 	for _, r := range results {
 		// Only deduplicate by exact chunk ID — do NOT treat shared ParentChunkID
@@ -177,10 +195,13 @@ func removeDuplicateResults(results []*types.SearchResult) []*types.SearchResult
 		sig := buildContentSignature(r.Content)
 		if sig != "" {
 			if firstChunk, exists := contentSig[sig]; exists {
-				logger.Debugf(context.Background(), "Dedup: chunk %s removed due to content signature (dup of %s, sig prefix: %.50s...)", r.ID, firstChunk, sig)
+				logger.Debugf(context.Background(),
+					"Dedup: chunk %s removed due to content signature (dup of %s, sig prefix: %.50s...)",
+					r.ID, firstChunk.ID, sig)
+				searchutil.InheritImageEvidence(firstChunk, r)
 				continue
 			}
-			contentSig[sig] = r.ID
+			contentSig[sig] = r
 		}
 		seen[r.ID] = true
 		uniqueResults = append(uniqueResults, r)
@@ -199,14 +220,32 @@ func buildContentSignature(content string) string {
 // Two thresholds are used:
 //   - Substring containment: if the normalized short text is a literal substring
 //     of the normalized long text, the shorter chunk is removed.
-//   - Token overlap coefficient >= 0.85: if 85%+ of the smaller chunk's tokens
-//     appear in the larger chunk, the smaller one is redundant.
+//   - Token overlap coefficient >= 0.85, and only when the shorter text's
+//     tokens are almost a subset of the longer text's (shorter-only fraction
+//     at most maxShorterOnlyFraction). Overlap alone is not enough: shared
+//     boilerplate can clear 0.85 while each side still has its own
+//     requirement, number, or conclusion. Only applied when the two token
+//     sets are within maxOverlapSizeRatio of each other: near-duplicates are
+//     of similar size, while a long web page or parent chunk shares most
+//     words with any short chunk on its topic.
+//
+// Each text is tokenized once; tokenizing both sides of every pair ran jieba
+// O(n²) times over parent- and page-sized texts before the first token of
+// the answer.
 //
 // The input slice MUST already be deduplicated by ID/signature. Within each
 // pair the chunk with the lower score is the candidate for removal; ties are
 // broken by content length (longer wins).
 func removePartialOverlaps(ctx context.Context, results []*types.SearchResult) []*types.SearchResult {
-	const overlapThreshold = 0.85
+	const (
+		overlapThreshold    = 0.85
+		maxOverlapSizeRatio = 3
+		// maxShorterOnlyFraction is the largest share of the shorter token set
+		// that may be missing from the longer set and still count as one fact.
+		// It sits far below the 0.15 residue the overlap coefficient allows, so
+		// boilerplate cannot hide a requirement, a number, or a conclusion.
+		maxShorterOnlyFraction = 0.02
+	)
 
 	if len(results) <= 1 {
 		return results
@@ -215,6 +254,13 @@ func removePartialOverlaps(ctx context.Context, results []*types.SearchResult) [
 	type normEntry struct {
 		norm   string
 		result *types.SearchResult
+		tokens map[string]struct{} // built on first use
+	}
+	tokensOf := func(e *normEntry) map[string]struct{} {
+		if e.tokens == nil {
+			e.tokens = searchutil.TokenizeSimple(e.result.Content)
+		}
+		return e.tokens
 	}
 
 	entries := make([]normEntry, 0, len(results))
@@ -248,11 +294,15 @@ func removePartialOverlaps(ctx context.Context, results []*types.SearchResult) [
 			)
 
 			if !contained {
-				ratio := searchutil.ContentOverlapRatio(
-					entries[shortIdx].result.Content,
-					entries[longIdx].result.Content,
-				)
-				if ratio < overlapThreshold {
+				shortTokens, longTokens := tokensOf(&entries[shortIdx]), tokensOf(&entries[longIdx])
+				small, large := min(len(shortTokens), len(longTokens)), max(len(shortTokens), len(longTokens))
+				if small*maxOverlapSizeRatio < large ||
+					searchutil.TokenOverlapRatio(shortTokens, longTokens) < overlapThreshold {
+					continue
+				}
+				// Drop only when the longer chunk actually carries the shorter
+				// one's tokens. A pair where each side has its own tokens is kept.
+				if shorterOnlyFraction(shortTokens, longTokens) > maxShorterOnlyFraction {
 					continue
 				}
 			}
@@ -267,11 +317,15 @@ func removePartialOverlaps(ctx context.Context, results []*types.SearchResult) [
 			if victim == i {
 				keptIdx = j
 			}
+			searchutil.InheritImageEvidence(entries[keptIdx].result, entries[victim].result)
 			pipelineInfo(ctx, "Merge", "partial_overlap_drop", map[string]interface{}{
 				"kept_id":    entries[keptIdx].result.ID,
 				"dropped_id": entries[victim].result.ID,
 				"contained":  contained,
 			})
+			if victim == i {
+				break
+			}
 		}
 	}
 
@@ -282,6 +336,21 @@ func removePartialOverlaps(ctx context.Context, results []*types.SearchResult) [
 		}
 	}
 	return out
+}
+
+// shorterOnlyFraction is the share of short's tokens that do not appear in long.
+// An empty short set is not evidence that long carries it.
+func shorterOnlyFraction(short, long map[string]struct{}) float64 {
+	if len(short) == 0 {
+		return 1
+	}
+	only := 0
+	for tok := range short {
+		if _, ok := long[tok]; !ok {
+			only++
+		}
+	}
+	return float64(only) / float64(len(short))
 }
 
 func logSearchScoreSample(ctx context.Context, action string, results []*types.SearchResult) {
@@ -305,17 +374,59 @@ func logSearchScoreSample(ctx context.Context, action string, results []*types.S
 	}
 }
 
+// targetReportsEmbedFailure reports whether an embedding failure for a KB should
+// be recorded as a retrieval error. Wiki/graph-only KBs have no vector or keyword
+// index to degrade into; HybridSearch returns empty without error. When KB metadata
+// is unavailable, callers still attempt keyword-degraded search.
+func targetReportsEmbedFailure(kb *types.KnowledgeBase) bool {
+	if kb == nil {
+		return false
+	}
+	if kb.Type == types.KnowledgeBaseTypeFAQ {
+		return true
+	}
+	if kb.IsKeywordEnabled() {
+		return false
+	}
+	return kb.IsVectorEnabled()
+}
+
+// imageQueryEmbedder is the optional capability of a knowledge base service
+// that can embed a query image. It is asserted rather than added to
+// interfaces.KnowledgeBaseService so adapters and test doubles that only serve
+// text queries keep compiling.
+type imageQueryEmbedder interface {
+	GetQueryImageEmbedding(ctx context.Context, kbID string, img []byte) ([]float32, error)
+}
+
+// queryVector embeds the query for vector recall. A query image takes the
+// image vector space the index stored image_vector chunks in; text otherwise.
+// An image the model cannot embed is an error, never a silent text fallback:
+// the caller asked to match a picture, and a text query answers something else.
+func (p *PluginSearch) queryVector(
+	ctx context.Context, kbID, queryText string, queryImage []byte,
+) ([]float32, error) {
+	if len(queryImage) == 0 {
+		return p.knowledgeBaseService.GetQueryEmbedding(ctx, kbID, queryText)
+	}
+	imageEmbedder, ok := p.knowledgeBaseService.(imageQueryEmbedder)
+	if !ok {
+		return nil, fmt.Errorf("this deployment cannot embed a query image")
+	}
+	return imageEmbedder.GetQueryImageEmbedding(ctx, kbID, queryImage)
+}
+
 // searchByTargets performs KB searches using pre-computed SearchTargets.
-// Targets sharing the same underlying embedding model (identified by model
-// name + endpoint, not just model ID) are grouped so the query embedding is
-// computed once per model AND all full-KB targets in a group are combined into
-// a single retrieval call, reducing both embedding API calls and DB round-trips.
+// Targets sharing the same model name, endpoint and configured vector dimension
+// are grouped even across model IDs. Each group computes one query embedding
+// and combines all full-KB targets into a single retrieval call, reducing both
+// embedding API calls and DB round-trips.
 func (p *PluginSearch) searchByTargets(
 	ctx context.Context,
 	chatManage *types.ChatManage,
-) []*types.SearchResult {
+) ([]*types.SearchResult, error) {
 	if len(chatManage.SearchTargets) == 0 {
-		return nil
+		return nil, nil
 	}
 
 	queryText := strings.TrimSpace(chatManage.RewriteQuery)
@@ -342,8 +453,9 @@ func (p *PluginSearch) searchByTargets(
 		})
 	}
 
-	// Resolve actual model identities (name + endpoint) so that cross-tenant
-	// KBs backed by the same physical model share one embedding computation.
+	// Resolve actual model identities (name + endpoint + configured dimension)
+	// so that cross-tenant KBs backed by the same vector space share one
+	// embedding computation.
 	modelKeyMap := p.knowledgeBaseService.ResolveEmbeddingModelKeys(ctx, kbList)
 
 	groups := make(map[string][]*types.SearchTarget)
@@ -360,22 +472,89 @@ func (p *PluginSearch) searchByTargets(
 	var wg sync.WaitGroup
 	var mu sync.Mutex
 	var results []*types.SearchResult
+	var firstErr error
+	var errOnce sync.Once
+	recordError := func(err error) {
+		if err != nil {
+			errOnce.Do(func() { firstErr = err })
+		}
+	}
 
 	for modelKey, targets := range groups {
 		wg.Add(1)
 		go func(modelKey string, targets []*types.SearchTarget) {
 			defer wg.Done()
 
-			// Compute embedding once for this model group.
+			// An image query needs the image vector space; no text embedding can
+			// stand in for it. When the model key is unresolved the group cannot
+			// share one embedding call, so embed per target rather than letting
+			// HybridSearch run with QueryText alone.
+			if len(chatManage.QueryImage) > 0 && modelKey == "" && !chatManage.DisableVectorMatch {
+				var innerWg sync.WaitGroup
+				for _, target := range targets {
+					innerWg.Add(1)
+					go func(t *types.SearchTarget) {
+						defer innerWg.Done()
+						emb, err := p.queryVector(ctx, t.KnowledgeBaseID, queryText, chatManage.QueryImage)
+						if err != nil {
+							recordError(fmt.Errorf(
+								"knowledge base %s cannot embed the query image: %w",
+								t.KnowledgeBaseID, err,
+							))
+							return
+						}
+						recordError(p.searchSingleTarget(
+							ctx, chatManage, t, queryText, emb, false, &mu, &results,
+						))
+					}(target)
+				}
+				innerWg.Wait()
+				return
+			}
+
+			// Compute embedding once for this model group. When a text query's
+			// embedding fails, retain only targets that have a real keyword index;
+			// vector-only targets must propagate the failure instead of looking
+			// like empty recall. An image query never degrades to text: the
+			// picture did not participate in a keyword search.
 			var queryEmbedding []float32
-			if modelKey != "" {
-				emb, err := p.knowledgeBaseService.GetQueryEmbedding(ctx, targets[0].KnowledgeBaseID, queryText)
+			disableVector := chatManage.DisableVectorMatch
+			searchableTargets := targets
+			if modelKey != "" && !disableVector {
+				emb, err := p.queryVector(ctx, targets[0].KnowledgeBaseID, queryText, chatManage.QueryImage)
 				if err != nil {
-					pipelineWarn(ctx, "Search", "group_embed_error", map[string]interface{}{
-						"model_key": modelKey,
-						"kb_id":     targets[0].KnowledgeBaseID,
-						"error":     err.Error(),
+					if len(chatManage.QueryImage) > 0 {
+						for _, target := range targets {
+							recordError(fmt.Errorf(
+								"knowledge base %s cannot embed the query image: %w",
+								target.KnowledgeBaseID, err,
+							))
+						}
+						pipelineWarn(ctx, "Search", "group_image_embed_failed", map[string]interface{}{
+							"model_key":      modelKey,
+							"kb_id":          targets[0].KnowledgeBaseID,
+							"error":          err.Error(),
+							"failed_targets": len(targets),
+						})
+						return
+					}
+					searchableTargets = make([]*types.SearchTarget, 0, len(targets))
+					for _, target := range targets {
+						kb := kbMap[target.KnowledgeBaseID]
+						if !targetReportsEmbedFailure(kb) {
+							searchableTargets = append(searchableTargets, target)
+							continue
+						}
+						recordError(fmt.Errorf("knowledge base %s has no keyword fallback: %w", target.KnowledgeBaseID, err))
+					}
+					pipelineWarn(ctx, "Search", "group_embed_degrade_keyword", map[string]interface{}{
+						"model_key":        modelKey,
+						"kb_id":            targets[0].KnowledgeBaseID,
+						"error":            err.Error(),
+						"fallback_targets": len(searchableTargets),
+						"failed_targets":   len(targets) - len(searchableTargets),
 					})
+					disableVector = true
 				} else {
 					queryEmbedding = emb
 				}
@@ -385,8 +564,8 @@ func (p *PluginSearch) searchByTargets(
 			// from specific-knowledge targets (need per-target direct loading).
 			var fullKBIDs []string
 			var knowledgeTargets []*types.SearchTarget
-			for _, t := range targets {
-				if t.Type == types.SearchTargetTypeKnowledgeBase {
+			for _, t := range searchableTargets {
+				if t.Type == types.SearchTargetTypeKnowledgeBase && len(t.TagIDs) == 0 {
 					fullKBIDs = append(fullKBIDs, t.KnowledgeBaseID)
 				} else {
 					knowledgeTargets = append(knowledgeTargets, t)
@@ -416,6 +595,8 @@ func (p *PluginSearch) searchByTargets(
 						KeywordThreshold:      chatManage.KeywordThreshold,
 						MatchCount:            chatManage.EmbeddingTopK,
 						SkipContextEnrichment: true,
+						DisableVectorMatch:    disableVector,
+						DisableKeywordsMatch:  chatManage.DisableKeywordsMatch,
 					}
 					res, err := p.knowledgeBaseService.HybridSearch(ctx, fullKBIDs[0], params)
 					if err != nil {
@@ -423,6 +604,7 @@ func (p *PluginSearch) searchByTargets(
 							"kb_ids": fullKBIDs,
 							"error":  err.Error(),
 						})
+						recordError(err)
 						return
 					}
 					pipelineInfo(ctx, "Search", "combined_kb_result", map[string]interface{}{
@@ -440,7 +622,9 @@ func (p *PluginSearch) searchByTargets(
 				innerWg.Add(1)
 				go func(t *types.SearchTarget) {
 					defer innerWg.Done()
-					p.searchSingleTarget(ctx, chatManage, t, queryText, queryEmbedding, &mu, &results)
+					recordError(p.searchSingleTarget(
+						ctx, chatManage, t, queryText, queryEmbedding, disableVector, &mu, &results,
+					))
 				}(target)
 			}
 
@@ -453,59 +637,49 @@ func (p *PluginSearch) searchByTargets(
 	pipelineInfo(ctx, "Search", "kb_result_summary", map[string]interface{}{
 		"total_hits": len(results),
 	})
-	return results
+	return results, firstErr
 }
 
-// searchSingleTarget handles the search logic for a single SearchTarget
-// with specific knowledge IDs, including direct chunk loading and HybridSearch.
+// searchSingleTarget performs hybrid retrieval inside one constrained target.
 func (p *PluginSearch) searchSingleTarget(
 	ctx context.Context,
 	chatManage *types.ChatManage,
 	t *types.SearchTarget,
 	queryText string,
 	queryEmbedding []float32,
+	disableVector bool,
 	mu *sync.Mutex,
 	results *[]*types.SearchResult,
-) {
-	searchKnowledgeIDs := t.KnowledgeIDs
-
-	if t.Type == types.SearchTargetTypeKnowledge {
-		directResults, skippedIDs := p.tryDirectChunkLoading(ctx, chatManage.TenantID, t.KnowledgeIDs)
-
-		if len(directResults) > 0 {
-			for _, r := range directResults {
-				r.KnowledgeBaseID = t.KnowledgeBaseID
-			}
-			pipelineInfo(ctx, "Search", "direct_load", map[string]interface{}{
-				"kb_id":        t.KnowledgeBaseID,
-				"loaded_count": len(directResults),
-				"skipped_ids":  len(skippedIDs),
-			})
-			mu.Lock()
-			*results = append(*results, directResults...)
-			mu.Unlock()
-		}
-
-		if len(skippedIDs) == 0 && len(t.KnowledgeIDs) > 0 {
-			return
-		}
-		searchKnowledgeIDs = skippedIDs
+) error {
+	if t.Type == types.SearchTargetTypeKnowledge && len(t.KnowledgeIDs) == 0 {
+		return nil
 	}
 
-	if t.Type == types.SearchTargetTypeKnowledge && len(searchKnowledgeIDs) == 0 {
-		return
+	vectorThreshold, keywordThreshold := t.RecallThresholds(
+		chatManage.VectorThreshold,
+		chatManage.KeywordThreshold,
+	)
+	if t.DisableRecallThresholds {
+		pipelineInfo(ctx, "Search", "explicit_scope_threshold_override", map[string]interface{}{
+			"kb_id":              t.KnowledgeBaseID,
+			"knowledge_id_count": len(t.KnowledgeIDs),
+			"tag_id_count":       len(t.TagIDs),
+		})
 	}
-
 	params := types.SearchParams{
 		QueryText:             queryText,
 		QueryEmbedding:        queryEmbedding,
-		VectorThreshold:       chatManage.VectorThreshold,
-		KeywordThreshold:      chatManage.KeywordThreshold,
+		VectorThreshold:       vectorThreshold,
+		KeywordThreshold:      keywordThreshold,
 		MatchCount:            chatManage.EmbeddingTopK,
+		TagIDs:                t.TagIDs,
+		ScopeTagIDs:           t.ScopeTagIDs,
 		SkipContextEnrichment: true,
+		DisableVectorMatch:    disableVector,
+		DisableKeywordsMatch:  chatManage.DisableKeywordsMatch,
 	}
 	if t.Type == types.SearchTargetTypeKnowledge {
-		params.KnowledgeIDs = searchKnowledgeIDs
+		params.KnowledgeIDs = t.KnowledgeIDs
 	}
 	res, err := p.knowledgeBaseService.HybridSearch(ctx, t.KnowledgeBaseID, params)
 	if err != nil {
@@ -515,7 +689,7 @@ func (p *PluginSearch) searchSingleTarget(
 			"query":       params.QueryText,
 			"error":       err.Error(),
 		})
-		return
+		return err
 	}
 	pipelineInfo(ctx, "Search", "kb_result", map[string]interface{}{
 		"kb_id":       t.KnowledgeBaseID,
@@ -525,96 +699,7 @@ func (p *PluginSearch) searchSingleTarget(
 	mu.Lock()
 	*results = append(*results, res...)
 	mu.Unlock()
-}
-
-// tryDirectChunkLoading attempts to load chunks for given knowledge IDs directly
-// Returns loaded results and a list of knowledge IDs that were skipped (e.g. due to size limits)
-func (p *PluginSearch) tryDirectChunkLoading(ctx context.Context, tenantID uint64, knowledgeIDs []string) ([]*types.SearchResult, []string) {
-	if len(knowledgeIDs) == 0 {
-		return nil, nil
-	}
-
-	// Limit direct loading to avoid OOM or context overflow
-	// 50 chunks * ~500 chars/chunk ~= 25k chars
-	const maxTotalChunks = 50
-
-	var allChunks []*types.Chunk
-	var skippedIDs []string
-	loadedKnowledgeIDs := make(map[string]bool)
-
-	for _, kid := range knowledgeIDs {
-		// Optimization: Check chunk count first if possible?
-		chunks, err := p.chunkService.ListChunksByKnowledgeID(ctx, kid)
-		if err != nil {
-			logger.Warnf(ctx, "DirectLoad: Failed to list chunks for knowledge %s: %v", kid, err)
-			skippedIDs = append(skippedIDs, kid)
-			continue
-		}
-
-		if len(allChunks)+len(chunks) > maxTotalChunks {
-			logger.Infof(ctx, "DirectLoad: Skipped knowledge %s due to size limit (%d + %d > %d)",
-				kid, len(allChunks), len(chunks), maxTotalChunks)
-			skippedIDs = append(skippedIDs, kid)
-			continue
-		}
-		allChunks = append(allChunks, chunks...)
-		loadedKnowledgeIDs[kid] = true
-	}
-
-	if len(allChunks) == 0 {
-		return nil, skippedIDs
-	}
-
-	// Fetch Knowledge metadata
-	var uniqueKIDs []string
-	for kid := range loadedKnowledgeIDs {
-		uniqueKIDs = append(uniqueKIDs, kid)
-	}
-
-	knowledgeMap := make(map[string]*types.Knowledge)
-	if len(uniqueKIDs) > 0 {
-		knowledges, err := p.knowledgeService.GetKnowledgeBatchWithSharedAccess(ctx, tenantID, uniqueKIDs)
-		if err != nil {
-			logger.Warnf(ctx, "DirectLoad: Failed to fetch knowledge batch: %v", err)
-			// Continue without metadata
-		} else {
-			for _, k := range knowledges {
-				knowledgeMap[k.ID] = k
-			}
-		}
-	}
-
-	var results []*types.SearchResult
-	for _, chunk := range allChunks {
-		res := &types.SearchResult{
-			ID:            chunk.ID,
-			Content:       chunk.Content,
-			Score:         1.0, // Maximum score for direct matches
-			KnowledgeID:   chunk.KnowledgeID,
-			ChunkIndex:    chunk.ChunkIndex,
-			MatchType:     types.MatchTypeDirectLoad,
-			ChunkType:     string(chunk.ChunkType),
-			ParentChunkID: chunk.ParentChunkID,
-			ImageInfo:     chunk.ImageInfo,
-			ChunkMetadata: chunk.Metadata,
-			StartAt:       chunk.StartAt,
-			EndAt:         chunk.EndAt,
-		}
-
-		if k, ok := knowledgeMap[chunk.KnowledgeID]; ok {
-			res.KnowledgeTitle = k.Title
-			res.KnowledgeFilename = k.FileName
-			res.KnowledgeSource = k.Source
-			res.KnowledgeChannel = k.Channel
-			res.Metadata = k.GetMetadata()
-		}
-
-		results = append(results, res)
-	}
-
-	searchutil.EnrichSearchResultsImageInfo(ctx, p.chunkService.GetRepository(), tenantID, results)
-
-	return results, skippedIDs
+	return nil
 }
 
 // searchWebIfEnabled executes web search when enabled and returns converted results
@@ -654,7 +739,13 @@ func (p *PluginSearch) searchWebIfEnabled(ctx context.Context, chatManage *types
 			"max_results": webConfig.MaxResults,
 		},
 	})
-	webResults, err := p.webSearchService.Search(webCtx, providerID, webConfig, chatManage.RewriteQuery)
+	var webResults []*types.WebSearchResult
+	client, err := p.webSearchService.Resolve(webCtx, providerID)
+	if err == nil {
+		webResults, err = client.Search(webCtx, types.WebSearchRequest{
+			Query: chatManage.RewriteQuery, MaxResults: webConfig.MaxResults, IncludeDate: webConfig.IncludeDate,
+		})
+	}
 	webSpan.Finish(map[string]interface{}{
 		"hit_count": len(webResults),
 	}, nil, err)
@@ -669,10 +760,8 @@ func (p *PluginSearch) searchWebIfEnabled(ctx context.Context, chatManage *types
 	// questions := []string{strings.TrimSpace(chatManage.RewriteQuery)}
 	// Load session-scoped temp KB state from Redis using WebSearchStateRepository
 	// tempKBID, seen, ids := p.webSearchStateService.GetWebSearchTempKBState(ctx, chatManage.SessionID)
-	// compressed, kbID, newSeen, newIDs, err := p.webSearchService.CompressWithRAG(
-	// 	ctx, chatManage.SessionID, tempKBID, questions, webResults, webConfig,
-	// 	p.knowledgeBaseService, p.knowledgeService, seen, ids,
-	// )
+	// state := &types.WebSearchCompressionState{TempKBID: tempKBID, SeenURLs: seen, KnowledgeIDs: ids}
+	// compressed, err := p.webResultCompressor.Compress(ctx, state, questions, webResults, webConfig)
 	// if err != nil {
 	// 	pipelineWarn(ctx, "Search", "web_compress_error", map[string]interface{}{
 	// 		"error": err.Error(),
@@ -680,7 +769,8 @@ func (p *PluginSearch) searchWebIfEnabled(ctx context.Context, chatManage *types
 	// } else {
 	// 	webResults = compressed
 	// 	// Persist temp KB state back into Redis using WebSearchStateRepository
-	// 	p.webSearchStateService.SaveWebSearchTempKBState(ctx, chatManage.SessionID, kbID, newSeen, newIDs)
+	// 	p.webSearchStateService.SaveWebSearchTempKBState(
+	// 		ctx, chatManage.SessionID, state.TempKBID, state.SeenURLs, state.KnowledgeIDs)
 	// }
 	res := searchutil.ConvertWebSearchResults(webResults)
 	pipelineInfo(ctx, "Search", "web_hits", map[string]interface{}{

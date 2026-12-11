@@ -10,6 +10,7 @@ import (
 
 	"github.com/Tencent/WeKnora/cli/internal/cmdutil"
 	"github.com/Tencent/WeKnora/cli/internal/compat"
+	"github.com/Tencent/WeKnora/cli/internal/config"
 	"github.com/Tencent/WeKnora/cli/internal/iostreams"
 	"github.com/Tencent/WeKnora/cli/internal/secrets"
 	sdk "github.com/Tencent/WeKnora/client"
@@ -98,8 +99,8 @@ func TestDoctor_BaseURLFails_DownstreamSkip(t *testing.T) {
 	if r.Checks[0].Status != StatusFail {
 		t.Errorf("base_url_reachable status = %q, want fail", r.Checks[0].Status)
 	}
-	if !strings.Contains(r.Checks[0].Hint, "auth login") {
-		t.Errorf("base_url fail hint should reference `auth login`, got %q", r.Checks[0].Hint)
+	if !strings.Contains(r.Checks[0].Hint, "profile") {
+		t.Errorf("base_url fail hint should reference the active profile's host config, got %q", r.Checks[0].Hint)
 	}
 	if r.Checks[1].Status != StatusSkip {
 		t.Errorf("auth_credential status = %q, want skip", r.Checks[1].Status)
@@ -279,13 +280,12 @@ func TestDoctor_VersionSkewWarns(t *testing.T) {
 		t.Error("AllPassed must be false when any check is warn")
 	}
 
-	// Wire shape: warn-only run still has summary.failed=0 (bare data
-	// carries the signal; exit code stays 0).
+	// Wire shape: warn-only run has envelope wrapper with ok:true.
 	out, _ := iostreams.SetForTest(t)
 	emit(&cmdutil.FormatOptions{Mode: cmdutil.FormatJSON}, r)
 	body := out.String()
-	if strings.Contains(body, `"ok":`) {
-		t.Errorf("bare doctor output must not carry envelope keys, got %q", body)
+	if !strings.Contains(body, `"ok":true`) {
+		t.Errorf("doctor output must carry envelope ok:true, got %q", body)
 	}
 	if !strings.Contains(body, `"failed":0`) {
 		t.Errorf("bare output must carry failed:0 on warn-only run, got %q", body)
@@ -392,8 +392,9 @@ func TestDoctor_BareJSON_WarnDoesNotSignalFail(t *testing.T) {
 	if !strings.Contains(got, `"failed":0`) {
 		t.Errorf("warn-only result must have summary.failed=0 (exit-0 signal), got %q", got)
 	}
-	if strings.Contains(got, `"ok":`) {
-		t.Errorf("bare output must not carry envelope keys, got %q", got)
+	// v0.7 envelope: ok:true is expected
+	if !strings.Contains(got, `"ok":true`) {
+		t.Errorf("output must carry envelope ok:true, got %q", got)
 	}
 }
 
@@ -417,10 +418,10 @@ func TestDoctor_BareJSON_FailRaisesSummary(t *testing.T) {
 	}
 }
 
-// TestDoctor_HumanMarker_Warn confirms the human-mode glyph appears for warn
+// TestDoctor_TextMarker_Warn confirms the human-mode glyph appears for warn
 // rows. Glyph choice is presentation-only; we pin via substring (no width
 // alignment assertion since terminal-width handling is environmental).
-func TestDoctor_HumanMarker_Warn(t *testing.T) {
+func TestDoctor_TextMarker_Warn(t *testing.T) {
 	out, _ := iostreams.SetForTest(t)
 	r := Result{
 		Summary: Summary{Warned: 1},
@@ -431,10 +432,10 @@ func TestDoctor_HumanMarker_Warn(t *testing.T) {
 	emit(&cmdutil.FormatOptions{Mode: cmdutil.FormatText}, r)
 	got := out.String()
 	if !strings.Contains(got, "⚠") {
-		t.Errorf("human output should contain ⚠ glyph for warn, got %q", got)
+		t.Errorf("text output should contain ⚠ glyph for warn, got %q", got)
 	}
 	if !strings.Contains(got, "warn") {
-		t.Errorf("human output should still contain status word `warn`, got %q", got)
+		t.Errorf("text output should still contain status word `warn`, got %q", got)
 	}
 }
 
@@ -479,6 +480,10 @@ func TestDoctor_RunE_FailReturnsSilentError(t *testing.T) {
 	cmd := NewCmd(f)
 	cmd.SilenceErrors = true
 	cmd.SilenceUsage = true
+	// --format is persistent at root in v0.7; register locally for the
+	// isolated leaf-execution test path.
+	cmd.PersistentFlags().String("format", "", "")
+	cmd.PersistentFlags().String("jq", "", "")
 	cmd.SetArgs([]string{"--format", "json"})
 	cmd.SetContext(context.Background())
 	err := cmd.Execute()
@@ -502,4 +507,55 @@ func TestDoctor_RunE_WarnReturnsNil(t *testing.T) {
 	if r.Summary.Warned == 0 {
 		t.Fatalf("setup error: expected Warned>=1, got %+v", r.Summary)
 	}
+}
+
+// TestResolveDoctorHost_EnvCredentials - doctor's base_url probe must honor
+// WEKNORA_HOST when stateless env credentials are in effect (the headless
+// agent path), mirroring buildClientFromEnv. Regression: doctor previously
+// read only the active profile host, so `WEKNORA_API_KEY=... WEKNORA_HOST=...
+// weknora doctor` reported "no host configured" and exited 1 while every
+// other command worked.
+func TestResolveDoctorHost_EnvCredentials(t *testing.T) {
+	cfg := &config.Config{
+		CurrentProfile: "prod",
+		Profiles:       map[string]config.Profile{"prod": {Host: "https://profile-host"}},
+	}
+
+	t.Run("env creds + WEKNORA_HOST wins over profile", func(t *testing.T) {
+		t.Setenv("WEKNORA_TOKEN", "")
+		t.Setenv("WEKNORA_API_KEY", "sk-test")
+		t.Setenv("WEKNORA_HOST", "https://env-host:8080")
+		t.Setenv("WEKNORA_BASE_URL", "")
+		if got := resolveDoctorHost(cfg); got != "https://env-host:8080" {
+			t.Errorf("want env host, got %q", got)
+		}
+	})
+
+	t.Run("env creds without WEKNORA_HOST falls back to profile", func(t *testing.T) {
+		t.Setenv("WEKNORA_API_KEY", "sk-test")
+		t.Setenv("WEKNORA_HOST", "")
+		t.Setenv("WEKNORA_BASE_URL", "")
+		if got := resolveDoctorHost(cfg); got != "https://profile-host" {
+			t.Errorf("want profile host, got %q", got)
+		}
+	})
+
+	t.Run("no env creds ignores WEKNORA_HOST (matches client builder)", func(t *testing.T) {
+		t.Setenv("WEKNORA_TOKEN", "")
+		t.Setenv("WEKNORA_API_KEY", "")
+		t.Setenv("WEKNORA_HOST", "https://should-be-ignored")
+		t.Setenv("WEKNORA_BASE_URL", "")
+		if got := resolveDoctorHost(cfg); got != "https://profile-host" {
+			t.Errorf("want profile host, got %q", got)
+		}
+	})
+
+	t.Run("WEKNORA_BASE_URL test override always wins", func(t *testing.T) {
+		t.Setenv("WEKNORA_API_KEY", "sk-test")
+		t.Setenv("WEKNORA_HOST", "https://env-host")
+		t.Setenv("WEKNORA_BASE_URL", "https://base-url-override")
+		if got := resolveDoctorHost(cfg); got != "https://base-url-override" {
+			t.Errorf("want base-url override, got %q", got)
+		}
+	})
 }

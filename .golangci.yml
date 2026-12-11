@@ -1,13 +1,29 @@
-version: 2
-linters-settings:
-  lll:
-    line-length: 120
-    tab-width: 4
+version: "2"
 linters:
   enable:
     - lll           # 控制行宽
     - govet
     - revive
+  settings:
+    lll:
+      line-length: 120
+      tab-width: 4
+  exclusions:
+    rules:
+      # swag annotations and struct tags cannot wrap, so a parameter with its
+      # enum list, a composed response type or a field's swag tags have to
+      # stay on one line.
+      - linters: [lll]
+        source: '^\s*// @(Param|Success|Failure|x-)|(swaggertype|extensions):"'
+      # The DeepTutor port in internal/mastery keeps the engine's error
+      # messages verbatim, and the upstream messages begin with a capital and
+      # end with a period.
+      - linters: [staticcheck]
+        text: "ST1005:"
+        path: internal/mastery
+      - linters: [revive]
+        text: "error-strings:"
+        path: internal/mastery
 formatters:
   enable:
     - gofmt

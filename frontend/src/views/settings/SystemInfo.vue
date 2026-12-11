@@ -61,6 +61,9 @@
               size="small"
               style="margin-left: 8px;"
             >{{ $t('system.versionMismatch') }}</t-tag>
+            <span v-if="frontendCommit && frontendCommit !== 'unknown'" class="commit-info">
+              ({{ frontendCommit }})
+            </span>
           </span>
         </div>
       </div>
@@ -84,6 +87,44 @@
         </div>
         <div class="setting-control">
           <span class="info-value">{{ systemInfo.go_version }}</span>
+        </div>
+      </div>
+
+      <!-- Version reported by the connected docreader instance -->
+      <div class="setting-row">
+        <div class="setting-info">
+          <label>{{ $t('system.docreaderVersionLabel') }}</label>
+          <p class="desc">{{ $t('system.docreaderVersionDescription') }}</p>
+        </div>
+        <div class="setting-control">
+          <span class="info-value">
+            {{ systemInfo?.docreader_version || $t('system.unknown') }}
+            <span v-if="systemInfo?.docreader_commit_id && systemInfo.docreader_commit_id !== 'unknown'" class="commit-info">
+              ({{ systemInfo.docreader_commit_id }})
+            </span>
+          </span>
+        </div>
+      </div>
+
+      <!-- Service started at -->
+      <div v-if="systemInfo?.started_at" class="setting-row">
+        <div class="setting-info">
+          <label>{{ $t('system.startedAtLabel') }}</label>
+          <p class="desc">{{ $t('system.startedAtDescription') }}</p>
+        </div>
+        <div class="setting-control">
+          <span class="info-value">{{ formatStartedAt(systemInfo.started_at) }}</span>
+        </div>
+      </div>
+
+      <!-- Service uptime -->
+      <div v-if="displayUptimeSeconds != null" class="setting-row">
+        <div class="setting-info">
+          <label>{{ $t('system.uptimeLabel') }}</label>
+          <p class="desc">{{ $t('system.uptimeDescription') }}</p>
+        </div>
+        <div class="setting-control">
+          <span class="info-value">{{ formatUptime(displayUptimeSeconds) }}</span>
         </div>
       </div>
 
@@ -170,20 +211,60 @@
 </template>
 
 <script setup lang="ts">
-import { ref, computed, onMounted } from 'vue'
-import { getSystemInfo, type SystemInfo } from '@/api/system'
+import { ref, computed, onMounted, onUnmounted } from 'vue'
+import type { SystemInfo } from '@/api/system'
+import { useEditorResourcesStore } from '@/stores/editorResources'
 import { useI18n } from 'vue-i18n'
+import { docsUrl } from '@/utils/docsUrl'
 
-const { t } = useI18n()
+const { t, locale } = useI18n()
 
 // Reactive state
+const editorResources = useEditorResourcesStore()
 const systemInfo = ref<SystemInfo | null>(null)
 const loading = ref(true)
 const error = ref('')
 const frontendVersion = __FRONTEND_VERSION__
+const frontendCommit = __FRONTEND_COMMIT__
 
-const troubleshootingDocsURL =
-  'https://github.com/Tencent/WeKnora/blob/main/docs/migration-troubleshooting.md'
+let uptimeTicker: ReturnType<typeof setInterval> | null = null
+const uptimeTick = ref(0)
+
+const displayUptimeSeconds = computed(() => {
+  void uptimeTick.value
+  const info = systemInfo.value
+  if (info?.started_at) {
+    const boot = new Date(info.started_at).getTime()
+    if (!Number.isNaN(boot)) {
+      return Math.floor((Date.now() - boot) / 1000)
+    }
+  }
+  if (info?.uptime_seconds != null) return info.uptime_seconds
+  return null
+})
+
+function formatStartedAt(iso: string): string {
+  const d = new Date(iso)
+  if (Number.isNaN(d.getTime())) return iso
+  return d.toLocaleString(locale.value)
+}
+
+function formatUptime(totalSeconds: number): string {
+  const sec = Math.max(0, Math.floor(totalSeconds))
+  const days = Math.floor(sec / 86400)
+  const hours = Math.floor((sec % 86400) / 3600)
+  const minutes = Math.floor((sec % 3600) / 60)
+  const seconds = sec % 60
+  const parts: string[] = []
+  if (days > 0) parts.push(t('system.uptimeDays', { n: days }))
+  if (hours > 0 || days > 0) parts.push(t('system.uptimeHours', { n: hours }))
+  if (minutes > 0 || hours > 0 || days > 0) parts.push(t('system.uptimeMinutes', { n: minutes }))
+  if (parts.length === 0) return t('system.uptimeSeconds', { n: seconds })
+  if (seconds > 0 && days === 0) parts.push(t('system.uptimeSeconds', { n: seconds }))
+  return parts.join(' ')
+}
+
+const troubleshootingDocsURL = docsUrl('troubleshootingMigrations')
 
 // Pre-fills a new issue with the current migration error so users don't have to
 // paste it manually. Body is intentionally minimal — the bug template will fill
@@ -201,6 +282,7 @@ const reportIssueURL = computed(() => {
       '### Environment',
       `- WeKnora version: ${systemInfo.value?.version || 'unknown'}`,
       `- Commit: ${systemInfo.value?.commit_id || 'unknown'}`,
+      `- Frontend version: ${frontendVersion} (${frontendCommit})`,
       `- DB version reported: ${systemInfo.value?.db_version || 'unknown'}`,
       '',
       '### Migration error',
@@ -219,10 +301,11 @@ const loadInfo = async () => {
     loading.value = true
     error.value = ''
     
-    const systemResponse = await getSystemInfo()
-    
-    if (systemResponse.data) {
-      systemInfo.value = systemResponse.data
+    // 设置面板每次打开都要最新值；侧栏启动时拉过的快照走同一个 store。
+    await editorResources.ensureSystemInfo(true)
+
+    if (editorResources.systemInfo) {
+      systemInfo.value = editorResources.systemInfo
     } else {
       error.value = t('system.messages.fetchFailed')
     }
@@ -236,30 +319,28 @@ const loadInfo = async () => {
 // Lifecycle
 onMounted(() => {
   loadInfo()
+  uptimeTicker = setInterval(() => {
+    uptimeTick.value++
+  }, 30_000)
+})
+
+onUnmounted(() => {
+  if (uptimeTicker) {
+    clearInterval(uptimeTicker)
+    uptimeTicker = null
+  }
 })
 </script>
 
 <style lang="less" scoped>
+@import (reference) '@/components/css/settings-section.less';
+
 .system-info {
   width: 100%;
 }
 
 .section-header {
-  margin-bottom: 32px;
-
-  h2 {
-    font-size: 20px;
-    font-weight: 600;
-    color: var(--td-text-color-primary);
-    margin: 0 0 8px 0;
-  }
-
-  .section-description {
-    font-size: 14px;
-    color: var(--td-text-color-secondary);
-    margin: 0;
-    line-height: 1.5;
-  }
+  .settings-section-header();
 }
 
 .loading-inline {
@@ -269,7 +350,7 @@ onMounted(() => {
   padding: 40px 0;
   justify-content: center;
   color: var(--td-text-color-secondary);
-  font-size: 14px;
+  font-size: var(--app-text-base);
 }
 
 .error-inline {
@@ -283,36 +364,11 @@ onMounted(() => {
 }
 
 .setting-row {
-  display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  padding: 20px 0;
-  border-bottom: 1px solid var(--td-component-stroke);
-
-  &:last-child {
-    border-bottom: none;
-  }
+  .setting-row();
 }
 
 .setting-info {
-  flex: 1;
-  max-width: 65%;
-  padding-right: 24px;
-
-  label {
-    font-size: 15px;
-    font-weight: 500;
-    color: var(--td-text-color-primary);
-    display: block;
-    margin-bottom: 4px;
-  }
-
-  .desc {
-    font-size: 13px;
-    color: var(--td-text-color-secondary);
-    margin: 0;
-    line-height: 1.5;
-  }
+  .setting-info();
 }
 
 .migration-error-row {
@@ -323,7 +379,7 @@ onMounted(() => {
 
 .migration-error-desc {
   margin: 0 0 8px 0;
-  font-size: 13px;
+  font-size: var(--app-text-md);
   line-height: 1.5;
   color: var(--td-text-color-primary);
 }
@@ -332,8 +388,8 @@ onMounted(() => {
   margin: 0 0 12px 0;
   padding: 8px 12px;
   background: var(--td-bg-color-container-hover);
-  border-radius: 4px;
-  font-size: 12px;
+  border-radius: var(--app-radius-xs);
+  font-size: var(--app-text-sm);
   line-height: 1.5;
   white-space: pre-wrap;
   word-break: break-word;
@@ -346,7 +402,7 @@ onMounted(() => {
   display: flex;
   align-items: center;
   gap: 8px;
-  font-size: 13px;
+  font-size: var(--app-text-md);
 
   .migration-error-actions-sep {
     color: var(--td-text-color-placeholder);
@@ -354,21 +410,17 @@ onMounted(() => {
 }
 
 .setting-control {
-  flex-shrink: 0;
-  min-width: 280px;
-  display: flex;
-  justify-content: flex-end;
-  align-items: center;
+  .setting-control();
 
   .info-value {
-    font-size: 14px;
+    font-size: var(--app-text-base);
     color: var(--td-text-color-primary);
     text-align: right;
     word-break: break-word;
 
     .commit-info {
       color: var(--td-text-color-placeholder);
-      font-size: 12px;
+      font-size: var(--app-text-sm);
       margin-left: 6px;
     }
   }

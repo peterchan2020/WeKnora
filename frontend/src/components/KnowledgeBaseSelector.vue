@@ -65,8 +65,9 @@
 <script setup lang="ts">
 import { ref, computed, watch, nextTick } from 'vue'
 import { useSettingsStore } from '@/stores/settings'
-import { listKnowledgeBases } from '@/api/knowledge-base'
+import { useChatResourcesStore } from '@/stores/chatResources'
 import { useI18n } from 'vue-i18n'
+import { getRootZoom, rectToCssPx, cssViewportSize } from '@/utils/zoom'
 
 interface KnowledgeBase {
   id: string
@@ -94,6 +95,7 @@ const settingsStore = useSettingsStore()
 // 本地状态
 const searchQuery = ref('')
 const highlightedIndex = ref(0)
+const chatResources = useChatResourcesStore()
 const knowledgeBases = ref<KnowledgeBase[]>([])
 const searchInput = ref<HTMLInputElement | null>(null)
 const kbList = ref<HTMLElement | null>(null)
@@ -163,8 +165,8 @@ const close = () => {
 
 const loadKnowledgeBases = async () => {
   try {
-    const res: any = await listKnowledgeBases()
-    if (res?.data && Array.isArray(res.data)) knowledgeBases.value = res.data
+    await chatResources.ensureKnowledgeBases()
+    knowledgeBases.value = chatResources.rawKnowledgeBases as KnowledgeBase[]
   } catch (e) {
     console.error(t('knowledgeBase.loadingFailed'), e)
   }
@@ -174,14 +176,18 @@ const loadKnowledgeBases = async () => {
 const updateDropdownPosition = () => {
   const anchor = resolveAnchorEl()
   
+  // Cache root zoom for this update. Both fallback and rect-anchored paths
+  // need to convert visual measurements to CSS pixels (see utils/zoom.ts).
+  const zoom = getRootZoom()
+  const { width: vwFallback, height: vhFallback } = cssViewportSize(zoom)
+
   // fallback 函数
   const applyFallback = () => {
-    const vw = window.innerWidth;
-    const topFallback = Math.max(80, window.innerHeight / 2 - 160);
+    const topFallback = Math.max(80, vhFallback / 2 - 160);
     dropdownStyle.value = {
       position: 'fixed',
       width: `${dropdownWidth}px`,
-      left: `${Math.round((vw - dropdownWidth) / 2)}px`,
+      left: `${Math.round((vwFallback - dropdownWidth) / 2)}px`,
       top: `${Math.round(topFallback)}px`,
       transform: 'none',
       margin: '0',
@@ -195,33 +201,30 @@ const updateDropdownPosition = () => {
   }
 
   // 获取 anchor 的 bounding rect（相对于视口）
-  let rect: DOMRect | null = null
+  let rawRect: { top: number; left: number; right: number; bottom: number; width: number; height: number } | null = null
   try {
     if (typeof anchor.getBoundingClientRect === 'function') {
-      rect = anchor.getBoundingClientRect()
-      console.log('[KB Selector] Button rect:', {
-        top: rect.top,
-        bottom: rect.bottom,
-        left: rect.left,
-        right: rect.right,
-        width: rect.width,
-        height: rect.height
-      })
+      const r = anchor.getBoundingClientRect()
+      rawRect = { top: r.top, left: r.left, right: r.right, bottom: r.bottom, width: r.width, height: r.height }
     } else if (anchor.width !== undefined && anchor.left !== undefined) {
-      // 已经是 DOMRect
-      rect = anchor as DOMRect
+      // Already a DOMRect-like
+      rawRect = anchor as DOMRect
     }
   } catch (e) {
     console.error('[KnowledgeBaseSelector] Error getting bounding rect:', e)
   }
-  
-  if (!rect || rect.width === 0 || rect.height === 0) {
+
+  if (!rawRect || rawRect.width === 0 || rawRect.height === 0) {
     applyFallback()
     return
   }
 
-  const vw = window.innerWidth
-  const vh = window.innerHeight
+  // Convert to CSS pixels so subsequent comparisons against the dropdown's
+  // own width/height stay in one coordinate system.
+  const rect = rectToCssPx(rawRect, zoom)
+  console.log('[KB Selector] Button rect (css px):', rect)
+  const vw = vwFallback
+  const vh = vhFallback
   
   // 左对齐到触发元素的左边缘
   // 使用 Math.floor 而不是 Math.round，避免像素对齐问题
@@ -367,7 +370,7 @@ watch(() => props.visible, async (v) => {
   position: fixed !important;
   background: var(--td-bg-color-container);
   border: .5px solid var(--td-component-border);
-  border-radius: 10px;
+  border-radius: var(--app-radius-lg);
   box-shadow: var(--td-shadow-2);
   overflow: hidden;
   animation: fadeIn 0.15s ease-out;
@@ -387,12 +390,12 @@ watch(() => props.visible, async (v) => {
 .kb-search-input {
   width: 100%;
   padding: 6px 10px;
-  font-size: 12px;
+  font-size: var(--app-text-sm);
   border: .5px solid var(--td-component-stroke);
-  border-radius: 6px;
+  border-radius: var(--app-radius-sm);
   background: var(--td-bg-color-secondarycontainer);
   outline: none;
-  transition: border 0.12s;
+  transition: border var(--app-motion-instant);
 }
 .kb-search-input:focus {
   border-color: var(--td-success-color);
@@ -414,9 +417,9 @@ watch(() => props.visible, async (v) => {
   display: flex;
   align-items: center;
   padding: 6px 8px;
-  border-radius: 6px;
+  border-radius: var(--app-radius-sm);
   cursor: pointer;
-  transition: background 0.12s;
+  transition: background var(--app-motion-instant);
   margin-bottom: 4px;
 }
 .kb-item:last-child { margin-bottom: 0; }
@@ -464,10 +467,10 @@ watch(() => props.visible, async (v) => {
   }
 }
 .kb-name-wrap { display:flex; flex-direction: row; align-items: center; gap: 4px; min-width: 0; }
-.kb-name { font-size: 12px; color: var(--td-text-color-primary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; line-height: 1.4; }
-.kb-docs { font-size: 11px; color: var(--td-text-color-placeholder); flex-shrink: 0; }
+.kb-name { font-size: var(--app-text-sm); color: var(--td-text-color-primary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; line-height: 1.4; }
+.kb-docs { font-size: var(--app-text-xs); color: var(--td-text-color-placeholder); flex-shrink: 0; }
 
-.kb-empty { padding: 20px 8px; text-align: center; color: var(--td-text-color-placeholder); font-size: 12px; }
+.kb-empty { padding: 20px 8px; text-align: center; color: var(--td-text-color-placeholder); font-size: var(--app-text-sm); }
 
 .kb-actions {
   display: flex;
@@ -479,13 +482,13 @@ watch(() => props.visible, async (v) => {
 .kb-btn {
   flex: 1;
   padding: 6px 10px;
-  border-radius: 6px;
+  border-radius: var(--app-radius-sm);
   border: 1px solid var(--td-component-stroke);
   background: var(--td-bg-color-container);
-  font-size: 12px;
+  font-size: var(--app-text-sm);
   color: var(--td-text-color-secondary);
   cursor: pointer;
-  transition: all 0.12s;
+  transition: all var(--app-motion-instant);
 }
 .kb-btn:hover {
   border-color: var(--td-success-color);

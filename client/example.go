@@ -71,7 +71,7 @@ func ExampleUsage() {
 			"source": "local",
 			"type":   "document",
 		}
-		knowledge, err := apiClient.CreateKnowledgeFromFile(context.Background(), createdKB.ID, filePath, metadata, nil, "", "")
+		knowledge, err := apiClient.CreateKnowledgeFromFile(context.Background(), createdKB.ID, filePath, metadata, nil, "", "", nil)
 		if err != nil {
 			fmt.Printf("Failed to upload knowledge file: %v\n", err)
 		} else {
@@ -90,8 +90,8 @@ func ExampleUsage() {
 	fmt.Println("\n3. Creating model...")
 	modelRequest := &CreateModelRequest{
 		Name:        "Test Model",
-		Type:        ModelTypeChat,
-		Source:      ModelSourceInternal,
+		Type:        ModelTypeKnowledgeQA,
+		Source:      ModelSourceLocal,
 		Description: "This is a test model",
 		Parameters: ModelParameters{
 			"temperature": 0.7,
@@ -209,8 +209,9 @@ func ExampleUsage() {
 			// Update the first chunk
 			chunkID := chunks[0].ID
 			updateRequest := &UpdateChunkRequest{
-				Content:   "Updated chunk content - " + chunks[0].Content,
-				IsEnabled: true,
+				ExpectedRevision: &chunks[0].ContentRevision,
+				Content:          "Updated chunk content - " + chunks[0].Content,
+				IsEnabled:        true,
 			}
 
 			updatedChunk, err := apiClient.UpdateChunk(context.Background(), knowledgeID, chunkID, updateRequest)
@@ -222,8 +223,8 @@ func ExampleUsage() {
 		}
 	}
 
-	// 10. Clean up resources (optional, in actual use, keep or delete as needed)
-	fmt.Println("\n10. Cleaning up resources...")
+	// 9. Clean up resources (optional, in actual use, keep or delete as needed)
+	fmt.Println("\n9. Cleaning up resources...")
 	if session != nil {
 		if err := apiClient.DeleteSession(context.Background(), session.ID); err != nil {
 			fmt.Printf("Failed to delete session: %v\n", err)

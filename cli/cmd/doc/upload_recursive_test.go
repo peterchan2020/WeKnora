@@ -2,6 +2,7 @@ package doc
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -31,6 +32,9 @@ type scriptedUploadSvc struct {
 	lastMetadata         map[string]string
 	lastEnableMultimodel *bool
 	lastChannel          string
+	// customFileName is the path-qualified name the CLI passes so the server
+	// can rebuild the directory tree. Recorded per-call, keyed by base name.
+	customFileName map[string]string
 }
 
 func (s *scriptedUploadSvc) CreateKnowledgeFromFile(
@@ -38,27 +42,23 @@ func (s *scriptedUploadSvc) CreateKnowledgeFromFile(
 	_, filePath string,
 	metadata map[string]string,
 	enableMultimodel *bool,
-	_, channel string,
+	customFileName, channel string,
+	_ *sdk.KnowledgeProcessOverrides,
 ) (*sdk.Knowledge, error) {
-	s.called = append(s.called, filepath.Base(filePath))
+	base := filepath.Base(filePath)
+	s.called = append(s.called, base)
+	if s.customFileName == nil {
+		s.customFileName = make(map[string]string)
+	}
+	s.customFileName[base] = customFileName
 	s.lastMetadata = metadata
 	s.lastEnableMultimodel = enableMultimodel
 	s.lastChannel = channel
-	r, ok := s.results[filepath.Base(filePath)]
+	r, ok := s.results[base]
 	if !ok {
-		return &sdk.Knowledge{ID: "doc_" + filepath.Base(filePath), FileName: filepath.Base(filePath)}, nil
+		return &sdk.Knowledge{ID: "doc_" + base, FileName: base}, nil
 	}
 	return r.k, r.err
-}
-
-// CreateKnowledgeFromURL satisfies UploadService but is unused by the
-// recursive-walk path. Recursive upload only goes through CreateKnowledgeFromFile.
-func (s *scriptedUploadSvc) CreateKnowledgeFromURL(
-	_ context.Context,
-	_ string,
-	_ sdk.CreateKnowledgeFromURLRequest,
-) (*sdk.Knowledge, error) {
-	return nil, nil
 }
 
 func mkTree(t *testing.T, base string, names ...string) {
@@ -85,6 +85,39 @@ func TestUploadRecursive_WalksAllFiles(t *testing.T) {
 	for _, w := range []string{"a.pdf", "b.pdf", "c.pdf", "Uploaded 3"} {
 		assert.Contains(t, got, w)
 	}
+}
+
+// Files directly under the walked directory keep an empty customFileName so the
+// request is byte-identical to the pre-folder behaviour; only nested files gain
+// a folder prefix, which is what lets the server rebuild the tree.
+func TestUploadRecursive_PreservesFolderStructure(t *testing.T) {
+	_, _ = iostreams.SetForTest(t)
+	dir := t.TempDir()
+	mkTree(t, dir, "root.pdf", "sub/nested.pdf", "sub/deeper/leaf.pdf", "..drafts/report.pdf")
+
+	svc := &scriptedUploadSvc{}
+	opts := &UploadOptions{Recursive: true, Glob: "*"}
+	fopts := &cmdutil.FormatOptions{Mode: cmdutil.FormatText}
+	require.NoError(t, runUploadRecursive(context.Background(), opts, fopts, svc, "kb_xxx", dir))
+
+	assert.Equal(t, "", svc.customFileName["root.pdf"])
+	assert.Equal(t, "sub/nested.pdf", svc.customFileName["nested.pdf"])
+	assert.Equal(t, "sub/deeper/leaf.pdf", svc.customFileName["leaf.pdf"])
+	// A child directory whose name starts with ".." is still inside the walked
+	// root and must keep its prefix.
+	assert.Equal(t, "..drafts/report.pdf", svc.customFileName["report.pdf"])
+}
+
+// The prefix must be relative to the walked directory, not the process CWD or
+// an absolute path -- an absolute path would leak the uploader's filesystem
+// layout into the knowledge base folder tree.
+func TestKnowledgeRelativePath(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "docs")
+	// Files directly under root keep an empty name (server uses the base name).
+	assert.Equal(t, "", knowledgeRelativePath(root, filepath.Join(root, "a.pdf")))
+	assert.Equal(t, "sub/c.pdf", knowledgeRelativePath(root, filepath.Join(root, "sub", "c.pdf")))
+	// Defensive: a path outside root yields no prefix rather than a "../" chain.
+	assert.Equal(t, "", knowledgeRelativePath(root, filepath.Join(root, "..", "outside.pdf")))
 }
 
 func TestUploadRecursive_GlobFilter(t *testing.T) {
@@ -117,9 +150,12 @@ func TestUploadRecursive_PartialFailure_Exits1(t *testing.T) {
 
 	var typed *cmdutil.Error
 	require.ErrorAs(t, err, &typed)
-	// CodeServerError preserves the 500 classification of the underlying
-	// SDK error - the recursive wrapper just aggregates.
-	assert.Equal(t, cmdutil.CodeServerError, typed.Code)
+	// Any per-file failure aggregates to operation.failed (exit 1), matching the
+	// batch-delete contract — a partial failure (even a permanent one like a
+	// duplicate, which classifies as server.error per-file) must not surface as
+	// a retryable exit 7 an agent would loop on. Per-file codes live in the
+	// batch envelope.
+	assert.Equal(t, cmdutil.CodeOperationFailed, typed.Code)
 
 	got := out.String()
 	assert.Contains(t, got, "OK") // ok.pdf still succeeded
@@ -203,32 +239,10 @@ func TestUploadRecursive_MetadataInvalid_NoCalls(t *testing.T) {
 	assert.Empty(t, svc.called, "must fail before any per-file call")
 }
 
-func TestUploadRecursive_RejectsURLOnlyFlags(t *testing.T) {
-	_, _ = iostreams.SetForTest(t)
-	dir := t.TempDir()
-	mkTree(t, dir, "a.pdf")
-	for _, tc := range []struct {
-		name string
-		opts *UploadOptions
-		want string
-	}{
-		{"title", &UploadOptions{Recursive: true, Glob: "*", Title: "x"}, "--title"},
-		{"file-type", &UploadOptions{Recursive: true, Glob: "*", FileType: "pdf"}, "--file-type"},
-		{"tag-id", &UploadOptions{Recursive: true, Glob: "*", TagID: "t"}, "--tag-id"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			svc := &scriptedUploadSvc{}
-			err := runUploadRecursive(context.Background(), tc.opts, &cmdutil.FormatOptions{Mode: cmdutil.FormatText}, svc, "kb_xxx", dir)
-			require.Error(t, err)
-			var typed *cmdutil.Error
-			require.ErrorAs(t, err, &typed)
-			assert.Equal(t, cmdutil.CodeInputInvalidArgument, typed.Code)
-			assert.Contains(t, typed.Message, tc.want)
-		})
-	}
-}
-
-func TestUploadRecursive_JSON_BareObject(t *testing.T) {
+// TestUploadRecursive_JSON_BatchEnvelope verifies that --format json emits the
+// batch envelope shape: {ok, data:[{id,ok,result?|error?}...], meta:{count,successes,failures}}.
+// The per-item id is the file path; result carries {id, name} from the server.
+func TestUploadRecursive_JSON_BatchEnvelope(t *testing.T) {
 	out, _ := iostreams.SetForTest(t)
 	dir := t.TempDir()
 	mkTree(t, dir, "ok.pdf", "bad.pdf")
@@ -243,22 +257,59 @@ func TestUploadRecursive_JSON_BareObject(t *testing.T) {
 	err := runUploadRecursive(context.Background(), opts, &cmdutil.FormatOptions{Mode: cmdutil.FormatJSON}, svc, "kb_xxx", dir)
 	require.Error(t, err) // partial failure → typed error
 
-	body := out.String()
-	assert.Contains(t, body, `"kb_id":"kb_xxx"`)
-	assert.Contains(t, body, `"uploaded":`)
-	assert.Contains(t, body, `"failed":`)
-	assert.Contains(t, body, `ok.pdf`)
-	assert.Contains(t, body, `bad.pdf`)
-	assert.NotContains(t, body, `"ok":`, "bare output must not carry envelope keys")
+	var env struct {
+		OK   bool `json:"ok"`
+		Data []struct {
+			ID     string `json:"id"`
+			OK     bool   `json:"ok"`
+			Result *struct {
+				ID   string `json:"id"`
+				Name string `json:"name"`
+			} `json:"result,omitempty"`
+			Error *struct {
+				Type    string `json:"type"`
+				Message string `json:"message"`
+			} `json:"error,omitempty"`
+		} `json:"data"`
+		Meta struct {
+			Count     int `json:"count"`
+			Successes int `json:"successes"`
+			Failures  int `json:"failures"`
+		} `json:"meta"`
+	}
+	require.NoError(t, json.Unmarshal(out.Bytes(), &env), "must be valid JSON: %s", out.String())
+
+	assert.False(t, env.OK, "top-level ok must be false when any item failed")
+	assert.Equal(t, 2, env.Meta.Count)
+	assert.Equal(t, 1, env.Meta.Successes)
+	assert.Equal(t, 1, env.Meta.Failures)
+	require.Len(t, env.Data, 2)
+
+	// File paths are used as batch item ids; verify both files appear.
+	ids := []string{env.Data[0].ID, env.Data[1].ID}
+	assert.True(t, strings.Contains(ids[0], "ok.pdf") || strings.Contains(ids[1], "ok.pdf"), "ok.pdf must appear in batch data")
+	assert.True(t, strings.Contains(ids[0], "bad.pdf") || strings.Contains(ids[1], "bad.pdf"), "bad.pdf must appear in batch data")
+
+	// The success item must have a result with server id/name.
+	for _, item := range env.Data {
+		if strings.Contains(item.ID, "ok.pdf") {
+			assert.True(t, item.OK)
+			assert.NotNil(t, item.Result)
+		} else {
+			assert.False(t, item.OK)
+			assert.NotNil(t, item.Error)
+		}
+	}
 
 	// --format json must emit exactly ONE JSON document. Per-file "FAIL"/"OK"
 	// progress lines belong on the human path; the typed error is Silent so
 	// the root handler doesn't write anything additional to stdout.
+	body := out.String()
 	assert.NotContains(t, body, "FAIL ", "per-file plain lines must not appear under --format json")
 	assert.NotContains(t, body, "OK   ", "per-file plain lines must not appear under --format json")
 
 	var typed *cmdutil.Error
 	require.ErrorAs(t, err, &typed)
 	assert.True(t, typed.Silent, "JSON-path partial failure must be Silent")
-	assert.Equal(t, cmdutil.CodeServerError, typed.Code)
+	assert.Equal(t, cmdutil.CodeOperationFailed, typed.Code)
 }

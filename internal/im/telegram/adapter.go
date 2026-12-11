@@ -8,15 +8,19 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
+	"unicode"
+	"unicode/utf16"
 
 	"github.com/gin-gonic/gin"
 
 	"github.com/Tencent/WeKnora/internal/im"
 	"github.com/Tencent/WeKnora/internal/logger"
+	secutils "github.com/Tencent/WeKnora/internal/utils"
 )
 
 // Compile-time checks.
@@ -61,7 +65,7 @@ func (a *Adapter) HandleURLVerification(c *gin.Context) bool {
 
 func (a *Adapter) VerifyCallback(c *gin.Context) error {
 	if a.secretToken == "" {
-		return nil
+		return fmt.Errorf("webhook verification secret is required")
 	}
 	token := c.GetHeader("X-Telegram-Bot-Api-Secret-Token")
 	if subtle.ConstantTimeCompare([]byte(token), []byte(a.secretToken)) != 1 {
@@ -72,16 +76,18 @@ func (a *Adapter) VerifyCallback(c *gin.Context) error {
 
 // telegramUpdate represents an incoming Telegram update (subset of fields).
 type telegramUpdate struct {
-	UpdateID int             `json:"update_id"`
-	Message  *telegramMsg    `json:"message"`
+	UpdateID int          `json:"update_id"`
+	Message  *telegramMsg `json:"message"`
 }
 
 type telegramMsg struct {
 	MessageID       int             `json:"message_id"`
 	MessageThreadID int             `json:"message_thread_id"`
+	IsTopicMessage  bool            `json:"is_topic_message"`
 	From            *telegramUser   `json:"from"`
 	Chat            telegramChat    `json:"chat"`
 	Text            string          `json:"text"`
+	Caption         string          `json:"caption"`
 	Document        *telegramDoc    `json:"document"`
 	Photo           []telegramPhoto `json:"photo"`
 }
@@ -113,6 +119,7 @@ type telegramPhoto struct {
 }
 
 func (a *Adapter) ParseCallback(c *gin.Context) (*im.IncomingMessage, error) {
+	im.LimitWebhookBody(c)
 	bodyBytes, err := io.ReadAll(c.Request.Body)
 	if err != nil {
 		return nil, fmt.Errorf("read body: %w", err)
@@ -156,9 +163,19 @@ func parseTelegramMessage(msg *telegramMsg) *im.IncomingMessage {
 		}
 	}
 
+	// message_thread_id names a forum topic only when is_topic_message is set.
+	// A reply in a group without topics carries the id of its reply chain
+	// there, and sending to that id fails with "message thread not found".
 	threadID := ""
-	if msg.MessageThreadID != 0 {
+	if msg.IsTopicMessage && msg.MessageThreadID != 0 {
 		threadID = fmt.Sprintf("%d", msg.MessageThreadID)
+	}
+
+	// A photo or document has no text; what the user wrote with it is the
+	// caption.
+	text := msg.Text
+	if text == "" {
+		text = msg.Caption
 	}
 
 	incoming := &im.IncomingMessage{
@@ -170,17 +187,11 @@ func parseTelegramMessage(msg *telegramMsg) *im.IncomingMessage {
 		MessageID:   fmt.Sprintf("%d", msg.MessageID),
 		ThreadID:    threadID,
 		MessageType: im.MessageTypeText,
-		Content:     msg.Text,
+		Content:     text,
 	}
 
-	// For group messages, strip bot mention prefix (e.g., "/command@botname text" -> "text")
 	if chatType == im.ChatTypeGroup {
-		content := strings.TrimSpace(msg.Text)
-		// Remove @bot mentions
-		if idx := strings.Index(content, " "); idx > 0 && strings.Contains(content[:idx], "@") {
-			content = strings.TrimSpace(content[idx+1:])
-		}
-		incoming.Content = content
+		incoming.Content = stripGroupAddressing(text)
 	}
 
 	// Handle document
@@ -203,6 +214,28 @@ func parseTelegramMessage(msg *telegramMsg) *im.IncomingMessage {
 	return incoming
 }
 
+// addressedCommandRe matches a bot command with the bot's name attached, the
+// form Telegram clients send in a group: "/command@botname".
+var addressedCommandRe = regexp.MustCompile(`^(/[A-Za-z0-9_]+)@[A-Za-z0-9_]+$`)
+
+// stripGroupAddressing removes the way a group message addresses the bot and
+// keeps what was said to it: "@botname question" becomes "question" and
+// "/command@botname args" becomes "/command args".
+func stripGroupAddressing(text string) string {
+	content := strings.TrimSpace(text)
+	first, rest := content, ""
+	if idx := strings.IndexFunc(content, unicode.IsSpace); idx > 0 {
+		first, rest = content[:idx], strings.TrimSpace(content[idx:])
+	}
+	if m := addressedCommandRe.FindStringSubmatch(first); m != nil {
+		return strings.TrimSpace(m[1] + " " + rest)
+	}
+	if rest != "" && strings.Contains(first, "@") {
+		return rest
+	}
+	return content
+}
+
 // resolveChatID returns ChatID if set, otherwise falls back to UserID (for direct messages).
 func resolveChatID(incoming *im.IncomingMessage) string {
 	if incoming.ChatID != "" {
@@ -215,32 +248,67 @@ func resolveChatID(incoming *im.IncomingMessage) string {
 
 func (a *Adapter) SendReply(ctx context.Context, incoming *im.IncomingMessage, reply *im.ReplyMessage) error {
 	chatID := resolveChatID(incoming)
-	text := transformThinkBlocks(reply.Content)
+	text := im.FormatIMDisplayContent(reply.Content, im.StreamDisplayFinal)
 
+	for _, part := range splitMessageText(text) {
+		if err := a.sendMessage(ctx, chatID, incoming.ThreadID, part); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// maxMessageUnits is the Bot API limit on the text of sendMessage and
+// editMessageText: "1-4096 characters after entities parsing". It is counted
+// here in UTF-16 code units, the unit of the API's entity offsets; a text never
+// has fewer of them than code points, so a part fits under either reading. The
+// text before parsing is never shorter than after.
+const maxMessageUnits = 4096
+
+// splitMessageText cuts text into parts of at most maxMessageUnits, at a rune
+// boundary and at a line break when one falls in the second half of a part.
+// The parts joined together are the text again.
+func splitMessageText(text string) []string {
+	var parts []string
+	for {
+		cut, units := 0, 0
+		for i, r := range text {
+			if units += utf16.RuneLen(r); units > maxMessageUnits {
+				cut = i
+				break
+			}
+		}
+		if cut == 0 {
+			return append(parts, text)
+		}
+		if newline := strings.LastIndexByte(text[:cut], '\n'); newline >= cut/2 {
+			cut = newline + 1
+		}
+		parts = append(parts, text[:cut])
+		text = text[cut:]
+	}
+}
+
+// sendMessage sends one message. A part of a split answer can end inside a
+// Markdown entity, which Telegram rejects, so it is retried as plain text.
+func (a *Adapter) sendMessage(ctx context.Context, chatID, threadID, text string) error {
 	body := map[string]interface{}{
 		"chat_id":    chatID,
 		"text":       text,
 		"parse_mode": "Markdown",
 	}
-	if incoming.ThreadID != "" {
-		if tid, err := strconv.Atoi(incoming.ThreadID); err == nil {
+	if threadID != "" {
+		if tid, err := strconv.Atoi(threadID); err == nil {
 			body["message_thread_id"] = tid
 		}
 	}
-	return a.callAPI(ctx, "sendMessage", body)
-}
-
-func (a *Adapter) sendMessage(ctx context.Context, chatID, text, replyToMessageID string) error {
-	body := map[string]interface{}{
-		"chat_id":    chatID,
-		"text":       text,
-		"parse_mode": "Markdown",
+	err := a.callAPI(ctx, "sendMessage", body)
+	if err != nil {
+		logger.Warnf(ctx, "[Telegram] Markdown send failed, retrying plain: %v", err)
+		delete(body, "parse_mode")
+		err = a.callAPI(ctx, "sendMessage", body)
 	}
-	if replyToMessageID != "" {
-		body["reply_to_message_id"] = replyToMessageID
-	}
-
-	return a.callAPI(ctx, "sendMessage", body)
+	return err
 }
 
 func (a *Adapter) editMessage(ctx context.Context, chatID, messageID, text, parseMode string) error {
@@ -256,7 +324,10 @@ func (a *Adapter) editMessage(ctx context.Context, chatID, messageID, text, pars
 }
 
 // httpClient is a shared HTTP client with a reasonable timeout for Telegram API calls.
-var httpClient = &http.Client{Timeout: 15 * time.Second}
+var httpClient = secutils.NewSSRFSafeHTTPClient(secutils.SSRFSafeHTTPClientConfig{
+	Timeout:      15 * time.Second,
+	MaxRedirects: 5,
+})
 
 // callAPI calls the Telegram Bot API, discarding the result.
 func (a *Adapter) callAPI(ctx context.Context, method string, body interface{}) error {
@@ -284,15 +355,18 @@ func (a *Adapter) callAPIWithResult(ctx context.Context, method string, body int
 	}
 	defer resp.Body.Close()
 
+	// A failed call carries error_code and description and no result.
 	var apiResp struct {
-		OK     bool            `json:"ok"`
-		Result json.RawMessage `json:"result"`
+		OK          bool            `json:"ok"`
+		Result      json.RawMessage `json:"result"`
+		ErrorCode   int             `json:"error_code"`
+		Description string          `json:"description"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&apiResp); err != nil {
+	if err := im.DecodeIMResponse(resp.Body, &apiResp); err != nil {
 		return fmt.Errorf("decode response: %w", err)
 	}
 	if !apiResp.OK {
-		return fmt.Errorf("telegram API %s failed: %s", method, string(apiResp.Result))
+		return fmt.Errorf("telegram API %s failed (%d): %s", method, apiResp.ErrorCode, apiResp.Description)
 	}
 	if result != nil {
 		if err := json.Unmarshal(apiResp.Result, result); err != nil {
@@ -311,7 +385,7 @@ const minEditInterval = 500 * time.Millisecond
 type streamState struct {
 	mu        sync.Mutex
 	content   strings.Builder
-	msgID     string    // Telegram message ID of the "thinking" message
+	msgID     string // Telegram message ID of the "thinking" message
 	chatID    string
 	lastEdit  time.Time // last successful editMessageText timestamp
 	createdAt time.Time // for orphan stream detection
@@ -362,7 +436,7 @@ func (a *Adapter) StartStream(ctx context.Context, incoming *im.IncomingMessage)
 	// Send initial "thinking" message
 	body := map[string]interface{}{
 		"chat_id": chatID,
-		"text":    "正在思考...",
+		"text":    im.ThinkingPlaceholder(ctx),
 	}
 	if incoming.ThreadID != "" {
 		if tid, err := strconv.Atoi(incoming.ThreadID); err == nil {
@@ -391,8 +465,8 @@ func (a *Adapter) StartStream(ctx context.Context, incoming *im.IncomingMessage)
 	return streamID, nil
 }
 
-func (a *Adapter) SendStreamChunk(ctx context.Context, incoming *im.IncomingMessage, streamID string, content string) error {
-	if content == "" {
+func (a *Adapter) UpdateStreamContent(ctx context.Context, incoming *im.IncomingMessage, streamID string, fullContent string) error {
+	if fullContent == "" {
 		return nil
 	}
 
@@ -404,28 +478,67 @@ func (a *Adapter) SendStreamChunk(ctx context.Context, incoming *im.IncomingMess
 	}
 
 	state.mu.Lock()
-	state.content.WriteString(content)
-
-	// Throttle: skip edit if last edit was too recent
 	if time.Since(state.lastEdit) < minEditInterval {
+		state.content.Reset()
+		state.content.WriteString(fullContent)
 		state.mu.Unlock()
 		return nil
 	}
-
-	fullContent := transformThinkBlocks(state.content.String())
+	state.content.Reset()
+	state.content.WriteString(fullContent)
+	chatID := state.chatID
+	msgID := state.msgID
 	state.lastEdit = time.Now()
 	state.mu.Unlock()
 
-	if err := a.editMessage(ctx, state.chatID, state.msgID, fullContent, ""); err != nil {
-		logger.Warnf(ctx, "[Telegram] Failed to update stream chunk: %v", err)
+	if err := a.editMessage(ctx, chatID, msgID, fullContent, ""); err != nil {
+		logger.Warnf(ctx, "[Telegram] Failed to update stream content: %v", err)
+	}
+	return nil
+}
+
+func (a *Adapter) FinalizeStream(ctx context.Context, incoming *im.IncomingMessage, streamID string, finalContent string) error {
+	streamsMu.Lock()
+	state, ok := streams[streamID]
+	streamsMu.Unlock()
+	if !ok {
+		return fmt.Errorf("unknown stream ID: %s", streamID)
 	}
 
+	state.mu.Lock()
+	state.content.Reset()
+	state.content.WriteString(finalContent)
+	chatID := state.chatID
+	msgID := state.msgID
+	state.mu.Unlock()
+
+	// The placeholder holds the first part of an answer over the message
+	// limit; the rest follows as new messages.
+	parts := splitMessageText(finalContent)
+	if err := a.editMessage(ctx, chatID, msgID, parts[0], "Markdown"); err != nil {
+		logger.Warnf(ctx, "[Telegram] Markdown finalize failed, retrying plain: %v", err)
+		if retryErr := a.editMessage(ctx, chatID, msgID, parts[0], ""); retryErr != nil {
+			logger.Warnf(ctx, "[Telegram] Failed to finalize stream: %v", retryErr)
+		}
+	}
+	for _, part := range parts[1:] {
+		if strings.TrimSpace(part) == "" {
+			continue // Telegram rejects a message with no text
+		}
+		if err := a.sendMessage(ctx, chatID, incoming.ThreadID, part); err != nil {
+			return fmt.Errorf("telegram finalize stream: %w", err)
+		}
+	}
 	return nil
+}
+
+func (a *Adapter) SendStreamChunk(ctx context.Context, incoming *im.IncomingMessage, streamID string, content string) error {
+	return a.UpdateStreamContent(ctx, incoming, streamID, content)
 }
 
 func (a *Adapter) EndStream(ctx context.Context, incoming *im.IncomingMessage, streamID string) error {
 	streamsMu.Lock()
-	state, ok := streams[streamID]
+	_, ok := streams[streamID]
 	delete(streams, streamID)
 	streamsMu.Unlock()
 
@@ -433,20 +546,8 @@ func (a *Adapter) EndStream(ctx context.Context, incoming *im.IncomingMessage, s
 		return nil
 	}
 
-	state.mu.Lock()
-	fullContent := transformThinkBlocks(state.content.String())
-	state.mu.Unlock()
-
-	if err := a.editMessage(ctx, state.chatID, state.msgID, fullContent, "Markdown"); err != nil {
-		logger.Warnf(ctx, "[Telegram] Failed to end stream: %v", err)
-	}
-
 	logger.Infof(ctx, "[Telegram] Streaming ended: stream_id=%s", streamID)
 	return nil
-}
-
-func transformThinkBlocks(content string) string {
-	return im.TransformThinkBlocks(content, im.TelegramThinkStyle)
 }
 
 // ── FileDownloader implementation ──

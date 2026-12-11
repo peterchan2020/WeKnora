@@ -14,6 +14,18 @@ import (
 	"github.com/Tencent/WeKnora/cli/internal/iostreams"
 )
 
+// downloadFields enumerates the fields surfaced for `--format json` discovery on
+// `doc download`. Matches the downloadResult struct.
+var downloadFields = []string{"path", "bytes", "filename"}
+
+// downloadResult is the typed payload emitted as the success envelope when
+// --format json is requested and output is going to a file (not stdout).
+type downloadResult struct {
+	Path     string `json:"path"`
+	Bytes    int64  `json:"bytes"`
+	Filename string `json:"filename"`
+}
+
 type DownloadOptions struct {
 	Output  string // --output / -O: target path, "-" for stdout, "" for server-suggested filename
 	Clobber bool   // --clobber: allow overwrite of an existing file
@@ -40,26 +52,48 @@ Default behavior (no --output): writes to the cwd under the filename the
 server suggests via Content-Disposition. If the server doesn't suggest
 one, the command errors and asks for --output FILE explicitly.
 
-Existing files are NOT overwritten unless --clobber is passed.`,
+Existing files are NOT overwritten unless --clobber is passed.
+
+With --format json, on success emits a JSON envelope whose data has
+path, bytes, and filename fields. When output is stdout (--output -),
+the JSON envelope is suppressed because the raw bytes already occupy
+stdout.`,
 		Example: `  weknora doc download doc_abc                       # writes ./<server-name>
   weknora doc download doc_abc -O report.pdf
   weknora doc download doc_abc --output -            # stream to stdout (binary safe)
-  weknora doc download doc_abc -O report.pdf --clobber`,
+  weknora doc download doc_abc -O report.pdf --clobber
+  weknora doc download doc_abc -O report.pdf --format json   # JSON envelope`,
 		Args: cobra.ExactArgs(1),
 		RunE: func(c *cobra.Command, args []string) error {
+			fopts, err := cmdutil.CheckFormatFlag(c)
+			if err != nil {
+				return err
+			}
+			fopts.ResolveDefault(iostreams.IO.IsStdoutTTY())
 			cli, err := f.Client()
 			if err != nil {
 				return err
 			}
-			return runDownload(c.Context(), opts, cli, args[0])
+			return runDownload(c.Context(), opts, fopts, cli, args[0])
 		},
 	}
 	cmd.Flags().StringVarP(&opts.Output, "output", "O", "", `Output path; "-" for stdout. Defaults to the server-suggested filename.`)
 	cmd.Flags().BoolVar(&opts.Clobber, "clobber", false, "Overwrite the output file if it already exists")
+	cmdutil.AddIgnoredKBFlag(cmd)
+	cmdutil.AddFormatFlag(cmd, downloadFields...)
+	cmdutil.SetAgentHelp(cmd, cmdutil.AgentHelp{
+		UsedFor:       "Download a document's bytes by id. Writes a file (or stdout with --output -).",
+		RequiredFlags: []string{"<doc-id> (positional)"},
+		Output:        "with --format json (file output): envelope.data has path, bytes, filename; suppressed with --output - (raw bytes to stdout)",
+		Examples: []string{
+			"weknora doc download doc_abc --output ./manual.pdf",
+			"weknora doc download doc_abc --output - > manual.pdf",
+		},
+	})
 	return cmd
 }
 
-func runDownload(ctx context.Context, opts *DownloadOptions, svc DownloadService, id string) error {
+func runDownload(ctx context.Context, opts *DownloadOptions, fopts *cmdutil.FormatOptions, svc DownloadService, id string) error {
 	suggested, body, err := svc.OpenKnowledgeFile(ctx, id)
 	if err != nil {
 		return cmdutil.WrapHTTP(err, "download %s", id)
@@ -71,13 +105,18 @@ func runDownload(ctx context.Context, opts *DownloadOptions, svc DownloadService
 		return err
 	}
 	if dest == "-" {
+		// Raw bytes go to stdout — suppress any JSON envelope regardless of
+		// --format json because both can't occupy stdout simultaneously.
 		_, err := io.Copy(iostreams.IO.Out, body)
+		if errors.Is(err, io.ErrUnexpectedEOF) {
+			return cmdutil.Wrapf(cmdutil.CodeNetworkError, err, "incomplete download")
+		}
 		return err
 	}
 	if err := refuseIfExists(dest, opts.Clobber); err != nil {
 		return err
 	}
-	return streamToFile(body, dest)
+	return streamToFile(body, dest, fopts)
 }
 
 // resolveDownloadDest returns the final destination ("-" for stdout, an
@@ -130,23 +169,85 @@ func refuseIfExists(path string, clobber bool) error {
 	}
 }
 
-// streamToFile copies body into a newly-created file at path. On any
-// streaming error the partial file is removed so callers don't see a
-// truncated artifact at the user-visible path.
-func streamToFile(body io.Reader, path string) error {
-	f, err := os.Create(path)
+// streamToFile stages body beside path and replaces the destination only after
+// a successful copy and close. Failed downloads preserve an existing file.
+//
+// On success: if fopts.WantsJSON(), emits a downloadResult envelope to
+// stdout instead of the "✓ Saved" text.
+func streamToFile(body io.Reader, path string, fopts *cmdutil.FormatOptions) error {
+	destination, err := resolveDownloadPath(path)
+	if err != nil {
+		return cmdutil.Wrapf(cmdutil.CodeLocalFileIO, err, "resolve %s", path)
+	}
+	f, err := os.CreateTemp(filepath.Dir(destination), "."+filepath.Base(destination)+"-*.part")
 	if err != nil {
 		return cmdutil.Wrapf(cmdutil.CodeLocalFileIO, err, "create %s", path)
 	}
-	if _, err := io.Copy(f, body); err != nil {
+	tempPath := f.Name()
+	defer func() { _ = os.Remove(tempPath) }()
+	if info, statErr := os.Stat(path); statErr == nil {
+		if err := f.Chmod(info.Mode().Perm()); err != nil {
+			_ = f.Close()
+			return cmdutil.Wrapf(cmdutil.CodeLocalFileIO, err, "chmod %s", path)
+		}
+	}
+
+	n, copyErr := io.Copy(f, body)
+	if copyErr != nil {
 		_ = f.Close()
-		_ = os.Remove(path)
-		return cmdutil.Wrapf(cmdutil.CodeLocalFileIO, err, "write %s", path)
+		if errors.Is(copyErr, io.ErrUnexpectedEOF) {
+			return cmdutil.Wrapf(cmdutil.CodeNetworkError, copyErr, "incomplete download")
+		}
+		return cmdutil.Wrapf(cmdutil.CodeLocalFileIO, copyErr, "write %s", path)
 	}
 	if err := f.Close(); err != nil {
-		_ = os.Remove(path)
 		return cmdutil.Wrapf(cmdutil.CodeLocalFileIO, err, "close %s", path)
+	}
+
+	if err := os.Rename(tempPath, destination); err != nil {
+		return cmdutil.Wrapf(cmdutil.CodeLocalFileIO, err, "replace %s", path)
+	}
+
+	if fopts.WantsJSON() {
+		return fopts.Emit(iostreams.IO.Out, downloadResult{
+			Path:     path,
+			Bytes:    n,
+			Filename: filepath.Base(path),
+		}, nil)
 	}
 	fmt.Fprintf(iostreams.IO.Err, "✓ Saved %s\n", path)
 	return nil
+}
+
+// resolveDownloadPath follows destination links, including links to a new file.
+func resolveDownloadPath(path string) (string, error) {
+	resolved, err := filepath.EvalSymlinks(path)
+	if err == nil {
+		return resolved, nil
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		return "", err
+	}
+	parent, err := filepath.EvalSymlinks(filepath.Dir(path))
+	if err != nil {
+		return "", err
+	}
+	info, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return filepath.Join(parent, filepath.Base(path)), nil
+	}
+	if err != nil {
+		return "", err
+	}
+	if info.Mode()&os.ModeSymlink == 0 {
+		return filepath.Join(parent, filepath.Base(path)), nil
+	}
+	target, err := os.Readlink(path)
+	if err != nil {
+		return "", err
+	}
+	if !filepath.IsAbs(target) {
+		target = filepath.Join(parent, target)
+	}
+	return resolveDownloadPath(target)
 }

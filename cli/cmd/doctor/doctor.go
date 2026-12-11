@@ -24,6 +24,7 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -31,6 +32,7 @@ import (
 	"github.com/Tencent/WeKnora/cli/internal/build"
 	"github.com/Tencent/WeKnora/cli/internal/cmdutil"
 	"github.com/Tencent/WeKnora/cli/internal/compat"
+	"github.com/Tencent/WeKnora/cli/internal/config"
 	"github.com/Tencent/WeKnora/cli/internal/iostreams"
 	"github.com/Tencent/WeKnora/cli/internal/secrets"
 	sdk "github.com/Tencent/WeKnora/client"
@@ -125,6 +127,15 @@ func NewCmd(f *cmdutil.Factory) *cobra.Command {
 	cmd.Flags().BoolVar(&opts.NoCache, "no-cache", false, "Bypass server-info cache (located at $XDG_CACHE_HOME/weknora/server-info.yaml); force re-probe")
 	cmd.Flags().BoolVar(&opts.Offline, "offline", false, "Skip network checks; only verify local keyring/file storage (credential_storage check still runs)")
 	cmdutil.AddFormatFlag(cmd, doctorFields...)
+	cmdutil.SetAgentHelp(cmd, cmdutil.AgentHelp{
+		UsedFor: "run self-checks: base-url reachability, auth credential, server version, credential storage",
+		Examples: []string{
+			"weknora doctor",
+			"weknora doctor --offline",
+			"weknora doctor --no-cache --format json",
+		},
+		Output: "envelope.data is {summary:{all_passed,passed,warned,failed,skipped}, checks:[{name,status,details,hint?}]}",
+	})
 	return cmd
 }
 
@@ -164,7 +175,7 @@ func runChecks(ctx context.Context, opts *Options, svc Services, cliVer string) 
 		t0 := time.Now()
 		if err := svc.PingBaseURL(ctx); err != nil {
 			checks[0].Status = StatusFail
-			checks[0].Hint = "verify the host configured for the active context (run `weknora auth login --host=...`) and network reachability"
+			checks[0].Hint = "verify the host configured for the active profile (run `weknora profile list` / `weknora profile add <n> --host=...`) and network reachability"
 			checks[0].Details = err.Error()
 		} else {
 			checks[0].Status = StatusOK
@@ -334,7 +345,7 @@ func summarize(cs []Check) Summary {
 // code, set by the caller).
 func emit(fopts *cmdutil.FormatOptions, r Result) {
 	if fopts.WantsJSON() {
-		_ = fopts.Emit(iostreams.IO.Out, r)
+		_ = fopts.Emit(iostreams.IO.Out, r, nil)
 		return
 	}
 	for _, c := range r.Checks {
@@ -354,7 +365,7 @@ func emit(fopts *cmdutil.FormatOptions, r Result) {
 		r.Summary.Passed, r.Summary.Warned, r.Summary.Failed, r.Summary.Skipped)
 }
 
-// marker returns the human-mode prefix glyph for a check status.
+// marker returns the text-mode prefix glyph for a check status.
 //
 // Agent / JSON consumers read the stable status string from
 // data.checks[].status; the glyphs are presentation-only and never appear
@@ -373,7 +384,7 @@ func marker(s Status) string {
 }
 
 // buildServices wires the Factory closures into the doctor.Services interface.
-// Reads the active context's host so PingBaseURL targets the user's actual
+// Reads the active profile's host so PingBaseURL targets the user's actual
 // server, not localhost.
 //
 // Critically: this does NOT pre-resolve f.Client(). doctor's package promise
@@ -387,15 +398,38 @@ func buildServices(f *cmdutil.Factory) (Services, error) {
 	if err != nil {
 		return nil, err
 	}
+	return &realServices{f: f, host: resolveDoctorHost(cfg)}, nil
+}
+
+// resolveDoctorHost picks the host base_url_reachable probes. Tiers 2 and 3
+// mirror the client builder (buildClientFromEnv) so doctor probes the host the
+// real commands actually connect to; tier 1 is a doctor-local test/dev knob:
+//
+//  1. WEKNORA_BASE_URL — doctor-only probe override (used by tests); NOT read
+//     by the client builder, so setting it points doctor at a host no real
+//     command uses. Kept for test/dev harnesses; leave unset in normal use.
+//  2. WEKNORA_HOST — when stateless env credentials (WEKNORA_TOKEN /
+//     WEKNORA_API_KEY) are in effect, i.e. the headless agent path. Without
+//     this, `WEKNORA_API_KEY=… WEKNORA_HOST=… weknora doctor` falsely reported
+//     "no host configured" and exited 1 while every other command worked.
+//  3. active profile host — the configured default.
+func resolveDoctorHost(cfg *config.Config) string {
 	host := ""
-	if ctx, ok := cfg.Contexts[cfg.CurrentContext]; ok {
+	if ctx, ok := cfg.Profiles[cfg.CurrentProfile]; ok {
 		host = ctx.Host
 	}
-	// WEKNORA_BASE_URL still wins as a test/dev override; production reads host.
+	// Env credentials authenticate via WEKNORA_HOST, bypassing the profile.
+	// Honor it only when such creds are actually set, matching the client
+	// builder (a bare WEKNORA_HOST without creds is ignored there too).
+	if envActive, _ := cmdutil.EnvCredential(); envActive {
+		if v := strings.TrimSpace(os.Getenv("WEKNORA_HOST")); v != "" {
+			host = v
+		}
+	}
 	if v := os.Getenv("WEKNORA_BASE_URL"); v != "" {
 		host = v
 	}
-	return &realServices{f: f, host: host}, nil
+	return host
 }
 
 type realServices struct {
@@ -409,7 +443,7 @@ const pingTimeout = 5 * time.Second
 
 func (s *realServices) PingBaseURL(ctx context.Context) error {
 	if s.host == "" {
-		return fmt.Errorf("no host configured for active context")
+		return fmt.Errorf("no host configured for active profile")
 	}
 	url := s.host + "/health"
 	ctx, cancel := context.WithTimeout(ctx, pingTimeout)
@@ -429,7 +463,7 @@ func (s *realServices) PingBaseURL(ctx context.Context) error {
 	return nil
 }
 
-// GetCurrentUser lazily resolves the SDK client. When no context is configured
+// GetCurrentUser lazily resolves the SDK client. When no profile is configured
 // or credentials missing, f.Client() returns auth.unauthenticated; we surface
 // that as the auth_credential check's failure rather than aborting doctor.
 func (s *realServices) GetCurrentUser(ctx context.Context) (*sdk.CurrentUserResponse, error) {

@@ -6,15 +6,27 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/Tencent/WeKnora/internal/types"
+	"github.com/Tencent/WeKnora/internal/utils"
 )
 
 func TestValidateSearxngBaseURL(t *testing.T) {
+	// utils.ValidateURLForSSRF caches the parsed SSRF_WHITELIST via
+	// sync.Once on first call. An alphabetically-earlier test in this
+	// binary (TestValidateProxyURL) triggers ValidateURLForSSRF with an
+	// empty whitelist and caches an empty config, so the later setenv
+	// here would otherwise be ignored. Reset the singleton on both
+	// entry and exit to keep the env / singleton in sync.
+	utils.ResetSSRFWhitelistForTest()
 	os.Setenv("SSRF_WHITELIST", "127.0.0.1,localhost")
-	defer os.Unsetenv("SSRF_WHITELIST")
+	defer func() {
+		os.Unsetenv("SSRF_WHITELIST")
+		utils.ResetSSRFWhitelistForTest()
+	}()
 
 	cases := []struct {
 		name    string
@@ -63,8 +75,15 @@ func TestParseSearxngDate(t *testing.T) {
 }
 
 func TestSearxngProvider_Search(t *testing.T) {
+	// See TestValidateSearxngBaseURL comment — reset the SSRF whitelist
+	// singleton so the setenv below is actually observed by the cached
+	// ssrfWhitelistConfig in internal/utils.
+	utils.ResetSSRFWhitelistForTest()
 	os.Setenv("SSRF_WHITELIST", "127.0.0.1,localhost")
-	defer os.Unsetenv("SSRF_WHITELIST")
+	defer func() {
+		os.Unsetenv("SSRF_WHITELIST")
+		utils.ResetSSRFWhitelistForTest()
+	}()
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/search" {
@@ -95,7 +114,7 @@ func TestSearxngProvider_Search(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	results, err := provider.Search(ctx, "hello", 5, true)
+	results, err := provider.Search(ctx, types.WebSearchRequest{Query: "hello", MaxResults: 5, IncludeDate: true})
 	if err != nil {
 		t.Fatalf("Search: %v", err)
 	}
@@ -107,5 +126,42 @@ func TestSearxngProvider_Search(t *testing.T) {
 	}
 	if got := results[0].Source; got != "searxng" {
 		t.Fatalf("unexpected source: %q", got)
+	}
+}
+
+func TestSearxngProvider_Search_EmptyWithUnresponsiveEngines(t *testing.T) {
+	utils.ResetSSRFWhitelistForTest()
+	os.Setenv("SSRF_WHITELIST", "127.0.0.1,localhost")
+	defer func() {
+		os.Unsetenv("SSRF_WHITELIST")
+		utils.ResetSSRFWhitelistForTest()
+	}()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"results":              []any{},
+			"unresponsive_engines": [][]string{{"google", "timeout"}},
+		})
+	}))
+	defer srv.Close()
+
+	provider, err := NewSearxngProvider(types.WebSearchProviderParameters{BaseURL: srv.URL})
+	if err != nil {
+		t.Fatalf("NewSearxngProvider: %v", err)
+	}
+	sp := provider.(*SearxngProvider)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	results, err := sp.Search(ctx, types.WebSearchRequest{Query: "test", MaxResults: 1})
+	if err != nil {
+		t.Fatalf("Search: %v", err)
+	}
+	if len(results) != 0 {
+		t.Fatalf("expected 0 results, got %d", len(results))
+	}
+	if got := sp.EmptyResultDiagnostics(); !strings.Contains(got, "google (timeout)") {
+		t.Fatalf("EmptyResultDiagnostics() = %q", got)
 	}
 }

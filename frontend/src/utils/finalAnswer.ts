@@ -2,13 +2,14 @@
 //
 // Helpers for normalising LLM-emitted final answers before rendering.
 //
-// Background: not every model reliably calls our `final_answer` tool. Many
-// models — especially smaller ones or those SFT'd on different conventions —
-// instead embed the answer inside <answer>…</answer>, <final_answer>…</final_answer>,
-// or prefix it with "Final Answer:" / "最终答案：". When the agent loop accepts
-// such a natural-stop response as the final answer, those wrappers leak into
-// the rendered output. This module provides a single helper to strip them
-// before the markdown renderer sees the text.
+// Background: the agent ends a turn by writing its answer as plain assistant
+// text. Many models — especially smaller ones or those SFT'd on different
+// conventions — wrap that answer inside <answer>…</answer>,
+// <final_answer>…</final_answer>, or prefix it with "Final Answer:" /
+// "最终答案：". When the agent loop accepts such a natural-stop response as the
+// final answer, those wrappers leak into the rendered output. This module
+// provides a single helper to strip them before the markdown renderer sees
+// the text.
 //
 // The function is intentionally conservative: it only strips a wrapper when
 // it covers the *entire* trimmed content. We don't want to corrupt user-
@@ -25,8 +26,8 @@ const ANSWER_PREFIX_RE =
   /^\s*(?:final\s*answer|最终答案|答案|答)\s*[:：]\s*/i;
 
 /**
- * Remove common "final answer" wrappers that some models emit instead of
- * calling the structured `final_answer` tool. Returns the original string
+ * Remove common "final answer" wrappers that some models wrap their
+ * plain-text answer in. Returns the original string
  * (trimmed only when stripping happens) when no wrapper is detected.
  *
  * Recognised wrappers (must cover the entire trimmed content):
@@ -88,26 +89,12 @@ export function normaliseForComparison(content: string): string {
 
 /**
  * Returns true when `thinking` and `answer` represent the same final answer
- * after normalisation. Tolerates small differences (≤2% length delta with
- * matching head/tail) to absorb chunk-boundary whitespace noise.
+ * after normalisation. Whitespace and answer wrappers are already handled
+ * above; differences in the remaining content must keep the thinking visible.
  */
 export function thinkingEqualsAnswer(thinking: string, answer: string): boolean {
   const a = normaliseForComparison(thinking);
   const b = normaliseForComparison(answer);
   if (!a || !b) return false;
-  if (a === b) return true;
-
-  const maxLen = Math.max(a.length, b.length);
-  // Require at least ~80 chars of signal to avoid matching trivial prefixes.
-  if (maxLen < 80) return false;
-
-  const lenDelta = Math.abs(a.length - b.length);
-  if (lenDelta > maxLen * 0.02) return false;
-
-  const head = 50;
-  const tail = 50;
-  return (
-    a.slice(0, head) === b.slice(0, head) &&
-    a.slice(-tail) === b.slice(-tail)
-  );
+  return a === b;
 }

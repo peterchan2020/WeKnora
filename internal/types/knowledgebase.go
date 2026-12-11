@@ -995,6 +995,12 @@ func (kb *KnowledgeBase) IsWikiAutoGenerateEnabled() bool {
 	return kb.IsWikiEnabled() && kb.WikiConfig.IsAutoGenerateEnabled()
 }
 
+// UsesLearningGraph reports whether mastery routes are cut from this base's
+// learning graph: the Wiki is on and the graph is not switched off.
+func (kb *KnowledgeBase) UsesLearningGraph() bool {
+	return kb.IsWikiEnabled() && kb.WikiConfig.IsLearningGraphEnabled()
+}
+
 // IsVectorEnabled checks if vector (semantic) search is enabled.
 func (kb *KnowledgeBase) IsVectorEnabled() bool {
 	return kb != nil && kb.IndexingStrategy.VectorEnabled

@@ -540,6 +540,10 @@ type WikiConfig struct {
 	// AutoGenerate disables background Wiki generation when false. Omitted means true.
 	// Manual page APIs and Wiki retrieval remain available while Wiki is enabled.
 	AutoGenerate *bool `yaml:"auto_generate,omitempty" json:"auto_generate,omitempty" default:"true" extensions:"x-agent=wiki_auto_generate"`
+	// LearningGraph turns off the learning graph of the Wiki when false: no
+	// mastery route is cut from it, and no build of it is made. Omitted means
+	// true, as before the switch existed.
+	LearningGraph *bool `yaml:"learning_graph,omitempty" json:"learning_graph,omitempty" default:"true" extensions:"x-agent=wiki_learning_graph"`
 	// SynthesisModelID is the model that writes Wiki pages. Empty uses summary_model_id.
 	SynthesisModelID string `yaml:"synthesis_model_id" json:"synthesis_model_id" extensions:"x-agent=wiki_synthesis_model_id"`
 	// MaxPagesPerIngest limits pages created or updated per ingest. 0 means no limit.
@@ -595,6 +599,17 @@ type WikiConfig struct {
 func (c *WikiConfig) IsAutoGenerateEnabled() bool {
 	return c == nil || c.AutoGenerate == nil || *c.AutoGenerate
 }
+
+// IsLearningGraphEnabled preserves the learning graph for configurations saved
+// before the switch existed.
+func (c *WikiConfig) IsLearningGraphEnabled() bool {
+	return c == nil || c.LearningGraph == nil || *c.LearningGraph
+}
+
+// DefaultWikiIngestParallel is how many Map and Reduce workers one wiki batch
+// runs, and how many calls one learning graph build makes at once, when a
+// knowledge base's WikiConfig leaves the parallelism unset.
+const DefaultWikiIngestParallel = 10
 
 // IngestBatchSizeOrDefault returns IngestBatchSize when set (> 0),
 // otherwise the hard-coded fallback. Centralized so callers don't have

@@ -118,6 +118,59 @@ func TestKnowledgeBaseWikiAutoGenerateEnabled(t *testing.T) {
 	}
 }
 
+func TestWikiConfigLearningGraphDefaultsToEnabled(t *testing.T) {
+	var config WikiConfig
+	if !config.IsLearningGraphEnabled() {
+		t.Fatal("an omitted learning_graph value should keep the learning graph")
+	}
+
+	disabled := false
+	config.LearningGraph = &disabled
+	if config.IsLearningGraphEnabled() {
+		t.Fatal("learning_graph=false should switch the learning graph off")
+	}
+}
+
+func TestWikiConfigLearningGraphFalseRoundTripsThroughJSON(t *testing.T) {
+	disabled := false
+	value, err := (&WikiConfig{LearningGraph: &disabled}).Value()
+	if err != nil {
+		t.Fatalf("WikiConfig.Value() error: %v", err)
+	}
+
+	var restored WikiConfig
+	if err := restored.Scan(value); err != nil {
+		t.Fatalf("WikiConfig.Scan() error: %v", err)
+	}
+	if restored.LearningGraph == nil || *restored.LearningGraph {
+		t.Fatalf("learning_graph=false was not preserved: %#v", restored.LearningGraph)
+	}
+}
+
+func TestKnowledgeBaseUsesLearningGraph(t *testing.T) {
+	kb := &KnowledgeBase{IndexingStrategy: IndexingStrategy{WikiEnabled: true}}
+	if !kb.UsesLearningGraph() {
+		t.Fatal("a wiki-enabled knowledge base should keep its learning graph")
+	}
+	// A wiki kept only by hand still has one: its pages are what is read.
+	kb.WikiConfig = &WikiConfig{AutoGenerate: boolPtr(false)}
+	if !kb.UsesLearningGraph() {
+		t.Fatal("a manual-only knowledge base should keep its learning graph")
+	}
+	kb.WikiConfig = &WikiConfig{LearningGraph: boolPtr(false)}
+	if kb.UsesLearningGraph() {
+		t.Fatal("a switched-off learning graph should not be used")
+	}
+	kb.WikiConfig = nil
+	kb.IndexingStrategy.WikiEnabled = false
+	if kb.UsesLearningGraph() {
+		t.Fatal("disabled Wiki indexing should leave no learning graph to use")
+	}
+	if (*KnowledgeBase)(nil).UsesLearningGraph() {
+		t.Fatal("no knowledge base uses a learning graph")
+	}
+}
+
 func TestStringArrayValueScan(t *testing.T) {
 	arr := StringArray{"a", "b", "c"}
 

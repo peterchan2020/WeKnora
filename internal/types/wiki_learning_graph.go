@@ -73,6 +73,9 @@ type WikiLearningGraphStats struct {
 	CyclesBroken int `json:"cycles_broken"`
 	Calls        int `json:"calls"`
 	Annotated    int `json:"annotated"`
+	// Missed is how many of the build's calls failed. What they were to read
+	// was left as it was, so the graph is not current until a build reads it.
+	Missed int `json:"missed,omitempty"`
 }
 
 // WikiPageLearning is what a page teaches, as its metadata keeps it under
@@ -109,8 +112,9 @@ type ChunkPosition struct {
 // each stands in and the relations between them.
 type WikiLearningGraphResponse struct {
 	KnowledgeBaseID string `json:"knowledge_base_id"`
-	// State is "none", "building", "ready", "stale" or "failed": stale is a
-	// graph built from pages that have changed since.
+	// State is "none", "building", "ready", "stale", "failed" or "disabled":
+	// stale is a graph built from pages that have changed since, and disabled
+	// a base that switched its graph off.
 	State       string                  `json:"state"`
 	Fingerprint string                  `json:"fingerprint,omitempty"`
 	Error       string                  `json:"error,omitempty"`

@@ -218,7 +218,12 @@ func (s *wikiLearningGraphService) load(ctx context.Context, kbID string) (*lear
 	}
 	pages := make([]*mastery.LearningPage, 0, len(rows))
 	for index, page := range rows {
-		pages = append(pages, learningPageOf(page, orders[page.Slug], index))
+		order, placed := orders[page.Slug]
+		if !placed {
+			// Nothing was read of where any page stands: the rows are the order.
+			order = -1
+		}
+		pages = append(pages, learningPageOf(page, order, index))
 	}
 	held := make([]mastery.LearningRelation, 0, len(relations))
 	for _, relation := range relations {
@@ -235,10 +240,14 @@ func (s *wikiLearningGraphService) load(ctx context.Context, kbID string) (*lear
 	}, nil
 }
 
-// pageOrders is where each page first appears in the material: the place of
-// its earliest chunk in its document, documents taken in the order they were
-// added. A page no chunk of which can be read stands after every other, by
-// its title.
+// pageOrders is where each page first appears in the material. It is read
+// first off the page's chunks: the place of its earliest chunk in its
+// document, documents taken in the order they were added. A page none of
+// whose chunks can be read — its document was split again after the wiki was
+// built — stands where the summary page of its document first names it, for a
+// summary follows its document; one its summary does not name stands at the
+// end of its document's range; and one whose document is not known stands
+// after every other, by title.
 func (s *wikiLearningGraphService) pageOrders(ctx context.Context, kbID string, rows []*types.WikiPage,
 ) (map[string]int, error) {
 	ids := []string{}
@@ -270,10 +279,29 @@ func (s *wikiLearningGraphService) pageOrders(ctx context.Context, kbID string, 
 			ordinal[document.ID] = index
 		}
 	}
-	// A page with nothing read of its place stands after the material.
+	// Where a document's range starts: a listed one where it was added, and
+	// one the base no longer lists — its pages remain — after them all.
+	base := func(document string) int {
+		if document == "" {
+			return len(documents)
+		}
+		if at, listed := ordinal[document]; listed {
+			return at
+		}
+		for known, at := range ordinal {
+			if strings.EqualFold(known, document) {
+				return at
+			}
+		}
+		return len(documents)
+	}
+	mentions := summaryMentions(rows, base)
+	// A page with nothing read of its place and no document to stand in
+	// stands after the material.
 	after := (len(documents) + 1) * wikiLearningChunkSpan
 	orders := make(map[string]int, len(rows))
-	for index, row := range rows {
+	unnamed := map[string]int{}
+	for _, row := range rows {
 		first := -1
 		for _, id := range row.ChunkRefs {
 			position, ok := positions[id]
@@ -285,12 +313,84 @@ func (s *wikiLearningGraphService) pageOrders(ctx context.Context, kbID string, 
 				first = place
 			}
 		}
+		document := pageDocument(row)
+		if mention, named := mentions[row.Slug]; first < 0 && named {
+			first = base(document)*wikiLearningChunkSpan + wikiLearningChunkSpan/2 + mention
+		} else if first < 0 && document != "" {
+			unnamed[document]++
+		}
 		if first < 0 {
-			first = after + index
+			orders[row.Slug] = -1
+			continue
 		}
 		orders[row.Slug] = first
 	}
+	// What its summary leaves out closes its document's range, in the order
+	// of the rows.
+	for index, row := range rows {
+		if orders[row.Slug] >= 0 {
+			continue
+		}
+		document := pageDocument(row)
+		if count := unnamed[document]; count > 0 {
+			unnamed[document] = count - 1
+			orders[row.Slug] = base(document)*wikiLearningChunkSpan + wikiLearningChunkSpan - count
+		} else {
+			orders[row.Slug] = after + index
+		}
+	}
 	return orders, nil
+}
+
+// summaryMentions is where each page a summary page names is first named:
+// summaries in the order of their documents, and the links of one in the
+// order they stand in it. A summary lists what its document covers as the
+// document comes to it.
+func summaryMentions(rows []*types.WikiPage, base func(document string) int) map[string]int {
+	summaries := []*types.WikiPage{}
+	for _, row := range rows {
+		if row != nil && row.PageType == types.WikiPageTypeSummary {
+			summaries = append(summaries, row)
+		}
+	}
+	sort.SliceStable(summaries, func(i, j int) bool {
+		a, b := base(summaryDocument(summaries[i])), base(summaryDocument(summaries[j]))
+		if a != b {
+			return a < b
+		}
+		return summaries[i].Slug < summaries[j].Slug
+	})
+	mentions := map[string]int{}
+	for _, summary := range summaries {
+		for _, link := range wikiLinkRE.FindAllStringSubmatch(summary.Content, -1) {
+			slug, _, _ := strings.Cut(link[1], "#")
+			if slug = strings.TrimSpace(slug); slug == "" {
+				continue
+			}
+			if _, named := mentions[slug]; !named {
+				mentions[slug] = len(mentions)
+			}
+		}
+	}
+	return mentions
+}
+
+// summaryDocument is the document a summary page summarizes: the one its slug
+// was made from.
+func summaryDocument(summary *types.WikiPage) string {
+	return strings.TrimPrefix(summary.Slug, types.WikiPageTypeSummary+"/")
+}
+
+// pageDocument is the document a page was built from — the first its source
+// references name — "" for none.
+func pageDocument(row *types.WikiPage) string {
+	for _, ref := range row.SourceRefs {
+		id, _, _ := strings.Cut(ref, "|")
+		if id = strings.TrimSpace(id); id != "" {
+			return id
+		}
+	}
+	return ""
 }
 
 // teachableByDefault says whether a page of a type is something to learn

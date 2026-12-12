@@ -87,6 +87,18 @@ func RouteFailureMessage(reason string) string {
 		"own language; do not pose, grade or assess, and do not retry it yourself."
 }
 
+// DesignUnaskedRefusal is the result of a mastery_design_path call the turn
+// puts back: the learner did not ask for the route to be designed in the
+// message the turn answers — they acted on a card — so the route stands as it
+// is and is taught. A route designed here would replace one they had just
+// confirmed, or set one aside they were partway through, on the tutor's own
+// reading of what they said in an earlier turn.
+const DesignUnaskedRefusal = "The route was NOT designed: the learner did not ask for it in this message. " +
+	"They acted on a card — confirmed a route, or answered or declined a question — and the route stands " +
+	"as it is. Teach it: follow mastery_status.next. If the route seems not to suit something they said " +
+	"earlier, say so in a sentence and leave the choice to them: they can ask for a change in their own " +
+	"words, or press the route card's button. Do not call mastery_design_path again in this reply."
+
 // DraftRefusalMessage is the result of a tool that poses, grades, assesses or
 // moves a path whose route is still a draft on the learner's card.
 func DraftRefusalMessage(tool string) string {
@@ -191,7 +203,8 @@ func RouteBrief(progress *LearningProgress) string {
 const ConfirmSeed = "[Mastery] The learner confirmed the route on its card and the engine has " +
 	"already started the path. The route card shows it as started. Begin the first objective: " +
 	"follow mastery_status.next in this same reply — a short word on where the route begins, " +
-	"then the question or the teaching that next asks for. Do not describe the whole route again."
+	"then the question or the teaching that next asks for. Do not describe the whole route again, " +
+	"and do not call mastery_design_path: they chose this route, and a call for another one is refused."
 
 // RedesignSeed states that the route was designed again at the learner's
 // request on its card: the new route awaits their confirmation.

@@ -60,8 +60,9 @@ var masteryDesignSchema = json.RawMessage(`{
 }`)
 
 // masteryDesignTimeout is how long designing a route may take: it reads the
-// material and waits on the model, which may be asked twice.
-const masteryDesignTimeout = 3 * time.Minute
+// material and waits on the model — asked twice for a route cut in one pass,
+// and once more per milestone for a large one, a few of those at a time.
+const masteryDesignTimeout = 5 * time.Minute
 
 // ExecutionTimeout is how long this tool may run. Designing a route takes
 // longer than a call that only reads a path; zero keeps the engine's default.

@@ -518,6 +518,11 @@ type MasteryModuleView struct {
 	// Layer is how many generations of prerequisites stand before the module's
 	// pages, on a route cut from a learning graph.
 	Layer int `json:"layer,omitempty"`
+	// Stage is the milestone the module is a series of, on a large route
+	// planned by milestones, and StageGoal what the learner can do once that
+	// milestone is done; empty on every other route.
+	Stage     string `json:"stage,omitempty"`
+	StageGoal string `json:"stage_goal,omitempty"`
 	// Pages are the wiki pages the module teaches, on a route cut from a
 	// learning graph.
 	Pages           []MasteryPageRef       `json:"pages,omitempty"`

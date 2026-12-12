@@ -474,6 +474,7 @@ func TestMasteryOpenTurnActsOnTheRouteCard(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, mastery.ConfirmPayload("path-1", started.Revision), call.Result.Data[tools.ToolMasteryConfirmPath])
 	require.Equal(t, mastery.ConfirmSeed, opening.Seed)
+	require.True(t, opening.FromCard, "the card started the route: the tutor designs nothing in this turn")
 	require.NotContains(t, opening.Snapshot, `"status":"draft"`)
 	require.Len(t, f.model.requests, 2, "starting a route asks nothing of a model")
 }

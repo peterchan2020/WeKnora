@@ -175,7 +175,11 @@ func (s *masteryService) OpenTurn(ctx context.Context, tenantID uint64, sessionI
 		// not read as having opened on what they left.
 		opening.Complete = s.routeWhole(ctx, tenantID, binding.PathID)
 	}
-	if submitted := action.Normalize(); submitted != nil {
+	submitted, replied, declined := action.Normalize(), answer.Normalize(), skip.Normalize()
+	// What a card sent asks for no route to be designed: the tutor's own call
+	// for one in this turn is put back (see designUnaskedRefusal).
+	opening.FromCard = submitted != nil || replied != nil || declined != nil
+	if submitted != nil {
 		opening.Steps, opening.Seed = s.actOnRoute(ctx, tenantID, sessionID, turnID, binding, submitted, models)
 	}
 	if binding == nil {
@@ -187,13 +191,13 @@ func (s *masteryService) OpenTurn(ctx context.Context, tenantID uint64, sessionI
 	pathID := binding.PathID
 	var grade map[string]any
 	stale, skipped := false, false
-	if submitted := answer.Normalize(); submitted != nil {
+	if replied != nil {
 		var ruled types.AgentSteps
-		grade, ruled = s.gradeCardAnswer(ctx, tenantID, pathID, sessionID, turnID, submitted, models)
+		grade, ruled = s.gradeCardAnswer(ctx, tenantID, pathID, sessionID, turnID, replied, models)
 		stale = grade == nil && rejectedAs(ruled, staleCard)
 		opening.Steps = append(opening.Steps, ruled...)
 	}
-	if declined := skip.Normalize(); declined != nil {
+	if declined != nil {
 		dropped, steps := s.dropCardQuestion(ctx, tenantID, pathID, sessionID, turnID, declined)
 		skipped = dropped
 		opening.Steps = append(opening.Steps, steps...)

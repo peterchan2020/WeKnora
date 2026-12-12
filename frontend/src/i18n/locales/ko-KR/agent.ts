@@ -1234,7 +1234,8 @@ export default {
     citation: {
       notFound: '콘텐츠를 찾을 수 없습니다',
       loadFailed: '로드 실패',
-      noKbForWiki: '연결된 지식베이스를 식별할 수 없어 Wiki를 열 수 없습니다'
+      noKbForWiki: '연결된 지식베이스를 식별할 수 없어 Wiki를 열 수 없습니다',
+      unlocated: '출처를 찾지 못함'
     },
     entityLink: {
       kb: '지식베이스',
@@ -1451,6 +1452,7 @@ export default {
         graphPending: '지식 베이스의 학습 그래프를 아직 만들고 있어 이 경로는 우선 wiki 개요로 설계되었습니다. 그래프가 완성된 뒤 경로를 다시 설계하면 wiki 페이지와 선수 관계를 따라 구성됩니다.',
         targets: '도달 목표 페이지',
         layer: '{n}단계',
+        milestone: '마일스톤 {n}: {name}',
         needsFirst: '먼저 학습: {pages}. {reason}',
         prerequisites: '선수 지식: {points}',
         opensPage: '누르면 이 목표를 가르치는 wiki 페이지가 열립니다',

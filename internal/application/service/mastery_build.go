@@ -263,7 +263,8 @@ func masteryPathView(path *types.MasteryPath, progress *mastery.LearningProgress
 	for _, module := range progress.Modules {
 		shown := types.MasteryModuleView{
 			ID: module.ID, Name: module.Name, Order: module.Order, Objective: module.Objective,
-			Layer: module.Layer, KnowledgePoints: []types.MasteryObjectiveView{},
+			Layer: module.Layer, Stage: module.Stage, StageGoal: module.StageGoal,
+			KnowledgePoints: []types.MasteryObjectiveView{},
 		}
 		seen := map[string]bool{}
 		for _, point := range module.KnowledgePoints {

@@ -396,6 +396,10 @@ type PlanOptions struct {
 	// ModuleLimit and ObjectiveLimit bound the route; 0 is the engine's
 	// ceiling for each.
 	ModuleLimit, ObjectiveLimit int
+	// MaterialOrder says the learner asked to follow the material's own order
+	// (a book from its first page): the route then runs in that order, and
+	// what a page needs first is not put before it.
+	MaterialOrder bool
 }
 
 // PlannedIdea is one objective of a planned route: an idea, and the page it is
@@ -410,6 +414,11 @@ type PlannedIdea struct {
 type PlannedModule struct {
 	Pages []string
 	Ideas []PlannedIdea
+	// Stage is the milestone the module is a series of, on a route planned by
+	// milestones, and StageGoal what the learner can do once that milestone is
+	// done; empty on any other route.
+	Stage     string
+	StageGoal string
 }
 
 // LearningPlan is a route cut from a learning graph: its modules in learning
@@ -471,7 +480,8 @@ func PlanLearningRoute(pages []*LearningPage, relations []LearningRelation, opti
 	closure, reach := PrerequisiteClosure(targets, needs)
 
 	// A target comes first, then what holds most firmly to one, then what is
-	// nearest to it; the material's own order and the slug settle the rest.
+	// nearest to it; the material's own order and the slug settle the rest. A
+	// learner who asked for the material's order gets it before any of that.
 	rank := map[string]int{}
 	for index, slug := range targets {
 		rank[slug] = index
@@ -482,6 +492,9 @@ func PlanLearningRoute(pages []*LearningPage, relations []LearningRelation, opti
 	}
 	ordered := append([]string{}, closure...)
 	byPriority := func(a, b string) bool {
+		if options.MaterialOrder && graph[a].Order != graph[b].Order {
+			return graph[a].Order < graph[b].Order
+		}
 		if isTarget(a) != isTarget(b) {
 			return isTarget(a)
 		}
@@ -513,8 +526,16 @@ func PlanLearningRoute(pages []*LearningPage, relations []LearningRelation, opti
 	}
 
 	// Modules are cut inside a layer, so none teaches across a step the
-	// learner has yet to take. A route with more modules than it may hold
-	// gives up the page held least firmly, and whatever only it still needed.
+	// learner has yet to take — unless the material's order was asked for, and
+	// then the material says what comes first. A route with more modules than
+	// it may hold gives up the page held least firmly, and whatever only it
+	// still needed.
+	if options.MaterialOrder {
+		layers = map[string]int{}
+		for _, slug := range selected {
+			layers[slug] = 0
+		}
+	}
 	var modules []PlannedModule
 	for {
 		modules = groupLearningPages(selected, graph, layers, objectiveLimit)
@@ -674,6 +695,7 @@ func MaterializePlan(pathID string, plan *LearningPlan, pages map[string]*Learni
 		moduleID := pathID + "_m" + strconv.Itoa(index)
 		module := NewLearningModule(moduleID, planModuleName(planned, pages), len(modules))
 		module.Objective = planModuleObjective(planned, pages)
+		module.Stage, module.StageGoal = planned.Stage, planned.StageGoal
 		// A module is cut inside one layer, so its pages stand on the same ground.
 		if len(planned.Pages) > 0 {
 			module.Layer = plan.Layers[planned.Pages[0]]

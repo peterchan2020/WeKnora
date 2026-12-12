@@ -43,10 +43,13 @@ test('agent citations recover drawer references from retrieval tool events', () 
     agentStream,
     /chunk_ids: group\.chunks\.map\(\(chunk\) => chunk\.chunk_id\)\.filter\(Boolean\)/,
   )
+  // The rendered answer, the click, the keydown and the citation popover all
+  // resolve a cited passage through the one merged list.
   assert.equal(
     agentStream.match(/knowledgeReferences: getReferencesForDrawer\(\)|getReferencesForDrawer\(\),/g)?.length,
-    3,
+    4,
   )
+  assert.match(agentStream, /mergeReferenceLists\(toolReferences, messageReferences\)/)
   assert.match(
     referenceDrawer,
     /watch\(highlight,[\s\S]*?scrollToHighlight\(\)/,

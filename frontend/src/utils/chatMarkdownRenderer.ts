@@ -14,6 +14,7 @@ import {
   restoreCitationTags,
   stripIncompleteCitationTag,
   type CitationKnowledgeRef,
+  type CitationLabels,
 } from './citationMarkdown.ts'
 import { renderWeKnoraEntityLinks, type WeKnoraEntityLinkLabels } from './weknoraEntityLinks.ts'
 
@@ -48,6 +49,8 @@ export type RenderChatMarkdownOptions = {
   prepareMarkdown?: (markdown: string, cachedSvgHtml?: CachedMermaidSvgHtml) => string
   /** Render `weknora://` URIs as clickable entity links with these labels. */
   entityLinkLabels?: WeKnoraEntityLinkLabels
+  /** What a quoted passage whose source was not found says, in the reader's language. */
+  unlocatedCitationLabel?: string
 }
 
 export function configureMarkedForChatMarkdown(): void {
@@ -532,8 +535,11 @@ export function renderChatMarkdown(rawMarkdown: unknown, options: RenderChatMark
     : balancedInline
   // Convert <kb>/<web>/wiki tags to HTML placeholders before escapeMarkdown so
   // agent sanitizers (e.g. UUID stripping) cannot damage chunk_id attributes.
-  const { content: markdownWithPlaceholders, htmlSnippets } =
-    extractCitationHtmlPlaceholders(preparedMarkdown, options.knowledgeReferences)
+  const { content: markdownWithPlaceholders, htmlSnippets } = extractCitationHtmlPlaceholders(
+    preparedMarkdown,
+    options.knowledgeReferences,
+    { unlocated: options.unlocatedCitationLabel },
+  )
   const escapedMarkdown = options.escapeMarkdown(markdownWithPlaceholders)
   const html = chatMarked.parse(escapedMarkdown, {
     renderer: options.renderer,

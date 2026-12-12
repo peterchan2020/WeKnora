@@ -4,8 +4,10 @@ import {
   buildReferenceSections,
   buildReferenceList,
   getDomainFromUrl,
+  mergeReferenceLists,
   normalizeReferenceUrl,
   resolveReferenceHighlightKey,
+  resolveReferenceSource,
 } from './referenceSources.ts'
 
 test('buildReferenceList separates web and document references', () => {
@@ -192,4 +194,29 @@ test('document reference carries its stored original URL', () => {
   const url = 'https://confluence.example.test/wiki/viewpage.action?pageId=127'
   const refs = [{ id: 'chunk-1', knowledge_id: 'doc-1', knowledge_title: 'Runbook', metadata: { source_url: url } }]
   assert.equal(buildReferenceList(refs)[0]?.sourceUrl, url)
+})
+
+test('a reply can cite a passage none of its tool events returned', () => {
+  const searched = { id: 'chunk-1', knowledge_id: 'doc-1', knowledge_title: 'Runbook', content: 'refund window' }
+  // Quoted from an earlier turn, read back for the quote, and kept with the message.
+  const readBack = {
+    id: 'chunk-9', knowledge_id: 'doc-1', knowledge_title: 'Runbook', content: 'older terms',
+    source_locators: [{ page: 3 }],
+  }
+
+  const merged = mergeReferenceLists([searched], [readBack, { ...searched, content: 'a later copy' }])
+  assert.deepEqual(merged.map((item) => item.id), ['chunk-1', 'chunk-9'], 'each source is named once')
+
+  const source = resolveReferenceSource(merged, { chunkId: 'chunk-9', anchorText: 'older terms' })
+  assert.equal(source?.knowledgeId, 'doc-1')
+  assert.equal(source?.content, 'older terms')
+  assert.deepEqual(source?.locators, [{ page: 3 }])
+  assert.equal(resolveReferenceSource([searched], { chunkId: 'chunk-9' }), null)
+
+  const page = 'https://example.com/a'
+  assert.deepEqual(
+    mergeReferenceLists([{ id: page, chunk_type: 'web_search' }], [{ id: `${page}/`, chunk_type: 'web_search', metadata: { url: `${page}/` } }]),
+    [{ id: page, chunk_type: 'web_search' }],
+  )
+  assert.deepEqual(mergeReferenceLists(null, undefined, []), [])
 })

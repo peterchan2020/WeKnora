@@ -1404,6 +1404,7 @@ export default {
         graphPending: 'The knowledge base\'s learning graph is still being built, so this route was designed from the wiki\'s outline for now. Once the graph is built, designing the route again makes it follow the wiki pages and their prerequisites.',
         targets: 'Destination pages',
         layer: 'Stage {n}',
+        milestone: 'Milestone {n}: {name}',
         needsFirst: 'Learn first: {pages}. {reason}',
         prerequisites: 'Needs first: {points}',
         opensPage: 'Opens the wiki page that teaches it',
@@ -1696,7 +1697,8 @@ export default {
     citation: {
       notFound: 'Content not found',
       loadFailed: 'Failed to load',
-      noKbForWiki: 'Unable to identify associated knowledge base. Cannot open Wiki.'
+      noKbForWiki: 'Unable to identify associated knowledge base. Cannot open Wiki.',
+      unlocated: 'Source not located'
     },
     entityLink: {
       kb: 'Knowledge base',

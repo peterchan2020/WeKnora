@@ -239,7 +239,13 @@ type LearningModule struct {
 	// Layer is how many generations of prerequisites stand before the module's
 	// pages, on a route cut from a learning graph: 0 for a module that needs
 	// nothing first, and on every route designed without one.
-	Layer           int               `json:"layer,omitempty"`
+	Layer int `json:"layer,omitempty"`
+	// Stage is the milestone the module is a series of, as a model named it
+	// when a large route was planned by milestones (see planByMilestones), and
+	// StageGoal what the learner can do once that milestone is done; empty on
+	// every other route.
+	Stage           string            `json:"stage,omitempty"`
+	StageGoal       string            `json:"stage_goal,omitempty"`
 	KnowledgePoints []*KnowledgePoint `json:"knowledge_points"`
 }
 

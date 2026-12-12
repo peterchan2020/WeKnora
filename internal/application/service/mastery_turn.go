@@ -24,6 +24,10 @@ import (
 func (s *agentService) openMasteryTurn(ctx context.Context, engine interfaces.AgentEngine,
 	config *types.AgentConfig, sessionID, messageID string, chatModel chat.Chat, eventBus *event.EventBus,
 ) {
+	// Where the reply's quotes are read back from when no tool of the turn
+	// returned them — set whatever becomes of the turn, as a reply quotes the
+	// material on every kind of turn.
+	engine.SetMasteryQuoteReader(s.masteryQuoteReader())
 	if s.masteryService == nil || (!masteryToolsAllowed(config) && !masteryDesignAllowed(config)) {
 		return
 	}

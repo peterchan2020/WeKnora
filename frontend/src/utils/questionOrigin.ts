@@ -14,6 +14,14 @@ export interface QuestionOrigin {
 // the first one goes out, cannot attach them to the wrong question.
 export interface SendMessageOptions {
   questionOrigin?: QuestionOrigin
+  /** 精通之路答题卡的作答，随这一条消息走。 */
+  masteryAnswer?: { question_id: string; text: string }
+  /** 精通之路答题卡的跳过。 */
+  masterySkip?: { question_id: string }
+  /** 精通之路路线卡片上的动作（开始学习、重新设计、覆盖文件）。 */
+  masteryPathAction?: { action: string; path_id?: string; documents?: string[] }
+  /** 本条消息固定使用的智能体（路线动作强制走导师）。 */
+  agentId?: string
 }
 
 // Agent-authored starters have no knowledge source and yield undefined.

@@ -89,9 +89,10 @@ func (f *fakeMasteryOpener) OpenTurn(_ context.Context, _ uint64, sessionID, tur
 // recordingEngine keeps what the service handed the engine.
 type recordingEngine struct {
 	interfaces.AgentEngine
-	turn    *types.MasteryTurnOpening
-	closing types.MasteryClosing
-	lesson  types.MasteryLesson
+	turn        *types.MasteryTurnOpening
+	closing     types.MasteryClosing
+	lesson      types.MasteryLesson
+	quoteReader types.MasteryQuoteReader
 }
 
 func (e *recordingEngine) SetMasteryTurn(turn *types.MasteryTurnOpening) { e.turn = turn }
@@ -99,6 +100,10 @@ func (e *recordingEngine) SetMasteryTurn(turn *types.MasteryTurnOpening) { e.tur
 func (e *recordingEngine) SetMasteryClosing(closing types.MasteryClosing) { e.closing = closing }
 
 func (e *recordingEngine) SetMasteryLesson(lesson types.MasteryLesson) { e.lesson = lesson }
+
+func (e *recordingEngine) SetMasteryQuoteReader(reader types.MasteryQuoteReader) {
+	e.quoteReader = reader
+}
 
 // fakeMasteryCloser is the mastery service as far as a turn's closing goes.
 type fakeMasteryCloser struct {
@@ -290,6 +295,28 @@ func TestOpenMasteryTurnHandsTheEngineNothingItShouldNot(t *testing.T) {
 	engine = &recordingEngine{}
 	svc.openMasteryTurn(tagTargetContext(), engine, tutorConfig(tools.ToolMasteryQuiz), "s", "m", nil, bus)
 	require.Nil(t, engine.turn)
+}
+
+// The engine is told where a reply's quotes are read back from on every kind
+// of turn: a reply quotes the material whether or not the turn opened on a
+// path, and whatever the path's service is.
+func TestOpenMasteryTurnAlwaysHandsTheEngineTheQuoteReader(t *testing.T) {
+	svc := &agentService{}
+	for name, config := range map[string]*types.AgentConfig{
+		"tutor":                 tutorConfig(tools.ToolMasteryQuiz),
+		"an agent but no tutor": tutorConfig(tools.ToolSearchKnowledge),
+	} {
+		svc.masteryService = &fakeMasteryOpener{}
+		engine := &recordingEngine{}
+		svc.openMasteryTurn(tagTargetContext(), engine, config, "s", "m", nil, event.NewEventBus())
+		require.NotNil(t, engine.quoteReader, name)
+	}
+
+	// No mastery service at all, as in a build without the tutor.
+	svc.masteryService = nil
+	engine := &recordingEngine{}
+	svc.openMasteryTurn(tagTargetContext(), engine, tutorConfig(tools.ToolMasteryQuiz), "s", "m", nil, event.NewEventBus())
+	require.NotNil(t, engine.quoteReader)
 }
 
 // What the learner asked of a route's card reaches the engine before anything

@@ -6,6 +6,7 @@ package service
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -502,6 +503,196 @@ func TestMasteryServiceDesignPathRevisesAGraphRouteInPlace(t *testing.T) {
 	progress, err = f.service.LoadState(ctx, 7, first.ID)
 	require.NoError(t, err)
 	require.False(t, progress.PrerequisiteGating, "a route from the skeleton gates nothing")
+}
+
+// textbookSlug, textbookTitle and textbookIdea are the page at index — from
+// zero — of a wiki that is one textbook.
+func textbookSlug(index int) string  { return fmt.Sprintf("p%02d", index+1) }
+func textbookTitle(index int) string { return fmt.Sprintf("Page %d", index+1) }
+func textbookIdea(index int) string  { return fmt.Sprintf("Idea %d", index+1) }
+
+// textbookGraph is the fixture's wiki as one textbook: fourteen pages in a row,
+// each needing the one before it, and each with one idea to learn.
+func textbookGraph() *mastery.LearningGraph {
+	pages := make([]*mastery.LearningPage, 0, 14)
+	relations := []mastery.LearningRelation{}
+	for index := 0; index < 14; index++ {
+		pages = append(pages, &mastery.LearningPage{
+			Slug: textbookSlug(index), Title: textbookTitle(index), Order: index, Version: 1, Teachable: true,
+			Ideas: []mastery.LearningIdea{{ID: "k1", Name: textbookIdea(index), Type: mastery.KnowledgeConcept}},
+		})
+		if index > 0 {
+			relations = append(relations, mastery.LearningRelation{
+				Source: textbookSlug(index), Target: textbookSlug(index - 1),
+				Relation: mastery.RelationRequires, Weight: 0.9,
+			})
+		}
+	}
+	return &mastery.LearningGraph{Pages: pages, Relations: relations}
+}
+
+// textbookSplit is how the textbook is split into milestones.
+const textbookSplit = `{"name":"The whole book","description":"From the first page to the last.","milestones":[
+	{"name":"Starting","goal":"Say what the book is about","pages":["p01","p02","p03","p04","p05"]},
+	{"name":"Toolchain","goal":"Build the temporary tools","pages":["p06","p07","p08","p09","p10"]},
+	{"name":"The system","goal":"Boot the system it built","pages":["p11","p12","p13","p14"]}]}`
+
+// textbookAsk is the model a whole textbook's route is planned with, answering
+// from what each prompt asks: the goal is put on every page, the book is split
+// as textbookSplit says, and the pages a series prompt shows are cut in two
+// series, each page by its one idea.
+func textbookAsk(prompt string) string {
+	switch {
+	case strings.Contains(prompt, `"series":[`):
+		return textbookSeries(prompt)
+	case strings.Contains(prompt, `"milestones":[`):
+		return textbookSplit
+	}
+	targets := make([]string, 0, 14)
+	for index := 0; index < 14; index++ {
+		targets = append(targets, textbookSlug(index))
+	}
+	return `{"targets":["` + strings.Join(targets, `","`) + `"]}`
+}
+
+// textbookSeries is the reply to the series prompt of one milestone: the pages
+// it shows, in two.
+func textbookSeries(prompt string) string {
+	_, payload, _ := strings.Cut(prompt, "<material>\n")
+	payload, _, _ = strings.Cut(payload, "\n</material>")
+	var shown struct {
+		Milestone struct {
+			Name string `json:"name"`
+		} `json:"milestone"`
+		Pages []struct {
+			Slug string `json:"slug"`
+		} `json:"pages"`
+	}
+	if json.Unmarshal([]byte(payload), &shown) != nil || len(shown.Pages) == 0 {
+		return `{"series":[]}`
+	}
+	pages := []string{}
+	for _, page := range shown.Pages {
+		pages = append(pages, page.Slug)
+	}
+	series := func(pages ...string) map[string]any {
+		points := []map[string]string{}
+		for _, page := range pages {
+			points = append(points, map[string]string{"page": page, "idea": "k1"})
+		}
+		return map[string]any{
+			"name": shown.Milestone.Name + " " + pages[0], "objective": "Explain " + pages[0], "points": points,
+		}
+	}
+	half := (len(pages) + 1) / 2
+	reply, _ := json.Marshal(map[string]any{
+		"series": []map[string]any{series(pages[:half]...), series(pages[half:]...)},
+	})
+	return string(reply)
+}
+
+// A goal that covers a great deal is planned the way a project is broken down.
+// The whole scope is put to the model once, coarse, to split into milestones;
+// the series of each milestone are then planned from that milestone's pages
+// alone, a few asked for at once; and nothing else is asked. The card reads a
+// milestone's name, and what it is done by, on each of its series.
+func TestMasteryServiceDesignPathPlansALargeRouteByMilestones(t *testing.T) {
+	f := newBuildFixture(t)
+	f.withLearning(textbookGraph()).found = []string{"p14"}
+	f.model.answer = textbookAsk
+	ctx := englishContext()
+
+	design, err := f.service.DesignPath(ctx, 7, "learner", "s1", types.MasteryDesignRequest{
+		Goal: "Learn the whole book", Materials: theBase(),
+	})
+	require.NoError(t, err)
+
+	// The pages, the split, and a series for each of three milestones.
+	require.Len(t, f.model.requests, 5)
+	require.Contains(t, f.model.requests[0].messages[0].Content, `"targets":[`)
+	split := f.model.requests[1].messages[0].Content
+	require.True(t, strings.HasPrefix(split, "A learner wants a mastery route, and its scope is large."),
+		"the split is asked in English")
+	require.Contains(t, split, `"slug":"p01"`, "the split sees the whole scope")
+	require.Contains(t, split, `"slug":"p14"`)
+	require.NotContains(t, split, `"ideas"`, "the top level is coarse: no objective is arranged there")
+	// Each milestone's series are planned from its own pages, and no other's.
+	for index, request := range f.model.requests[2:] {
+		content := request.messages[0].Content
+		require.Contains(t, content, `"series":[`, "series request %d", index)
+		require.False(t, strings.Contains(content, `"slug":"p05"`) && strings.Contains(content, `"slug":"p06"`),
+			"series request %d is shown pages of two milestones:\n%s", index, content)
+	}
+	for _, opening := range []string{"p01", "p06", "p11"} {
+		shown := 0
+		for _, request := range f.model.requests[2:] {
+			if strings.Contains(request.messages[0].Content, `"slug":"`+opening+`"`) {
+				shown++
+			}
+		}
+		require.Equal(t, 1, shown, "the milestone that opens at %s has its series planned once", opening)
+	}
+
+	// The card: the split names the route; every series is of its milestone,
+	// and climbs with it; a page is gated on the objectives of the page it
+	// needs first, across the milestones as within one.
+	view := design.MasteryPathView
+	require.Equal(t, "The whole book", view.Name)
+	require.Equal(t, "From the first page to the last.", view.Description)
+	series := func(index, layer, first, pages int, stage, goal string, needs ...string) types.MasteryModuleView {
+		module := types.MasteryModuleView{
+			ID: fmt.Sprintf("path-1_m%d", index), Name: stage + " " + textbookSlug(first-1), Order: index,
+			Layer: layer, Objective: "Explain " + textbookSlug(first-1), Stage: stage, StageGoal: goal,
+			Pages: []types.MasteryPageRef{}, KnowledgePoints: []types.MasteryObjectiveView{},
+		}
+		for offset := 0; offset < pages; offset++ {
+			slug, title := textbookSlug(first+offset-1), textbookTitle(first+offset-1)
+			module.Pages = append(module.Pages, types.MasteryPageRef{Slug: slug, Title: title})
+			var gated []string
+			if offset > 0 {
+				gated = []string{fmt.Sprintf("path-1_m%d_kp%d", index, offset-1)}
+			} else {
+				gated = append([]string(nil), needs...)
+			}
+			module.KnowledgePoints = append(module.KnowledgePoints, types.MasteryObjectiveView{
+				ID: fmt.Sprintf("path-1_m%d_kp%d", index, offset), Name: textbookIdea(first + offset - 1),
+				Type: string(mastery.KnowledgeConcept), Prerequisites: gated,
+				Page: &types.MasteryObjectivePage{Slug: slug, Title: title, Idea: textbookIdea(first + offset - 1)},
+			})
+		}
+		return module
+	}
+	require.Equal(t, []types.MasteryModuleView{
+		series(0, 0, 1, 3, "Starting", "Say what the book is about"),
+		series(1, 0, 4, 2, "Starting", "Say what the book is about", "path-1_m0_kp2"),
+		series(2, 1, 6, 3, "Toolchain", "Build the temporary tools", "path-1_m1_kp1"),
+		series(3, 1, 9, 2, "Toolchain", "Build the temporary tools", "path-1_m2_kp2"),
+		series(4, 2, 11, 2, "The system", "Boot the system it built", "path-1_m3_kp1"),
+		series(5, 2, 13, 2, "The system", "Boot the system it built", "path-1_m4_kp1"),
+	}, view.Modules)
+	require.Empty(t, design.LearningGraph, "the graph was up to date with the pages")
+
+	// What it was cut from: every page on the route, each on its milestone's
+	// ground, and what each needs first kept across the milestones.
+	targets := []types.MasteryPageRef{}
+	layers := map[string]int{}
+	for index := 0; index < 14; index++ {
+		targets = append(targets, types.MasteryPageRef{Slug: textbookSlug(index), Title: textbookTitle(index)})
+		layers[textbookSlug(index)] = min(index/5, 2)
+	}
+	require.Equal(t, targets, design.Learning.Targets)
+	require.Equal(t, layers, design.Learning.Layers)
+	require.Len(t, design.Learning.Relations, 13)
+	require.Empty(t, design.Learning.Omitted)
+
+	// Kept with the path, as the tutor reads it.
+	progress, err := f.service.LoadState(ctx, 7, design.ID)
+	require.NoError(t, err)
+	require.Len(t, progress.Modules, 6)
+	require.Equal(t, "Starting", progress.Modules[0].Stage)
+	require.Equal(t, "Say what the book is about", progress.Modules[0].StageGoal)
+	require.Equal(t, "The system", progress.Modules[5].Stage)
+	require.Equal(t, "path-1_m0", progress.CurrentModuleID)
 }
 
 // The model's say is optional. A goal it cannot be asked about is put on what

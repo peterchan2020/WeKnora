@@ -436,11 +436,37 @@ test('a route cut from a learning graph climbs in stages, names its pages and op
 })
 
 test('a route folded for length names its stages within what it shows', (t) => {
+  // Every module here opens a stage of its own: the stages are counted as the
+  // route climbs them, one after another.
   const modules = Array.from({ length: 8 }, (_, index) => graphModule(index, index % 2, `p-${index}`, `Page ${index}`))
   const card = mount(t, cardOf(graphDesign({ modules })))
-  assert.deepEqual(card.shownModules.map((entry: any) => entry.stage), [1, 2, 1, 2, 1, 2])
+  assert.deepEqual(card.shownModules.map((entry: any) => entry.stage), [1, 2, 3, 4, 5, 6])
   card.expanded = true
-  assert.deepEqual(card.shownModules.map((entry: any) => entry.stage), [1, 2, 1, 2, 1, 2, 1, 2])
+  assert.deepEqual(card.shownModules.map((entry: any) => entry.stage), [1, 2, 3, 4, 5, 6, 7, 8])
+})
+
+test('a route planned by milestones folds inside its milestones, so the whole split stays in view', (t) => {
+  // Three milestones of four series: folded, each keeps two.
+  const names = ['Starting', 'Toolchain', 'The system']
+  const modules = names.flatMap((stage, ground) => Array.from({ length: 4 }, (_, series) => ({
+    ...graphModule(ground * 4 + series, ground, `p-${ground}-${series}`, `Page ${ground}-${series}`), stage,
+  })))
+  const card = mount(t, cardOf(graphDesign({ modules })))
+  assert.deepEqual(card.shownModules.map((entry: any) => [entry.stage, entry.milestone]), [
+    [1, 'Starting'], [0, ''], [2, 'Toolchain'], [0, ''], [3, 'The system'], [0, ''],
+  ])
+  assert.equal(card.hiddenCount, 6)
+  card.expanded = true
+  assert.equal(card.hiddenCount, 0)
+  assert.deepEqual(card.shownModules.map((entry: any) => entry.stage), [1, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0])
+  // However many milestones there are, each keeps at least its first series.
+  const many = Array.from({ length: 8 }, (_, ground) => ({
+    ...graphModule(ground, ground, `p-${ground}`, `Page ${ground}`), stage: `Stage ${ground}`,
+  }))
+  const wide = mount(t, cardOf(graphDesign({ modules: many })))
+  assert.deepEqual(wide.shownModules.map((entry: any) => entry.milestone),
+    ['Stage 0', 'Stage 1', 'Stage 2', 'Stage 3', 'Stage 4', 'Stage 5', 'Stage 6', 'Stage 7'])
+  assert.equal(wide.hiddenCount, 0)
 })
 
 test('a route that left pages out before its first still opens on the first stage', (t) => {
@@ -452,6 +478,37 @@ test('a route that left pages out before its first still opens on the first stag
   ]
   const card = mount(t, cardOf(graphDesign({ modules })))
   assert.deepEqual(card.shownModules.map((entry: any) => entry.stage), [1, 2, 0, 3])
+})
+
+test('a route planned by milestones names each milestone where its series begin', (t) => {
+  // A large route is split into milestones first; every series of a milestone
+  // stands on its ground, and is named as the milestone's.
+  const names = ['The toolchain', 'Building', 'Ports']
+  const modules = names.flatMap((stage, ground) => [0, 1].map((series) => ({
+    ...graphModule(ground * 2 + series, ground, `p-${ground}-${series}`, `Page ${ground}-${series}`),
+    stage, stage_goal: `Can use ${stage}`,
+  })))
+  const card = mount(t, cardOf(graphDesign({ modules })))
+  assert.deepEqual(card.shownModules.map((entry: any) => [entry.stage, entry.milestone]), [
+    [1, 'The toolchain'], [0, ''], [2, 'Building'], [0, ''], [3, 'Ports'], [0, ''],
+  ])
+  // A milestone is said by its name and by what it is done by.
+  assert.equal(card.stageLabel(card.shownModules[0]),
+    'agentStream.mastery.route.milestone {"n":1,"name":"The toolchain"} · Can use The toolchain')
+  // A milestone that says nothing of what it is done by is named, and no more.
+  const bare = mount(t, cardOf(graphDesign({ modules: [{ ...graphModule(0, 0, 'p-0', 'Shell'), stage: 'Start' }] })))
+  assert.equal(bare.stageLabel(bare.shownModules[0]),
+    'agentStream.mastery.route.milestone {"n":1,"name":"Start"}')
+  // A stage with no milestone behind it is said by its number, as it always was.
+  const plain = mount(t, cardOf(graphDesign()))
+  assert.equal(plain.stageLabel(plain.shownModules[0]), 'agentStream.mastery.route.layer {"n":1}')
+  // A milestone that begins on the ground of the one before still opens a stage.
+  const same = [
+    { ...graphModule(0, 0, 'p-0', 'Vectors'), stage: 'Start' },
+    { ...graphModule(1, 0, 'p-1', 'Maps'), stage: 'Go on' },
+  ]
+  assert.deepEqual(mount(t, cardOf(graphDesign({ modules: same }))).shownModules
+    .map((entry: any) => [entry.stage, entry.milestone]), [[1, 'Start'], [2, 'Go on']])
 })
 
 test('a page opens only where there is a wiki to open it in, and a way to', (t) => {

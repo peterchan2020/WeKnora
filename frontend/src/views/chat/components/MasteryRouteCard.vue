@@ -70,8 +70,8 @@
       <div class="mastery-route__body">
         <ol class="mastery-route__modules" :class="{ 'is-layered': layered }">
           <li v-for="entry in shownModules" :key="entry.module.id || entry.index" class="mastery-route__module">
-            <span v-if="entry.stage" class="mastery-route__stage">
-              {{ t('agentStream.mastery.route.layer', { n: entry.stage }) }}
+            <span v-if="entry.stage" class="mastery-route__stage" :class="{ 'is-milestone': entry.milestone }">
+              {{ stageLabel(entry) }}
             </span>
             <span class="mastery-route__no" aria-hidden="true">{{ entry.index + 1 }}</span>
             <span class="mastery-route__module-name">{{ entry.module.name }}</span>
@@ -187,6 +187,7 @@ import ChatTimelineIcon from '@/components/ChatTimelineIcon.vue'
 import {
   type MasteryRequirement,
   type MasteryRouteCard,
+  type MasteryRouteModule,
   type MasteryRoutePoint,
   type MasteryRouteSource,
   type MasterySourceKind,
@@ -207,7 +208,9 @@ const { t, locale } = useI18n()
 const host = inject(masteryCardHostKey, undefined)
 
 // A long route shows its opening and folds the rest, the way a long answer
-// folds its steps: the way into it stays in view.
+// folds its steps: the way into it stays in view. A route planned by
+// milestones folds inside them instead: the split is what the learner is to
+// see of it, so every milestone stays in view.
 const FOLD_AFTER = 6
 // How many left-out files the card names; the rest are counted.
 const SHOWN_GAPS = 8
@@ -237,8 +240,26 @@ const oldOpen = ref(false)
 
 const pointCount = computed(() =>
   route.value.modules.reduce((total, module) => total + module.knowledgePoints.length, 0))
-const visibleModules = computed(() =>
-  expanded.value ? route.value.modules : route.value.modules.slice(0, FOLD_AFTER))
+// A route planned by milestones, folded, keeps every milestone: each with as
+// many of its first series as the fold has room for, and never fewer than one.
+const foldedMilestones = (modules: MasteryRouteModule[]) => {
+  const milestones = new Set(modules.map((module) => module.stage)).size
+  const keeps = Math.max(1, Math.floor(FOLD_AFTER / milestones))
+  let milestone = '', kept = 0
+  return modules.filter((module) => {
+    if ((module.stage ?? '') !== milestone) {
+      milestone = module.stage ?? ''
+      kept = 0
+    }
+    kept++
+    return kept <= keeps
+  })
+}
+const visibleModules = computed(() => {
+  const modules = route.value.modules
+  if (expanded.value) return modules
+  return modules.some((module) => module.stage) ? foldedMilestones(modules) : modules.slice(0, FOLD_AFTER)
+})
 const hiddenCount = computed(() => route.value.modules.length - visibleModules.value.length)
 
 const typeLabel = (type: string) => {
@@ -323,7 +344,9 @@ const stepBack = computed(() => {
 // The route says which it is: one cut from a graph carries what it was cut
 // from. The service writes a module's layer from the second up — the first is
 // the ground floor, and carries none. A route a model designed reads as it
-// always did: no module opens a stage.
+// always did: no module opens a stage. A route so large it was planned by
+// milestones has a name for each stage — the milestone its series are of —
+// and what the milestone is done by.
 const layered = computed(() => !!route.value.learning)
 // The stages are numbered as this route climbs them: one that had to leave
 // pages out before its first still opens on the first stage.
@@ -332,14 +355,29 @@ const firstLayer = computed(() => {
   return layers.length ? Math.min(...layers) : 0
 })
 const shownModules = computed(() => {
-  let previous: number | undefined
+  // Where the module before stands: its ground, and the milestone it is of.
+  let previous: { layer: number | undefined; milestone: string } | undefined
+  let last = 0
   return visibleModules.value.map((module, index) => {
     const layer = layered.value ? (module.layer ?? 0) - firstLayer.value : undefined
-    const stage = layer !== undefined && layer !== previous ? layer + 1 : 0
-    previous = layer
-    return { module, index, stage }
+    const milestone = module.stage ?? ''
+    // A module opens a stage when it climbs to a new ground, or when a new
+    // milestone starts on it.
+    const opens = layer !== undefined
+      && (previous === undefined || previous.layer !== layer || previous.milestone !== milestone)
+    const stage = opens ? last + 1 : 0
+    if (opens) last = stage
+    previous = { layer, milestone }
+    return { module, index, stage, milestone: opens ? milestone : '', goal: opens ? (module.stageGoal ?? '') : '' }
   })
 })
+// What a stage is called where a module opens it: by the milestone it is, and
+// what the learner can do once it is done, where the route was planned by
+// them; by its number otherwise.
+const stageLabel = (entry: { stage: number; milestone: string; goal: string }) => entry.milestone
+  ? t('agentStream.mastery.route.milestone', { n: entry.stage, name: entry.milestone })
+    + (entry.goal ? ` · ${entry.goal}` : '')
+  : t('agentStream.mastery.route.layer', { n: entry.stage })
 
 // The pages the learner asked to learn, and what became of the graph the route
 // was cut from, when that bears on the route.
@@ -662,6 +700,12 @@ const adjust = () => host?.refill?.(t('agentStream.mastery.route.adjustPrefix'))
   font-size: var(--app-text-xs, 12px);
   font-weight: 500;
   letter-spacing: 0.02em;
+}
+
+// A stage the route was planned by is a milestone, and is named: said where it
+// can be read, not only seen.
+.mastery-route__stage.is-milestone {
+  color: var(--td-text-color-secondary);
 }
 
 // The wiki pages a module teaches, each opening in the wiki it belongs to: a

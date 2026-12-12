@@ -115,6 +115,9 @@ type AgentEngine struct {
 	// masteryLesson reports, as a turn that opened on an objective only to be
 	// taught ends, whether its reply taught it; see SetMasteryLesson.
 	masteryLesson types.MasteryLesson
+	// masteryQuoteReader reads back, by id, the chunks a tutor's reply quotes
+	// that no tool of the turn returned; see SetMasteryQuoteReader.
+	masteryQuoteReader types.MasteryQuoteReader
 }
 
 // maxSteerOverruns caps loop-end injects past MaxIterations. One extra round
@@ -200,6 +203,13 @@ func (e *AgentEngine) SetMasteryClosing(closing types.MasteryClosing) {
 // nil clears it.
 func (e *AgentEngine) SetMasteryLesson(lesson types.MasteryLesson) {
 	e.masteryLesson = lesson
+}
+
+// SetMasteryQuoteReader records how a turn on a mastery path reads back the
+// chunks its reply quotes that no tool of the turn returned (see
+// types.MasteryQuoteReader); nil clears it.
+func (e *AgentEngine) SetMasteryQuoteReader(reader types.MasteryQuoteReader) {
+	e.masteryQuoteReader = reader
 }
 
 // SetPageContext records the WeKnora page the user has open for this turn;

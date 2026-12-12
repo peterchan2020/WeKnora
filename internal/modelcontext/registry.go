@@ -278,11 +278,57 @@ func (r *Registry) RegisterSearchResults(results []*types.SearchResult) {
 	r.sources.RegisterSearchResults(results)
 }
 
+// CitationsEnabled reports whether the replies of this request cite their
+// sources at all.
+func (r *Registry) CitationsEnabled() bool {
+	return r != nil && r.sources != nil && r.sources.citationsEnabled
+}
+
+// ChunkHandle is the handle a chunk id was registered under, "" for none.
 func (r *Registry) ChunkHandle(id string) string {
 	if r == nil || r.sources == nil {
 		return ""
 	}
 	return r.sources.ChunkHandle(id)
+}
+
+// EvidenceChunks is every chunk a tool result of this request gave the model
+// the text of, in the order its handles were given out: what a reply that
+// quotes the material is read back against.
+func (r *Registry) EvidenceChunks() []ChunkReference {
+	if r == nil || r.sources == nil {
+		return nil
+	}
+	return r.sources.evidenceChunks()
+}
+
+// ChunkIDs is the id of every chunk this request has named — read by a tool,
+// cited in an earlier answer, replayed in a tool result — in the order its
+// handle was given out.
+func (r *Registry) ChunkIDs() []string {
+	if r == nil || r.sources == nil {
+		return nil
+	}
+	ordered := r.sources.chunks.ordered()
+	ids := make([]string, 0, len(ordered))
+	for _, entry := range ordered {
+		if entry.value != "" {
+			ids = append(ids, entry.value)
+		}
+	}
+	return ids
+}
+
+// CiteChunk makes ref a source a reply may cite — whatever the model was shown
+// of it — and returns the public citation tag for it, "" when citations are
+// disabled. For a source the application itself read back and verified: its
+// handle is registered as evidence here, so the tag is built like the model's
+// own.
+func (r *Registry) CiteChunk(ref ChunkReference) string {
+	if r == nil || r.sources == nil {
+		return ""
+	}
+	return r.sources.citationTag(r.sources.RegisterChunk(ref))
 }
 
 // CompactKnownText replaces only previously registered durable source IDs.

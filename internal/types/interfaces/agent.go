@@ -72,6 +72,12 @@ type AgentEngine interface {
 	// nil clears it. Must be called before Execute.
 	SetMasteryLesson(lesson types.MasteryLesson)
 
+	// SetMasteryQuoteReader records how a turn on a mastery path reads back
+	// the chunks its reply quotes that no tool of the turn returned (see
+	// types.MasteryQuoteReader). nil clears it: quotes are then located only
+	// in what the turn's tools gave. Must be called before Execute.
+	SetMasteryQuoteReader(reader types.MasteryQuoteReader)
+
 	// Resume continues a suspended run from its saved snapshot, delivering
 	// the answered prompt to the call it was blocked on. Use instead of
 	// Execute; EnableSuspension still applies.

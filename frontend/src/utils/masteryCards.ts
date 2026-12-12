@@ -245,6 +245,11 @@ export interface MasteryRouteModule {
   /** How many generations of prerequisites stand before the module's pages, on
    * a route cut from a learning graph. */
   layer?: number
+  /** The milestone the module is a series of, as a model named it, on a route
+   * so large it was planned by milestones, and what the learner can do once
+   * that milestone is done. */
+  stage?: string
+  stageGoal?: string
   /** The wiki pages the module teaches, on a route cut from a learning graph. */
   pages?: MasteryRoutePage[]
 }
@@ -771,6 +776,8 @@ function parseRouteModule(value: unknown): MasteryRouteModule | null {
   if (!raw) return null
   const name = text(raw.name).trim()
   if (!name) return null
+  const stage = text(raw.stage).trim()
+  const stageGoal = text(raw.stage_goal).trim()
   const pages = (Array.isArray(raw.pages) ? raw.pages : [])
     .map(parseRoutePage)
     .filter((page): page is MasteryRoutePage => page !== null)
@@ -783,6 +790,8 @@ function parseRouteModule(value: unknown): MasteryRouteModule | null {
       .filter((point): point is MasteryRoutePoint => point !== null),
     // A route from no graph carries no layer at all: 0 is the ground floor of one that does.
     ...(typeof raw.layer === 'number' && Number.isFinite(raw.layer) ? { layer: raw.layer } : {}),
+    ...(stage ? { stage } : {}),
+    ...(stageGoal ? { stageGoal } : {}),
     ...(pages.length ? { pages } : {}),
   }
 }

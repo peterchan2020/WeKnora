@@ -1407,6 +1407,7 @@ func (s *agentService) registerTools(
 	var hasVectorKB bool
 	var hasGraphKB bool
 	var wikiKBIDs []string
+	wikiKBTenantIDs := make(map[string]uint64)
 	wikiRoutes := tools.NewWikiRouteResolver()
 	for _, target := range config.SearchTargets {
 		if target == nil || target.KnowledgeBaseID == "" {
@@ -1424,6 +1425,9 @@ func (s *agentService) registerTools(
 		}
 		if kb.IsWikiEnabled() {
 			wikiKBIDs = append(wikiKBIDs, kb.ID)
+			if kb.TenantID != 0 {
+				wikiKBTenantIDs[kb.ID] = kb.TenantID
+			}
 		}
 	}
 	wikiKBIDs = dedupStrings(wikiKBIDs)
@@ -1441,6 +1445,12 @@ func (s *agentService) registerTools(
 	// caller may edit, so a viewer share (or the caller's own agent pointed at
 	// one) cannot become a write path into another workspace's wiki.
 	writableWikiKBIDs := intersectStrings(wikiKBIDs, config.WritableKBIDs)
+	writableWikiKBTenantIDs := make(map[string]uint64, len(writableWikiKBIDs))
+	for _, kbID := range writableWikiKBIDs {
+		if tenantID := wikiKBTenantIDs[kbID]; tenantID != 0 {
+			writableWikiKBTenantIDs[kbID] = tenantID
+		}
+	}
 	if len(writableWikiKBIDs) == 0 {
 		allowedTools = withoutWikiWriteTools(allowedTools)
 	}
@@ -1680,7 +1690,8 @@ func (s *agentService) registerTools(
 		case tools.ToolWikiWritePage:
 			toolToRegister = tools.NewWikiWritePageTool(
 				s.wikiPageService, writableWikiKBIDs, s.knowledgeService, wikiRoutes,
-			).WithSearchTargets(config.SearchTargets)
+			).WithKnowledgeBaseTenants(writableWikiKBTenantIDs).
+				WithSearchTargets(config.SearchTargets)
 		case tools.ToolWikiReplaceText:
 			toolToRegister = tools.NewWikiReplaceTextTool(
 				s.wikiPageService, writableWikiKBIDs, s.knowledgeService, wikiRoutes,

@@ -1234,7 +1234,8 @@ export default {
     citation: {
       notFound: '未找到內容',
       loadFailed: '載入失敗',
-      noKbForWiki: '無法識別關聯的知識庫，無法打開 Wiki'
+      noKbForWiki: '無法識別關聯的知識庫，無法打開 Wiki',
+      unlocated: '未定位到出處'
     },
     entityLink: {
       kb: '知識庫',
@@ -1451,6 +1452,7 @@ export default {
         graphPending: '知識庫的學習圖譜還在建立，這一版路線暫時按大綱設計；圖譜建成後再設計一次，路線就會按 wiki 頁面和先修關係來規劃。',
         targets: '目標頁面',
         layer: '第 {n} 階段',
+        milestone: '里程碑 {n}：{name}',
         needsFirst: '要先學：{pages}。{reason}',
         prerequisites: '先修：{points}',
         opensPage: '點擊開啟它所在的 wiki 頁面',

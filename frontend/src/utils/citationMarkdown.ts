@@ -41,6 +41,18 @@ export type CitationKnowledgeRef = {
   knowledge_base_id?: string
 }
 
+/** Words on a citation that are the client's to say, in the reader's language. */
+export type CitationLabels = {
+  /** A quoted passage whose source was found nowhere in the material. */
+  unlocated?: string
+}
+
+export const UNLOCATED_CITATION_TAG = '<kb unlocated="1" />'
+
+export function isUnlocatedCitation(attrs: Record<string, string>): boolean {
+  return attrs.unlocated === '1'
+}
+
 function parseTagAttributes(attrString: string): Record<string, string> {
   const attributes: Record<string, string> = {}
   if (!attrString) return attributes
@@ -148,6 +160,7 @@ export function resolveCitationChunkId(
 export function preprocessCitationTags(
   contentStr: string,
   refs?: CitationKnowledgeRef[] | null,
+  labels?: CitationLabels,
 ): string {
   if (!contentStr.trim()) return ''
 
@@ -173,6 +186,13 @@ export function preprocessCitationTags(
     })
     .replace(KB_TAG_ATTR_RE, (_m, attrString: string) => {
       const attrs = parseTagAttributes(attrString)
+      // The mark of a quote whose source was found nowhere: it names no chunk
+      // to open, and says so where a citation would stand.
+      if (isUnlocatedCitation(attrs)) {
+        const label = escapeHtml((labels?.unlocated || '').trim())
+        if (!label) return ''
+        return `<span class="citation citation-unlocated" title="${label}"><span class="citation-text">${label}</span></span>`
+      }
       const doc = attrs.doc || ''
       const rawChunkId = attrs.chunk_id || attrs.chunkId || ''
       const kbId = attrs.kb_id || attrs.kbId || ''
@@ -206,6 +226,7 @@ const HTML_PLACEHOLDER_RE = /@@WEKNORA_HTML_PLACEHOLDER_(\d+)@@/g
 export function extractCitationHtmlPlaceholders(
   contentStr: string,
   refs?: CitationKnowledgeRef[] | null,
+  labels?: CitationLabels,
 ): { content: string; htmlSnippets: string[] } {
   const htmlSnippets: string[] = []
   const storeHtml = (html: string): string => {
@@ -215,7 +236,7 @@ export function extractCitationHtmlPlaceholders(
   }
 
   const content = contentStr
-    .replace(KB_WEB_TAG_RE, (match) => storeHtml(preprocessCitationTags(match, refs)))
+    .replace(KB_WEB_TAG_RE, (match) => storeHtml(preprocessCitationTags(match, refs, labels)))
     .replace(/\[\[([^\]]+)\]\]/g, (match) => storeHtml(preprocessCitationTags(match, refs)))
 
   return { content, htmlSnippets }

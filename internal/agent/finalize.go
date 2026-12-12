@@ -293,6 +293,16 @@ func (e *AgentEngine) emitCompletionEvent(
 	// word on it — is read after it, and travels with the record.
 	e.recordMasteryLesson(ctx, state)
 	e.recordClosingStatus(ctx, state, sessionID)
+	// Every passage of their material the reply quotes leads back to where it
+	// stands in it. The chunks read back for that are sources of the reply no
+	// tool of the turn returned, so they reach the client before the reply
+	// that cites them completes.
+	if read := e.citeMasteryQuotes(ctx, state); len(read) > 0 {
+		_ = e.eventBus.Emit(ctx, event.Event{
+			ID: generateEventID("references"), Type: event.EventAgentReferences, SessionID: sessionID,
+			Data: event.AgentReferencesData{References: read},
+		})
+	}
 	steps := state.RoundSteps
 	if state.SuspendedStep != nil {
 		steps = append(append([]types.AgentStep(nil), steps...), *state.SuspendedStep)

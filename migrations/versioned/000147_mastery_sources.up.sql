@@ -10,7 +10,7 @@
 -- revised and studied for weeks: what the uploads said when the route was
 -- designed is kept beside the list, as a JSON list of {name, content}.
 --
--- SQLite twin: sqlite/000059_mastery_sources.
+-- SQLite twin: sqlite/000062_mastery_sources.
 
 ALTER TABLE mastery_paths ADD COLUMN sources TEXT NOT NULL DEFAULT '[]';
 ALTER TABLE mastery_paths ADD COLUMN passages TEXT NOT NULL DEFAULT '[]';

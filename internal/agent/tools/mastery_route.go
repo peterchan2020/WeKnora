@@ -87,6 +87,9 @@ func (t *MasteryTool) design(ctx context.Context, tenantID uint64, userID string
 		MustCover:    masteryArgList(args, "must_cover"),
 		Materials:    exec.MasteryMaterials,
 		Models:       t.models,
+		// The learner's own words, beside the tutor's summary of them: a route
+		// cut from a problem is cut from the attempt they wrote.
+		LearnerMessage: exec.UserQuery,
 	}
 	if request.Goal == "" {
 		// A first design is named by its goal; only a route already on the

@@ -430,12 +430,15 @@ func TestDesignOutlineFallsBackToTheGoalWhenTheThemesFail(t *testing.T) {
 		t.Errorf("%d modules", len(design.Modules))
 	}
 
-	// No themes to fail: two invalid replies are the end of it.
-	script = &outlineScript{replies: []string{noModules, noModules, noModules}}
+	// No themes to fail. A problem the learner tried is asked for an analysis
+	// of it first, twice as any design is, and laid out from the material when
+	// that comes to nothing: four invalid replies are the end.
+	script = &outlineScript{replies: []string{noModules, noModules, noModules, noModules}}
 	request := outlineRequest(script)
 	request.Materials.Themes = nil
+	request.Goal = "I got 14 hours but the answer is different. Here is my work: 14 × 45."
 	_, err = DesignOutline(t.Context(), "path-1", request)
-	if err == nil || len(script.exchanges) != 2 {
+	if err == nil || len(script.exchanges) != 4 {
 		t.Errorf("no route and no fallback: err %v, asked %d times", err, len(script.exchanges))
 	}
 }

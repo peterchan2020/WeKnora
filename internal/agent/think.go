@@ -332,6 +332,10 @@ func (e *AgentEngine) streamThinkingToEventBus(
 		)
 	}
 	budget := e.clampCompletionBudgetToContext(e.tokenEstimator.EstimateMessages(budgetMessages))
+	// Whether this round's text is held back until it is read for an answer
+	// the learner has yet to earn (see answer_guard.go). Read once per round:
+	// nothing changes it while the round is written.
+	e.holdAnswer = e.holdsAnswer()
 	logger.Debugf(ctx, "[Agent][Thinking] Iteration-%d: temp=%.2f, tools=%d, thinking=%v, max_tokens=%d",
 		iteration+1, e.config.Temperature, len(tools), e.config.Thinking, budget)
 
@@ -393,7 +397,9 @@ func (e *AgentEngine) streamThinkingToEventBus(
 		}
 	}
 	emitAnswer := func(content string) {
-		if e.holdCollaborationAnswer {
+		// A round whose text may state an answer the learner has yet to earn is
+		// not streamed: it reaches them read, or not at all (see answer_guard.go).
+		if e.holdCollaborationAnswer || e.holdAnswer {
 			return
 		}
 		if content == "" {

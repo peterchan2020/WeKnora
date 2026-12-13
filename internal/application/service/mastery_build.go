@@ -272,6 +272,7 @@ func masteryPathView(path *types.MasteryPath, progress *mastery.LearningProgress
 			// objective that needs none first.
 			objective := types.MasteryObjectiveView{
 				ID: point.ID, Name: point.Name, Type: string(point.Type),
+				Evidence:      point.Evidence,
 				Prerequisites: append([]string(nil), point.PrerequisiteIDs...),
 			}
 			if requirement := point.Requirement(); requirement != mastery.RequirementMaster {

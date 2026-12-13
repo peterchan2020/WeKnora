@@ -158,8 +158,19 @@ func (s *masteryService) DesignPath(ctx context.Context, tenantID uint64, userID
 			// Material was bound, and nothing of it could be read.
 			return nil, interfaces.ErrMasterySourcesUnreadable
 		}
+		// What the learner wrote when they asked for the route: the tutor's
+		// goal is its summary, and a route cut from a problem is cut from the
+		// attempt itself. The learner's own words say their language the surest.
+		opening := s.opening(ctx, tenantID, current, request.LearnerMessage)
+		written := goal
+		if opening != "" {
+			written = opening
+		}
 		designRequest := mastery.OutlineRequest{
-			Name: topic, Goal: goal, Language: types.LanguageFromContextOrDefault(ctx),
+			Name: topic, Goal: goal, LearnerMessage: opening,
+			// The route is the learner's to read: in their language, when
+			// their goal is written in the other one than the interface's.
+			Language:  mastery.RouteLanguage(written, types.LanguageFromContextOrDefault(ctx)),
 			Materials: outline, MustCover: types.MasteryCoverDocuments(request.MustCover),
 			Ask: outlineAsk(model, request.Models),
 		}
@@ -790,6 +801,28 @@ func (s *masteryService) groundMaterials(ctx context.Context, tenantID uint64,
 	return out
 }
 
+// opening is the learner's own words a route is cut from: what they wrote in
+// the turn that asked for it, when that carries a problem and their attempt;
+// else the opening the path kept as it was designed — a route designed again
+// from a card's button is still cut from that attempt. path is the route's
+// session on, nil on a conversation that is on none.
+func (s *masteryService) opening(ctx context.Context, tenantID uint64, path *types.MasteryPath, written string,
+) string {
+	if message := strings.TrimSpace(written); mastery.CarriesAttempt(message) {
+		return message
+	}
+	if path == nil {
+		return ""
+	}
+	progress, err := s.LoadState(ctx, tenantID, path.ID)
+	if err != nil {
+		logger.Warnf(ctx, "[Mastery] the route could not be read for what the learner wrote, path %s: %v",
+			path.ID, err)
+		return ""
+	}
+	return progress.Opening
+}
+
 // replaceOutline installs a new route on a draft: the one revision of an
 // outline the tutor's session can ask for. Nothing was studied on the path,
 // so nothing of the previous route is kept. request is what the learner asked
@@ -811,7 +844,15 @@ func (s *masteryService) replaceOutline(ctx context.Context, tenantID uint64, pa
 		mastery.ReplaceModules(tx.Progress(), design.Modules)
 		tx.Progress().CurrentModuleID, tx.Progress().CurrentKpIndex = design.Modules[0].ID, 0
 		tx.Progress().PrerequisiteGating = design.Learning != nil
+		if design.Opening != "" {
+			tx.Progress().Opening = design.Opening
+		}
+		// What the new route learned of the problem and of the learner's try
+		// at it; a route designed with no analysis keeps what the last one held.
+		written := tx.Progress().Opening
+		mastery.KeepWorkedAnswers(tx.Progress(), written, design.Analysis)
 		tx.Progress().SetTeachingStrategyFrom(goal + "\n" + request)
+		tx.Progress().SetLearnerLanguageFrom(written + "\n" + goal + "\n" + request)
 		path := tx.Path()
 		path.Goal, path.Description = goal, design.Description
 		path.SetSources(materials.Sources)

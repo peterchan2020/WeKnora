@@ -75,7 +75,10 @@ on whether it succeeded and on every payload it handed back (a failure's text
 is not recorded upstream), and its path, events and kept explanations after
 every step. The `mastery_status` payload is compared without `learner_profile`,
 `intake_needed`, `intake_instruction` and `visual_requirements`: this build
-carries no learner profile and no visual tasks.
+carries no learner profile and no visual tasks. What this build adds on its
+own is left out of both sides, as upstream has neither: a next step's
+`method` (how the objective is taught and checked) and the path's
+`last_question` (the question each objective was asked last).
 
 `reply_cases.json` leaves out what Python's `json` takes and the Go decoder
 refuses (`NaN`, `Infinity`): a reply carrying those is invalid here.

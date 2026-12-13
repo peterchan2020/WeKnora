@@ -89,10 +89,11 @@ func (f *fakeMasteryOpener) OpenTurn(_ context.Context, _ uint64, sessionID, tur
 // recordingEngine keeps what the service handed the engine.
 type recordingEngine struct {
 	interfaces.AgentEngine
-	turn        *types.MasteryTurnOpening
-	closing     types.MasteryClosing
-	lesson      types.MasteryLesson
-	quoteReader types.MasteryQuoteReader
+	turn         *types.MasteryTurnOpening
+	closing      types.MasteryClosing
+	lesson       types.MasteryLesson
+	quoteReader  types.MasteryQuoteReader
+	answerReader types.MasteryAnswerReader
 }
 
 func (e *recordingEngine) SetMasteryTurn(turn *types.MasteryTurnOpening) { e.turn = turn }
@@ -103,6 +104,10 @@ func (e *recordingEngine) SetMasteryLesson(lesson types.MasteryLesson) { e.lesso
 
 func (e *recordingEngine) SetMasteryQuoteReader(reader types.MasteryQuoteReader) {
 	e.quoteReader = reader
+}
+
+func (e *recordingEngine) SetMasteryAnswerReader(reader types.MasteryAnswerReader) {
+	e.answerReader = reader
 }
 
 // fakeMasteryCloser is the mastery service as far as a turn's closing goes.
@@ -162,6 +167,54 @@ func TestOpenMasteryTurnHandsTheEngineTheClosing(t *testing.T) {
 	require.NotNil(t, engine.turn)
 	require.Equal(t, mastery.StatusUnavailableNotice, engine.turn.Unavailable)
 	require.Nil(t, engine.closing, "a turn that read no route when it opened closes on none")
+}
+
+// fakeMasteryAnswerReader is the mastery service as far as the answers a
+// route holds back go: it records which session's were asked for.
+type fakeMasteryAnswerReader struct {
+	*fakeMasteryOpener
+	calls   int
+	session string
+}
+
+func (f *fakeMasteryAnswerReader) UnearnedAnswers(_ context.Context, _ uint64, sessionID string,
+) ([]string, error) {
+	f.calls++
+	f.session = sessionID
+	return []string{"18 cans"}, nil
+}
+
+// The engine is told how the turn reads the answers of the route it designs:
+// a turn that opens on no route may design one whose problem's answer the
+// learner has yet to earn, and the engine reads the turn's words against it
+// once the route is on the card. Every turn that can open a mastery turn is
+// told, on a path or not — the route may be designed from either.
+func TestOpenMasteryTurnHandsTheEngineTheAnswerReader(t *testing.T) {
+	reader := &fakeMasteryAnswerReader{fakeMasteryOpener: &fakeMasteryOpener{}}
+	svc := &agentService{masteryService: reader}
+	engine := &recordingEngine{}
+
+	svc.openMasteryTurn(tagTargetContext(), engine, tutorConfig(tools.ToolMasteryQuiz),
+		"session-1", "msg-1", nil, event.NewEventBus())
+
+	require.NotNil(t, engine.answerReader, "the turn can read the answers of a route it designs")
+	answers, err := engine.answerReader(tagTargetContext())
+	require.NoError(t, err)
+	require.Equal(t, []string{"18 cans"}, answers)
+	require.Equal(t, "session-1", reader.session, "read for the turn's own session")
+	require.Equal(t, 1, reader.calls)
+
+	// A turn whose route cannot be read is handed the notice instead, and can
+	// still design a route in the conversation.
+	reader = &fakeMasteryAnswerReader{fakeMasteryOpener: &fakeMasteryOpener{
+		err: errors.New("the store is down"),
+	}}
+	svc.masteryService = reader
+	engine = &recordingEngine{}
+	svc.openMasteryTurn(tagTargetContext(), engine, tutorConfig(tools.ToolMasteryQuiz),
+		"session-2", "msg-2", nil, event.NewEventBus())
+	require.NotNil(t, engine.turn)
+	require.NotNil(t, engine.answerReader)
 }
 
 // fakeMasteryLessonRecorder is the mastery service as far as a turn's lesson

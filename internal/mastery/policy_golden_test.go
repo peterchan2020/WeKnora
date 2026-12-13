@@ -31,7 +31,9 @@ func TestPolicyGolden(t *testing.T) {
 			now := c.Now
 
 			step := NextObjective(&progress, now, "")
-			requireJSONEqual(t, "next_step", c.NextStep, toComparableDocument(t, step.ToDict()))
+			// Compared on its own, the step is not under a next key the
+			// comparison reads this build's additions off.
+			requireJSONEqual(t, "next_step", c.NextStep, withoutMethod(toComparableDocument(t, step.ToDict())))
 
 			summary := MapSummary(&progress, now)
 			requireJSONEqual(t, "map_summary", c.MapSummary, toComparableDocument(t, summary))

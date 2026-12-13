@@ -118,6 +118,16 @@ type AgentEngine struct {
 	// masteryQuoteReader reads back, by id, the chunks a tutor's reply quotes
 	// that no tool of the turn returned; see SetMasteryQuoteReader.
 	masteryQuoteReader types.MasteryQuoteReader
+	// hiddenAnswers are the final answers of the route's problems the learner
+	// has yet to earn, and owed the same as this turn reads them (see
+	// answer_guard.go). holdAnswer is whether the round being written has its
+	// text held back until it is read for them, and answersRead whether a turn
+	// that could design a route has had its answers — or its none.
+	hiddenAnswers       []string
+	owed                []string
+	holdAnswer          bool
+	answersRead         bool
+	masteryAnswerReader types.MasteryAnswerReader
 }
 
 // maxSteerOverruns caps loop-end injects past MaxIterations. One extra round
@@ -188,6 +198,10 @@ func (e *AgentEngine) SetQuestionOrigin(origin *QuestionOriginInfo) {
 // learner's card before the model was asked anything; nil clears it.
 func (e *AgentEngine) SetMasteryTurn(turn *types.MasteryTurnOpening) {
 	e.masteryTurn = turn
+	e.hiddenAnswers, e.owed = nil, nil
+	if turn != nil {
+		e.hiddenAnswers = append([]string(nil), turn.HiddenAnswers...)
+	}
 }
 
 // SetMasteryClosing records how a turn on a mastery path closes: the reader of
@@ -792,6 +806,31 @@ type loopGuards struct {
 	quizRequested     bool
 	cardPosted        bool
 	quizDeliveryUrged bool
+	// quizHeld is whether a question the tutor posed this turn was put back
+	// for teaching: such a call selected nothing, and the tutor may end the
+	// turn on the explanation alone.
+	quizHeld bool
+	// nextAction is what the route's next step asks for, nextObjective the
+	// objective it names, and nextGate the gate that objective has to clear:
+	// as the turn opened on them, and as the latest of the turn's mastery
+	// results reported them. A step that asks for a question has a reply that
+	// poses none sent back (see questionDue).
+	nextAction    string
+	nextObjective string
+	nextGate      string
+	// cardAnnounced is whether a round of the turn told the learner a card
+	// was there and posted none.
+	cardAnnounced bool
+	// questionUrgedAgain is whether the turn was sent back a second time for
+	// the question its route asks for (see roundSentBack).
+	questionUrgedAgain bool
+	// answerUrged is whether a round was already sent back for stating an
+	// answer the learner has yet to earn (see answer_guard.go), and
+	// languageUrged for its language (see answer_language.go). sendBacks
+	// counts every round the turn sent back: see maxSendBacksPerTurn.
+	answerUrged   bool
+	languageUrged bool
+	sendBacks     int
 	// consecutiveSameContent counts plain rounds that repeated the previous
 	// plain round verbatim, an identical lack of content included.
 	consecutiveSameContent int
@@ -851,10 +890,17 @@ func (g *loopGuards) resetFailedToolCallStreak() {
 // model selected, and a card of its that reached the learner.
 func (g *loopGuards) noteMasteryDelivery(calls []types.ToolCall) {
 	for _, call := range calls {
-		// A call put back for teaching selected no question: the tutor owes
-		// no card and may end its turn with the explanation alone.
-		if agenttools.IsMasteryQuizTool(call.Name) && !agenttools.IsTeachFirstRefusal(call.Result) {
-			g.quizRequested = true
+		if agenttools.IsMasteryQuizTool(call.Name) {
+			// A call put back for teaching selected no question: the tutor owes
+			// no card and may end its turn with the explanation alone.
+			if agenttools.IsTeachFirstRefusal(call.Result) {
+				g.quizHeld = true
+			} else {
+				g.quizRequested = true
+			}
+		}
+		if action, objective, gate := agenttools.NextStepOf(call.Name, call.Result); action != "" {
+			g.nextAction, g.nextObjective, g.nextGate = action, objective, gate
 		}
 	}
 	if masteryCardPosted(calls) {
@@ -869,13 +915,58 @@ func (g *loopGuards) quizUndelivered() bool {
 	return g.quizRequested && !g.cardPosted
 }
 
+// questionDue reports whether the route asks the turn for a question it did
+// not pose, read with text, the reply that would end the turn. Two ways:
+// the next step is one that is worked by asking, and nothing holds a question
+// back; or the step is to teach an objective first and the reply has taught it
+// — teach, then ask — on a gate a question clears. A question put back for
+// teaching owes no card on a step that asks for one: the tutor was told by the
+// refusal. It is owed by the lesson that follows: a tutor that quizzed before
+// teaching, was refused, taught, and then ended its turn leaves the learner
+// reading "the check below" over no card. An objective that waits for a lesson
+// the reply does not give owes none either, and nor does a gate an assessed
+// explanation clears: that is asked for in the tutor's own words. turn is what
+// the turn opened on; nil on a conversation that is on no route, where nothing
+// asks.
+func (g *loopGuards) questionDue(turn *types.MasteryTurnOpening, text string) bool {
+	if turn == nil || g.cardPosted || g.nextObjective == "" {
+		return false
+	}
+	if mastery.AsksForQuestion(g.nextAction) && !g.waitingForLesson(turn) {
+		return !g.quizHeld
+	}
+	return g.taughtWaiting(turn, text)
+}
+
+// waitingForLesson reports whether the objective the route's next step names
+// is one a question waits for the tutor to teach first.
+func (g *loopGuards) waitingForLesson(turn *types.MasteryTurnOpening) bool {
+	return turn != nil && turn.TeachFirst[g.nextObjective] != ""
+}
+
+// taughtWaiting reports whether text is the lesson of an objective a question
+// waited for, on a gate a question clears: the objective is taught now, and
+// the question that follows the lesson is what the turn owes — whether the
+// step it was cut for was to teach it or to practise it.
+func (g *loopGuards) taughtWaiting(turn *types.MasteryTurnOpening, text string) bool {
+	return g.waitingForLesson(turn) && g.nextGate == "quantitative" && mastery.Teaches(text)
+}
+
 // questionOwed is the notice a finishing round is sent back with when the
 // turn leaves the learner without a question it led them to expect, or "" when
-// it leaves none. Two ways lead there, and both end in a learner reading an
+// it leaves none. Four ways lead there, and all end in a learner reading an
 // answer with nothing to answer on: the turn selected mastery_quiz and no card
-// reached them, or — having selected nothing — the reply asks its question in
-// prose (see mastery.PosesQuestionInProse). A card that was posted this turn
-// settles either.
+// reached them; or — having selected nothing — the reply asks its question in
+// prose (see mastery.PosesQuestionInProse); or it announces the card by how
+// one is introduced (see mastery.AnnouncesQuestionCard): "here is the
+// question:" over nothing; or the route itself asks for a question, and the
+// reply gives none whatever it calls it (see questionDue). A card that was
+// posted this turn settles all.
+//
+// The route's question comes first where it is owed. The two readings of a
+// reply that says a question is coming each let it finish without one — right
+// on a step that is worked by teaching, and wrong on one the route works by
+// asking, where the learner is left to ask for the card a second time.
 func (e *AgentEngine) questionOwed(response *types.ChatResponse, guards *loopGuards) string {
 	if guards.cardPosted {
 		return ""
@@ -883,11 +974,65 @@ func (e *AgentEngine) questionOwed(response *types.ChatResponse, guards *loopGua
 	if guards.quizUndelivered() {
 		return quizUndeliveredNotice
 	}
-	if e.masteryTurn != nil &&
-		mastery.PosesQuestionInProse(agenttools.StripThinkBlocks(response.Content)) {
+	text := agenttools.StripThinkBlocks(response.Content)
+	if guards.questionDue(e.masteryTurn, text) {
+		if mastery.AnnouncesQuestionCard(text) != mastery.NoCardAnnouncement {
+			guards.cardAnnounced = true
+		}
+		return questionDueNotice(guards.nextAction, guards.taughtWaiting(e.masteryTurn, text))
+	}
+	if e.masteryTurn != nil && mastery.PosesQuestionInProse(text) {
 		return proseQuestionNotice
 	}
+	if e.masteryTurn == nil && !e.masteryTutor() {
+		return ""
+	}
+	if mastery.AnnouncesQuestionCard(text) != mastery.NoCardAnnouncement {
+		guards.cardAnnounced = true
+		if e.masteryTurn == nil && mastery.AnnouncesRouteCard(text) {
+			return routeAnnouncedNotice
+		}
+		return cardAnnouncedNotice
+	}
 	return ""
+}
+
+// maxSendBacksPerTurn is how many rounds a turn may be sent back for what its
+// reply left the learner without: each reason is said once, and a turn is not
+// spent rewriting itself. The question a route asks for is said twice (see
+// roundSentBack): a turn that ends without it costs the learner a turn of
+// their own.
+const maxSendBacksPerTurn = 2
+
+// roundSentBack is the notice a finishing round is sent back with, and the
+// guard that says it was; "" and nil when the round may stand as the turn's
+// answer. What a reply owes the learner is read in the order of how much it
+// leaves them with: an answer they have yet to earn, then a question with no
+// card, then a reply in another language than theirs. Each is said once a turn
+// — except the question a route asks for, which is said once more, in the
+// notice that leaves one thing to do, when the reply sent back for it came
+// back without the call.
+func (e *AgentEngine) roundSentBack(response *types.ChatResponse, guards *loopGuards) (string, *bool) {
+	if !guards.answerUrged {
+		if notice := e.answerLeakNotice(response); notice != "" {
+			return notice, &guards.answerUrged
+		}
+	}
+	if !guards.quizDeliveryUrged {
+		if owed := e.questionOwed(response, guards); owed != "" {
+			return owed, &guards.quizDeliveryUrged
+		}
+	}
+	if guards.quizDeliveryUrged && !guards.questionUrgedAgain &&
+		e.questionOutstanding(guards, agenttools.StripThinkBlocks(response.Content)) {
+		return questionDueLastNotice(guards.nextAction), &guards.questionUrgedAgain
+	}
+	if !guards.languageUrged {
+		if notice := e.answerLanguageNotice(response); notice != "" {
+			return notice, &guards.languageUrged
+		}
+	}
+	return "", nil
 }
 
 // callsMasteryCard reports whether a reply asks for a mastery card.
@@ -922,6 +1067,13 @@ func (e *AgentEngine) publishProgress(
 ) {
 	progress := agenttools.StripThinkBlocks(response.Content)
 	if strings.TrimSpace(progress) == "" {
+		return
+	}
+	// What states an answer the learner has yet to earn is not shown at all:
+	// read here, it stays out of the progress and off the record of the step
+	// (see answer_guard.go).
+	if e.unearnedAnswer(progress) != "" {
+		step.Thought = ""
 		return
 	}
 	step.Progress = progress
@@ -979,6 +1131,11 @@ func (e *AgentEngine) finishStalledTurn(
 	answerID := ""
 	if response.AnswerStreamed && answer != "" {
 		answerID = response.AnswerEventID
+	}
+	// Text no stream carried is read for an answer the learner has yet to earn
+	// before it is handed over (see answer_guard.go).
+	if !response.AnswerStreamed {
+		answer = e.readableText(answer)
 	}
 	if strings.TrimSpace(answer) == "" {
 		answer = stalledAnswerFallback
@@ -1087,7 +1244,7 @@ func (e *AgentEngine) executeLoop(
 		}
 	}
 
-	guards := &loopGuards{}
+	guards := e.turnGuards()
 loop:
 	for e.withinIterationBudget(state.CurrentRound) || e.allowSteerOverrun {
 		e.allowSteerOverrun = false
@@ -1152,6 +1309,9 @@ loop:
 		var guidance []string
 		if guards.quizUndelivered() {
 			guidance = append(guidance, quizUndeliveredSynthesis)
+		}
+		if guards.cardAnnounced && !guards.quizUndelivered() {
+			guidance = append(guidance, cardAnnouncedSynthesis)
 		}
 		if err := e.handleMaxIterations(ctx, query, state, sessionID, messages, guidance...); err != nil {
 			return state, err
@@ -1381,6 +1541,7 @@ func (e *AgentEngine) runReActIteration(
 			if len(response.ToolCalls) > 0 {
 				e.failTruncatedToolCalls(ctx, response, &step, state.CurrentRound, sessionID)
 			}
+			e.withholdStepText(&step, response.Content)
 			state.RoundSteps = append(state.RoundSteps, step)
 			if e.collaborationOwnsFailure(ctx) {
 				return iterOutcomeBreak, fmt.Errorf("collaboration stopped after repeated output truncation")
@@ -1406,7 +1567,14 @@ func (e *AgentEngine) runReActIteration(
 		}
 		guards.sawPlainRound = true
 		guards.lastResponseContent = response.Content
-		if guards.consecutiveSameContent >= maxRepeatedResponseRounds {
+		// A turn that still owes the learner its question is not closed here: this
+		// path ends on the repeated words as they stand, and the learner would
+		// read an introduction over no card with nothing said of it. The round
+		// goes on to the answer's own closing, which says where the question is
+		// (see settleQuestionDue) — and nothing sends it back again, its turn
+		// having been spent.
+		if guards.consecutiveSameContent >= maxRepeatedResponseRounds &&
+			!e.questionOutstanding(guards, agenttools.StripThinkBlocks(response.Content)) {
 			logger.Warnf(
 				ctx,
 				"[Agent][Round-%d] Detected stuck loop: same content repeated %d times (finish=%s), stopping",
@@ -1438,6 +1606,10 @@ func (e *AgentEngine) runReActIteration(
 		ToolCalls:            make([]types.ToolCall, 0),
 		Timestamp:            time.Now(),
 	}
+	// The step is shown again when the conversation is reloaded: words that
+	// state an answer the learner has yet to earn are kept nowhere (see
+	// answer_guard.go).
+	e.withholdStepText(&step, response.Content)
 	state.PendingSteerMessages = nil
 	state.PendingBackground = nil
 
@@ -1456,6 +1628,7 @@ func (e *AgentEngine) runReActIteration(
 			round)
 		if step.Thought != "" || len(step.ToolCalls) > 0 || len(step.UserMessagesBefore) > 0 ||
 			len(step.BackgroundInjections) > 0 {
+			e.withholdStepText(&step, response.Content)
 			state.RoundSteps = append(state.RoundSteps, step)
 		}
 		return iterOutcomeBreak, nil
@@ -1505,12 +1678,14 @@ func (e *AgentEngine) runReActIteration(
 	// however the reply was shaped: posted with no text beside it, or beside
 	// tools that are not cards, the card is still what the turn was for.
 	analyzed, buttonsRan, cardAnswer := response, false, false
+	besideCard := false
 	if answersWithTerminalCards(response) || callsMasteryCard(response) {
 		if e.runRoundTools(ctx, state, response, &step, sessionID, assistantMessageID) {
 			return iterOutcomeBreak, nil
 		}
 		buttonsRan = true
 		guards.noteMasteryDelivery(step.ToolCalls)
+		e.noteDesignedRoute(ctx, step.ToolCalls)
 		if toolCallsSucceeded(step.ToolCalls) || masteryCardPosted(step.ToolCalls) {
 			answer := *response
 			answer.ToolCalls, answer.FinishReason = nil, "stop"
@@ -1522,6 +1697,9 @@ func (e *AgentEngine) runReActIteration(
 				e.publishProgress(ctx, state, response, &step, sessionID)
 				answer.Content, answer.AnswerStreamed, answer.AnswerEventID = "", false, ""
 				cardAnswer = true
+			} else {
+				// The words beside the card are the turn's answer.
+				besideCard = true
 			}
 			analyzed = &answer
 		}
@@ -1587,26 +1765,42 @@ func (e *AgentEngine) runReActIteration(
 			e.closeAnswerStream(ctx, sessionID, verdict.answerID, verdict.truncated)
 			return iterOutcomeBreak, nil
 		}
-		// The turn leaves the learner with a question to answer and no card to
-		// answer on: it selected a mastery_quiz that posted none, or it asked
-		// the question in the prose of its reply. A question is delivered by
-		// its card or not at all, so the round is sent back with that said
-		// plainly — once. A quiz the path cannot take is refused for good, and
-		// the tutor's account of why is then its answer. What it wrote stays
-		// on the record as progress, not as a final answer.
-		if owed := e.questionOwed(response, guards); owed != "" && !guards.quizDeliveryUrged &&
+		// The turn leaves the learner without what its reply led them to
+		// expect: a question with no card to answer on — it selected a
+		// mastery_quiz that posted none, asked the question in the prose of
+		// its reply, or only announced the card — or a reply in another
+		// language than theirs. The round is sent back with that said
+		// plainly, each for its reason once and twice at most in a turn. What
+		// it wrote stays on the record as progress, not as a final answer.
+		if owed, noted := e.roundSentBack(response, guards); owed != "" && guards.sendBacks < maxSendBacksPerTurn &&
 			len(response.ToolCalls) == 0 && !verdict.truncated &&
 			response.FinishReason != "content_filter" &&
 			e.withinIterationBudget(state.CurrentRound+1) {
-			guards.quizDeliveryUrged = true
-			logger.Warnf(ctx, "[Agent][Round-%d] a question was not put on a card; "+
-				"sending the round back", round)
+			*noted = true
+			guards.sendBacks++
+			if guards.taughtWaiting(e.masteryTurn, agenttools.StripThinkBlocks(response.Content)) {
+				// A lesson sent back for the question that follows it: that
+				// question is not put back for teaching (see letQuestionThrough),
+				// and the lesson is kept to stand over the answer that follows.
+				e.letQuestionThrough()
+				e.keepLesson(response.Content, len(state.RoundSteps))
+			}
+			logger.Warnf(ctx, "[Agent][Round-%d] the reply did not deliver what it led the "+
+				"learner to expect; sending the round back", round)
 			e.publishProgress(ctx, state, response, &step, sessionID)
 			state.RoundSteps = append(state.RoundSteps, step)
 			*messagesPtr = e.appendToolResults(*messagesPtr, step)
 			guards.pendingRuntimeNotice = owed
 			return iterOutcomeNext, nil
 		}
+		// The round stands as the turn's answer, whatever else is said on it.
+		// One that ended on its card, in another language than the learner's,
+		// is closed by the card instead: it cannot be sent back for a rewrite.
+		// It still states an answer the learner has yet to earn only when no
+		// round was sent back for that again: what says it is taken out before
+		// the answer reaches anyone (see answer_guard.go).
+		e.settleCardLanguage(ctx, &verdict, response, state, sessionID, besideCard, step.ToolCalls)
+		e.settleAnswerLeak(ctx, &verdict, response)
 		// Loop-end inject: a user message queued while this finishing round
 		// ran, or background work this run started that is still running,
 		// keeps the agent going instead of emitting a final answer.
@@ -1642,6 +1836,8 @@ func (e *AgentEngine) runReActIteration(
 						e.steerOverruns++
 						e.allowSteerOverrun = true
 					}
+					// The answer is the learner's to read before the turn goes on.
+					e.releaseHeldAnswer(ctx, &verdict, state, sessionID)
 					return iterOutcomeNext, nil
 				}
 			}
@@ -1697,12 +1893,20 @@ func (e *AgentEngine) runReActIteration(
 				e.deliverCollaborationEvents(messagesPtr, events, len(state.RoundSteps)+1, true)
 				verdict.step.IntermediateAnswer = true
 				state.RoundSteps = append(state.RoundSteps, verdict.step)
+				e.releaseHeldAnswer(ctx, &verdict, state, sessionID)
 				return iterOutcomeNext, nil
 			}
 		}
 		// Nothing continues the turn from here: its answer is the one the
-		// notices go on. An assessment that recorded nothing says so in front
-		// of whatever the tutor wrote about it.
+		// notices go on. A card the answer still says is there was not posted:
+		// the answer says what became of it. A line that says the question is
+		// not on a card yet is taken off an answer that posted one. A question
+		// the route asked for and the reply never posed is said to be nowhere
+		// yet. An assessment that recorded nothing says so in front of whatever
+		// the tutor wrote about it.
+		e.settleCardAnnouncement(ctx, &verdict, response, state, sessionID, cardAnswer || guards.cardPosted)
+		e.takeBackPendingLine(ctx, &verdict, response, state, sessionID, guards.cardPosted)
+		e.settleQuestionDue(ctx, &verdict, sessionID, guards)
 		e.settleAssessmentNotice(ctx, &verdict, sessionID, cardAnswer)
 		if e.holdCollaborationAnswer && response.FinishReason != "content_filter" {
 			_ = e.eventBus.Emit(
@@ -1713,6 +1917,7 @@ func (e *AgentEngine) runReActIteration(
 				},
 			)
 		}
+		e.releaseHeldAnswer(ctx, &verdict, state, sessionID)
 		state.FinalAnswer = verdict.finalAnswer
 		state.IsComplete = true
 		if buttonsRan && !cardAnswer {
@@ -1750,6 +1955,7 @@ func (e *AgentEngine) runReActIteration(
 			return iterOutcomeBreak, nil
 		}
 		guards.noteMasteryDelivery(step.ToolCalls)
+		e.noteDesignedRoute(ctx, step.ToolCalls)
 	}
 	toolCallCount = len(step.ToolCalls)
 

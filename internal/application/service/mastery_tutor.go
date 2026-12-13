@@ -217,35 +217,85 @@ func (s *masteryService) OpenTurn(ctx context.Context, tenantID uint64, sessionI
 	// asked something of a route's card is not teaching it: a route awaiting
 	// confirmation teaches nothing, and the one just started is read like any
 	// other.
-	opening.TeachFirst, opening.TeachOnly, err = s.openingFacts(ctx, tenantID, pathID, opening.Seed)
+	facts, err := s.openingFacts(ctx, tenantID, pathID, opening.Seed)
 	if err != nil {
 		return nil, err
 	}
+	opening.TeachFirst, opening.TeachOnly, opening.LearnerLanguage = facts.teachFirst, facts.teachOnly, facts.language
+	opening.NextAction, opening.NextObjective, opening.NextGate = facts.nextAction, facts.nextObjective, facts.nextGate
+	// What the route's problems come to that the learner has yet to work out
+	// themselves: the tutor's reply is read for it before it reaches them.
+	opening.HiddenAnswers = s.unearnedAnswers(ctx, tenantID, pathID)
 	return opening, nil
 }
 
-// openingFacts is what the turn's gate and its lesson are told by the route as
-// the turn opens: the objectives a question has to wait for the tutor to teach
-// (see mastery.TeachBeforeQuestion), and the objective the turn is only to
-// teach — the next one, when it asks for no question and the seed does not
-// have the tutor doing something else. Nothing of either on a route that
-// cannot be read, where a question refused would be a question refused blind.
+// UnearnedAnswers is the final answers of the problems the session's route
+// was cut from that the learner has yet to produce themselves (see
+// mastery.UnearnedAnswers): what a turn that designed a route in this very
+// conversation reads its reply against. None on a session on no path.
+func (s *masteryService) UnearnedAnswers(ctx context.Context, tenantID uint64, sessionID string,
+) ([]string, error) {
+	binding, err := s.paths.GetSessionBinding(ctx, tenantID, sessionID)
+	if err != nil || binding == nil {
+		return nil, err
+	}
+	return s.unearnedAnswers(ctx, tenantID, binding.PathID), nil
+}
+
+// unearnedAnswers is the answers of the path's problems the learner has yet
+// to produce themselves, none when the route cannot be read: a reply refused
+// on an answer nobody knows of would be refused blind.
+func (s *masteryService) unearnedAnswers(ctx context.Context, tenantID uint64, pathID string) []string {
+	var answers []string
+	if err := s.store(ctx, tenantID, pathID).Mutate(func(tx mastery.InteractionTx) error {
+		answers = mastery.UnearnedAnswers(tx)
+		return nil
+	}); err != nil {
+		logger.Warnf(ctx, "[Mastery] the route could not be read for the answers it holds back, path %s: %v",
+			pathID, err)
+		return nil
+	}
+	return answers
+}
+
+// routeFacts is what the turn's gate and its lesson are told by the route as
+// the turn opens.
+type routeFacts struct {
+	// teachFirst is the objectives a question has to wait for the tutor to
+	// teach, each with why (see mastery.TeachBeforeQuestion).
+	teachFirst map[string]string
+	// teachOnly is the objective the turn is only to teach: the next one, when
+	// it asks for no question and the seed does not have the tutor doing
+	// something else.
+	teachOnly string
+	// language is the language the learner writes in.
+	language string
+	// nextAction is what the route's next step asks for, nextObjective the
+	// objective it names, and nextGate the gate that objective has to clear.
+	nextAction, nextObjective, nextGate string
+}
+
+// openingFacts reads the route as the turn opens. Nothing of them on a route
+// that cannot be read, where a question refused would be a question refused
+// blind.
 func (s *masteryService) openingFacts(ctx context.Context, tenantID uint64, pathID, seed string,
-) (map[string]string, string, error) {
+) (*routeFacts, error) {
 	progress, err := s.LoadState(ctx, tenantID, pathID)
 	if err != nil {
 		logger.Warnf(ctx, "[Mastery] the route could not be read for what waits to be taught, path %s: %v",
 			pathID, err)
-		return nil, "", nil
+		return &routeFacts{}, nil
 	}
+	next := mastery.NextObjective(progress, s.now(), "")
 	teachOnly := ""
-	if seed == "" || seed == mastery.ConfirmSeed {
-		if next := mastery.NextObjective(progress, s.now(), ""); next.Action == "teach" &&
-			next.Requirement == mastery.RequirementFamiliar {
-			teachOnly = next.KnowledgePointID
-		}
+	if (seed == "" || seed == mastery.ConfirmSeed) && next.Action == "teach" &&
+		next.Requirement == mastery.RequirementFamiliar {
+		teachOnly = next.KnowledgePointID
 	}
-	return mastery.TeachBeforeQuestion(progress), teachOnly, nil
+	return &routeFacts{
+		teachFirst: mastery.TeachBeforeQuestion(progress), teachOnly: teachOnly, language: progress.LearnerLanguage,
+		nextAction: next.Action, nextObjective: next.KnowledgePointID, nextGate: next.Gate,
+	}, nil
 }
 
 // RecordLesson keeps that the objective was taught, when the turn reported a

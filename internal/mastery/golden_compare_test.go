@@ -43,13 +43,23 @@ func toComparableDocument(t *testing.T, value any) any {
 }
 
 // normalizeForCompare blanks fields that are random by design (error-record
-// ids are uuid4 on both sides) so the deterministic payload is what matters.
+// ids are uuid4 on both sides) so the deterministic payload is what matters,
+// and leaves out what this build adds on its own: upstream has neither, so a
+// comparison reads neither.
 func normalizeForCompare(value any) any {
 	switch typed := value.(type) {
 	case map[string]any:
 		out := make(map[string]any, len(typed))
 		for key, item := range typed {
 			out[key] = normalizeForCompare(item)
+		}
+		// The question each objective was asked last (LearningProgress.LastQuestion).
+		delete(out, "last_question")
+		// The way the objective of a next step is taught and checked (NextStep.Method).
+		for _, key := range []string{"next", "next_step"} {
+			if step, ok := out[key].(map[string]any); ok {
+				delete(step, "method")
+			}
 		}
 		if records, ok := out["error_records"].([]any); ok {
 			normalized := make([]any, len(records))
@@ -74,6 +84,16 @@ func normalizeForCompare(value any) any {
 	default:
 		return value
 	}
+}
+
+// withoutMethod is a next step compared on its own, as upstream recorded it:
+// without this build's way of teaching and checking the objective.
+func withoutMethod(value any) any {
+	step, _ := value.(map[string]any)
+	if step != nil {
+		delete(step, "method")
+	}
+	return value
 }
 
 // requireJSONEqual asserts two documents are equal under the replay

@@ -56,6 +56,17 @@ func (e *AgentEngine) quizTeachRefusal(name string, args map[string]any) *types.
 	}
 }
 
+// letQuestionThrough has the gate hold no question back for the rest of the
+// turn. The objective was taught in it: a lesson sent back for the question
+// that follows it stays on the record, as the tutor's progress, and a gate
+// that then put that question back — it exists for a question asked over no
+// explanation — would only cost the tutor a round to be told what it knows.
+func (e *AgentEngine) letQuestionThrough() {
+	e.progress.mu.Lock()
+	defer e.progress.mu.Unlock()
+	e.progress.quizTeachRefused = true
+}
+
 // replyTeaches reports whether the reply a round executes will reach the
 // learner with an explanation standing as its answer: its text is teaching,
 // and every tool it calls is a card, so the turn ends on that text with the

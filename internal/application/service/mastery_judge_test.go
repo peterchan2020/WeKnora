@@ -699,6 +699,34 @@ func TestMasteryOpenTurnGradesTheCardAnswer(t *testing.T) {
 	require.Equal(t, grade["result"], replayed["result"])
 }
 
+// What the route asks for as the turn opens is handed to the engine with the
+// rest of the opening: a right answer on the card leaves its objective below
+// the gate, and the step asks for the question that follows; a question
+// already posed asks for that one's answer.
+func TestMasteryOpenTurnSaysWhatTheRouteAsksForNext(t *testing.T) {
+	f := newJudgeFixture(t)
+	f.bind("s1")
+	f.pose(&mastery.PendingQuestion{
+		QuestionID: "q-sum", KnowledgePointID: "kp_mem", ModuleID: "m1",
+		Prompt: "What is 2 + 2?", QuestionType: "short", ExpectedAnswer: "4",
+		Explanation: "Two and two make four.",
+	})
+	opening, err := f.service.OpenTurn(f.ctx, 7, "s1", "turn-1",
+		&types.MasteryCardAnswer{QuestionID: "q-sum", Text: "4"}, nil, types.MasteryModels{}, nil)
+	require.NoError(t, err)
+	require.Equal(t, "practice", opening.NextAction)
+	require.Equal(t, "kp_mem", opening.NextObjective)
+	require.Empty(t, opening.TeachFirst["kp_mem"], "an objective answered right waits for no teaching")
+
+	waiting := newJudgeFixture(t)
+	waiting.bind("s1")
+	waiting.pose(masteryCarry)
+	opening, err = waiting.service.OpenTurn(waiting.ctx, 7, "s1", "turn-1", nil, nil, types.MasteryModels{}, nil)
+	require.NoError(t, err)
+	require.Equal(t, "answer_pending", opening.NextAction)
+	require.Equal(t, "kp_mem", opening.NextObjective)
+}
+
 // storedInteraction is the path's question as it is kept.
 func storedInteraction(t *testing.T, f *judgeFixture, questionID string) *mastery.Interaction {
 	t.Helper()

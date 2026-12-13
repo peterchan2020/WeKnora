@@ -140,6 +140,79 @@ const proseQuestionNotice = "<runtime_event>\n" +
 	"asks only to be taught, take the question out and finish your reply without " +
 	"it.\"}\n</runtime_event>"
 
+// A reply that tells the learner a question is on its card, and posted none,
+// leaves them as a reply that selected the card and lost it does: reading
+// an introduction over nothing. The round never selected mastery_quiz, so it
+// is sent back with this said — once, like the others.
+const cardAnnouncedNotice = "<runtime_event>\n" +
+	"{\"source\":\"runtime\",\"type\":\"card_announced\",\"message\":\"Your reply " +
+	"ends by telling the learner a question is here or on its way — a lead-in " +
+	"such as “here is the question”, “one more:”, “the card below” — but this " +
+	"turn posted no question card: nothing appears under your words. Either " +
+	"call mastery_quiz now with the question you announced, in this same " +
+	"reply, or finish the reply without it: no sentence may say a question or " +
+	"card is coming, is below, or is to be answered on. Writing that a card " +
+	"is there is not how one is sent.\"}\n</runtime_event>"
+
+// A reply that tells the learner a route's card is there, on a conversation
+// that has no route, said the same with the call that makes one.
+const routeAnnouncedNotice = "<runtime_event>\n" +
+	"{\"source\":\"runtime\",\"type\":\"card_announced\",\"message\":\"Your reply " +
+	"tells the learner a route card is here or on its way, but this " +
+	"conversation has no route and this turn posted no card: nothing appears " +
+	"under your words. Either call mastery_design_path now with the learner's " +
+	"goal in this same reply, or finish without saying a route or card is " +
+	"coming.\"}\n</runtime_event>"
+
+// A route whose next step asks for a question has a turn that ends without
+// one read as owing it, whatever the reply calls the question: the model
+// designs it in the reasoning, writes the line that would have introduced it — "a
+// new situation: Ama's oranges", in one wording after another — and stops.
+// The round is sent back with this said, once like the others. A step that is
+// taught first is said the same way once the reply has taught it: the lesson
+// is given, and the question that follows it is what the turn still owes.
+func questionDueNotice(action string, taught bool) string {
+	step := "The route's next step is `" + action + "`, which is worked by asking, and this turn posted no question " +
+		"card: the learner has nothing to answer. "
+	if taught {
+		step = "The route's next step is `" + action + "`, and your reply has taught that objective; the question " +
+			"that follows the lesson is what the turn owes, and it posted no question card: the learner has " +
+			"nothing to answer. "
+	}
+	return "<runtime_event>\n" +
+		"{\"source\":\"runtime\",\"type\":\"question_due\",\"message\":\"" + step +
+		"A question reaches the learner only through mastery_quiz. Call mastery_quiz now, in this same reply, " +
+		"with a question on the objective `next` names, as `next.method` says to ask it, and let the words " +
+		"before the call introduce it. If what the learner wrote asks for something else — a question of their " +
+		"own, an explanation, a pause — answer that instead, and end the reply without a question and without " +
+		"saying one is coming.\"}\n</runtime_event>"
+}
+
+// questionDueLastNotice rides the round after that: the reply came back
+// introducing the question another way, with no call again. The run after the
+// fix showed it on 35% of its dialogues — "one more question, with a fresh
+// situation — put your calculation in the card", over no card — and each time
+// the learner had to ask for the card before it was posted. A turn is sent
+// back twice at most (see maxSendBacksPerTurn), and this is its last round:
+// one thing is left to do, and the notice says only that.
+func questionDueLastNotice(action string) string {
+	return "<runtime_event>\n" +
+		"{\"source\":\"runtime\",\"type\":\"question_due\",\"message\":\"The route's next step is `" + action + "`, and the learner still has " +
+		"no question card: this is the last round of the turn. Do not write another introduction to a question. " +
+		"Call mastery_quiz now, on the objective `next` names, with its question, options and expected_answer, " +
+		"as `next.method` says to ask it. Before the call write one line that introduces the card, or nothing; " +
+		"without the call the learner is told the question is not on its way.\"}\n</runtime_event>"
+}
+
+// cardAnnouncedSynthesis rides the final synthesis of a turn that ran out of
+// rounds right after announcing a card it did not post.
+const cardAnnouncedSynthesis = "<runtime_event>\n" +
+	"{\"source\":\"runtime\",\"type\":\"card_announced\",\"message\":\"The last " +
+	"reply told the learner a question card was there or on its way, and none " +
+	"was posted. Do not say a card was delivered and do not introduce one: " +
+	"if a question was owed, tell the learner plainly that it could not be " +
+	"put on their card and that they can ask again.\"}\n</runtime_event>"
+
 func toolExecutionTimeout(toolName string, arguments ...string) time.Duration {
 	if toolName == "local_browser" && len(arguments) > 0 {
 		var input struct {

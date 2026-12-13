@@ -137,8 +137,19 @@ type turnProgress struct {
 	assessmentSelection int
 	assessmentNotice    string
 	// quizTeachRefused is whether the turn already put a mastery_quiz call
-	// back for teaching. See teach_gate.go.
+	// back for teaching — or has nothing left to put back: a lesson it sent
+	// back for the question that follows it taught the objective. See
+	// teach_gate.go.
 	quizTeachRefused bool
+	// quizLanguageRefused is whether the turn already put a mastery_quiz call
+	// back for its language. See answer_language.go.
+	quizLanguageRefused bool
+	// keptLesson is the lesson a round was sent back for the question that
+	// follows it, kept to stand over the answer that replaces it, and keptStep
+	// where that round sits among the turn's steps (-1 for none). See
+	// kept_lesson.go.
+	keptLesson string
+	keptStep   int
 	// round is the round executing tools, nil between rounds.
 	round *roundProgress
 }

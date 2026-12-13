@@ -78,6 +78,12 @@ type AgentEngine interface {
 	// in what the turn's tools gave. Must be called before Execute.
 	SetMasteryQuoteReader(reader types.MasteryQuoteReader)
 
+	// SetMasteryAnswerReader records how a turn reads the answers of the route
+	// it designs (see types.MasteryAnswerReader): asked once the route is on
+	// the learner's card, so the turn's text is read for them from then on.
+	// nil clears it. Must be called before Execute.
+	SetMasteryAnswerReader(reader types.MasteryAnswerReader)
+
 	// Resume continues a suspended run from its saved snapshot, delivering
 	// the answered prompt to the call it was blocked on. Use instead of
 	// Execute; EnableSuspension still applies.

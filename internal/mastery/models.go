@@ -225,6 +225,13 @@ type KnowledgePoint struct {
 	// as its route classified it (see Requirement). Empty on an outline
 	// designed before requirements existed, which asks for mastery.
 	MasteryRequirement Requirement `json:"mastery_requirement,omitempty"`
+	// Evidence is what the learner's own attempt showed of this objective as
+	// the route was designed: EvidenceFlawed, EvidenceUnshown or
+	// EvidenceCorrect. Empty on a route designed with no attempt to read.
+	Evidence string `json:"evidence,omitempty"`
+	// LearnerError is what the learner got wrong on the objective, as the
+	// design read their attempt. Empty unless Evidence is EvidenceFlawed.
+	LearnerError string `json:"learner_error,omitempty"`
 }
 
 // LearningModule groups knowledge points into one teaching block.
@@ -963,10 +970,34 @@ type LearningProgress struct {
 	// whose prerequisites are not all mastered is not next — the first of them
 	// is, saying what it unblocks. Off on a path the order alone orders, where
 	// it would read the same and change nothing.
-	PrerequisiteGating bool    `json:"prerequisite_gating,omitempty"`
-	Version            int     `json:"version"`
-	CreatedAt          float64 `json:"created_at"`
-	UpdatedAt          float64 `json:"updated_at"`
+	PrerequisiteGating bool `json:"prerequisite_gating,omitempty"`
+	// LearnerLanguage is the language the learner writes in, "zh" or "en", read
+	// off their goal when the route was designed: the tutor replies and poses
+	// its questions in it, whatever language the interface and the material
+	// are in. Empty when there was too little writing to tell.
+	LearnerLanguage string `json:"learner_language,omitempty"`
+	// WorkedAnswers are the final answers of the problems the route was cut
+	// from, as the design read them. The tutor holds each back until the
+	// learner has produced it themselves: see AnswerEarned.
+	WorkedAnswers []string `json:"worked_answers,omitempty"`
+	// LearnerAttempt is how the learner's own solution to the problem stood as
+	// the route was designed: "correct", "wrong" or "unclear". Empty when the
+	// learner brought no solution to work from.
+	LearnerAttempt string `json:"learner_attempt,omitempty"`
+	// Opening is the learner's own words the route was cut from — the problem
+	// and their attempt at it — as they wrote them. The path's goal is the
+	// tutor's summary of what they asked for. Empty for any other goal.
+	Opening string `json:"learner_opening,omitempty"`
+	// AnswerEarned is whether the learner has produced the worked answer
+	// themselves — given the solution, or answered a question keyed to it
+	// right — so the tutor may state it.
+	AnswerEarned bool `json:"answer_earned,omitempty"`
+	// LastQuestion is, by objective id, the question that objective was asked
+	// last. One asked again has to be a new situation (see SameQuestion).
+	LastQuestion map[string]string `json:"last_question,omitempty"`
+	Version      int               `json:"version"`
+	CreatedAt    float64           `json:"created_at"`
+	UpdatedAt    float64           `json:"updated_at"`
 }
 
 // NewLearningProgress builds an aggregate with the upstream defaults; now

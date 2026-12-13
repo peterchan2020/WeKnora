@@ -63,6 +63,13 @@ func (s *agentService) openMasteryTurn(ctx context.Context, engine interfaces.Ag
 			},
 		})
 	}
+	// A route designed in this turn was not there to be read as the turn
+	// opened: its answers are read once it is on the learner's card — on a
+	// turn that opened on a path, on one that opened on none, and on one whose
+	// path could not be read, which may still design a route over it.
+	engine.SetMasteryAnswerReader(func(ctx context.Context) ([]string, error) {
+		return s.masteryService.UnearnedAnswers(ctx, tenantID, sessionID)
+	})
 	// The tutor's own model judges what the stored key cannot settle, and
 	// designs a route — unless the agent chose another for either.
 	opening, err := s.masteryService.OpenTurn(ctx, tenantID, sessionID, messageID,

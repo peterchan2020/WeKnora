@@ -50,7 +50,9 @@ const masteryStatusDescription = "Read the learner's mastery path: the next obje
 	"snapshot when supplied; otherwise call this FIRST. Refresh after changing the path or its " +
 	"progress when updated state is needed. Never guess the next objective or reuse an earlier " +
 	"turn's snapshot. The automatic working brief omits unrelated outline details; call this " +
-	"tool for the full map before selecting another lesson."
+	"tool for the full map before selecting another lesson. The next objective comes with how " +
+	"the engine would have it taught and checked: follow its `method` (`teach`, `ask`), and " +
+	"start the lesson where `evidence` says the learner's own attempt went wrong."
 
 const masteryQuizDescription = "Pose a practice question for any objective type: MEMORY, PROCEDURE, " +
 	"CONCEPT, or DESIGN. This one call registers the expected answer with the engine for exact or " +
@@ -62,6 +64,11 @@ const masteryQuizDescription = "Pose a practice question for any objective type:
 	"Not on an objective whose `requirement` is `familiar` or `none`: no question is asked on those " +
 	"— teach the first and go on — and never in the prose of a reply, which shows the learner a " +
 	"stem with nothing to answer on. " +
+	"A question asked again on one objective comes in a new situation — other numbers or another " +
+	"case that still asks for that step: the stem asked last on it is refused. Where the learner's " +
+	"own attempt took a wrong way on the step, one of the wrong options is theirs. The final " +
+	"answer of the learner's own problem is theirs to work out: not in a stem, an option or an " +
+	"explanation before they have it. " +
 	"The answer arrives as the next message: sent from the " +
 	"card, the engine grades it as that turn begins; written as an ordinary message, you grade " +
 	"it with mastery_grade. CONCEPT / DESIGN cards are practice only: their qualitative gate " +

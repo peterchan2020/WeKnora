@@ -529,6 +529,18 @@ type MasteryTurnOpening struct {
 	// the turn's own lesson does — the reply is reported as it ends (see
 	// MasteryLesson). Empty when the next objective is examined.
 	TeachOnly string
+	// NextAction is the action the route's next step asks for as the turn
+	// opens, on the route as its own card's rulings left it (see
+	// mastery.NextObjective): "teach", "practice", "probe", "assess", "review",
+	// "answer_pending" or "complete", NextObjective the objective that step
+	// names, and NextGate the gate that objective has to clear — "quantitative"
+	// is asked by a question card, "qualitative" by an assessed explanation. A
+	// step that asks for a question has the turn's reply read for the card it
+	// owes (see mastery.AsksForQuestion). All empty when the route could not be
+	// read — a question urged then would be urged blind.
+	NextAction    string
+	NextObjective string
+	NextGate      string
 	// Steps are those rulings as tool results, published when the turn starts
 	// and kept with it. The model never issued them.
 	Steps AgentSteps
@@ -537,6 +549,10 @@ type MasteryTurnOpening struct {
 	// on, for this turn alone. Nothing of it is kept — the next turn reads
 	// the path again.
 	Unavailable string
+	// LearnerLanguage is the language the learner writes in, "zh" or "en", as
+	// the route recorded it off their goal: the tutor replies and poses its
+	// questions in it. Empty when there was too little writing to tell.
+	LearnerLanguage string
 	// Complete says every objective of the route was mastered as the turn
 	// opened: the route was whole. What the turn leaves the route is read
 	// against this, once the tutor is done (see MasteryService.CloseTurn).
@@ -547,6 +563,14 @@ type MasteryTurnOpening struct {
 	// design the tutor calls for in it is put back (see
 	// mastery.DesignUnaskedRefusal).
 	FromCard bool
+	// HiddenAnswers are the final answers of the problems the route was cut
+	// from that the learner has yet to produce themselves. The engine reads
+	// every text of the turn for them before it reaches the learner — the
+	// tutor teaches up to the step before the last, and the result is the
+	// learner's to find (see MasteryAnswerReader for the turn that designs the
+	// route itself). Empty when the learner has them, or the route was cut
+	// from no problem.
+	HiddenAnswers []string
 }
 
 // MasteryClosing reads the status of the route a turn is on as the turn
@@ -556,6 +580,13 @@ type MasteryTurnOpening struct {
 // route was mastered as the turn opened. An error never sinks the turn — the
 // tutor's answer stands — so it is logged and nothing is published.
 type MasteryClosing func(ctx context.Context, openedWhole bool) (*AgentStep, error)
+
+// MasteryAnswerReader reads the answers of the route's problems the learner
+// has yet to produce themselves (see MasteryTurnOpening.HiddenAnswers). A turn
+// that designs a route asks it once the route is on the learner's card: its
+// opening was read before there was a route to read. An error leaves the turn
+// reading its replies for the answers it opened with, and none other.
+type MasteryAnswerReader func(ctx context.Context) ([]string, error)
 
 // MasteryLesson is told, as a turn on a mastery path ends, whether its reply
 // was a lesson: taught is whether the answer the learner got explains enough

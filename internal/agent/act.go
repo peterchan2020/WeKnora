@@ -581,6 +581,19 @@ func (e *AgentEngine) runToolCallAnswered(
 		}
 	}
 
+	// A question written in another language than the learner's is put back
+	// rather than posed (see answer_language.go).
+	if refusal := e.quizLanguageRefusal(tc.Function.Name, args); refusal != nil {
+		logger.Infof(ctx, "%s Held back: the question is not written in the learner's language", toolTag)
+		return types.ToolCall{
+			ID:               tc.ID,
+			Name:             tc.Function.Name,
+			Args:             args,
+			ProviderMetadata: tc.ProviderMetadata,
+			Result:           refusal,
+		}
+	}
+
 	// Keep the provider-visible proxy call intact; resolve a separate target
 	// identity for live events, persisted presentation and tracing.
 	var target *types.ToolCallTarget

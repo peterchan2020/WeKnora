@@ -58,10 +58,11 @@ const (
 	OutlineMaxTotalRunes   = 24000
 	// outlineTitleRunes, outlineNameRunes, outlineGoalRunes and
 	// OutlineDescriptionRunes bound the texts a page, a learner or a model
-	// wrote.
+	// wrote. A goal is long when it carries a problem and the learner's
+	// solution to it: the solution is where the route starts from.
 	outlineTitleRunes       = 200
 	outlineNameRunes        = 120
-	outlineGoalRunes        = 2000
+	outlineGoalRunes        = 4000
 	OutlineDescriptionRunes = 500
 	// outlineRevisionRunes and outlineRouteRunes bound what a revision is
 	// told: the learner's request, and the route it changes.
@@ -124,10 +125,15 @@ type OutlineExchange struct {
 // OutlineRequest is a design to run: what to design, from what, and how to
 // reach the model.
 type OutlineRequest struct {
-	Name      string
-	Goal      string
-	Language  string
-	Materials OutlineMaterials
+	Name     string
+	Goal     string
+	Language string
+	// LearnerMessage is what the learner wrote when they asked for the route,
+	// when that carries a problem and their own attempt at it: a route is then
+	// analysed from the attempt itself, and Goal is the tutor's summary of what
+	// they asked for. Empty otherwise, and the goal is all the design reads.
+	LearnerMessage string
+	Materials      OutlineMaterials
 	// Revision is a change the learner asked for on a route they were shown,
 	// with that route as they saw it. Empty on a first design. This is this
 	// repository's own: upstream designs a topic once.
@@ -181,6 +187,22 @@ type DesignedOutline struct {
 	// designed from a skeleton.
 	Learning *LearningPlan
 	Pages    map[string]*LearningPage
+	// Analysis is what the design read of the problem and of the learner's
+	// attempt before it laid out the route; nil for a route laid out from its
+	// material alone.
+	Analysis *OutlineAnalysis
+	// Opening is the learner's own words the route was cut from — the problem
+	// and their attempt — when they brought one; empty for any other goal.
+	Opening string
+}
+
+// openingOf is the part of the request that carries the learner's own attempt,
+// if any: their message when it holds one, else the goal.
+func openingOf(request OutlineRequest) string {
+	if CarriesAttempt(request.LearnerMessage) {
+		return request.LearnerMessage
+	}
+	return request.Goal
 }
 
 // DesignOutline has the model design a route and keeps only one that
@@ -189,7 +211,28 @@ type DesignedOutline struct {
 // modules discarded, is kept and reports them. When the themes cannot be made
 // into a valid route at all, the route is designed once more from the goal and
 // the excerpts alone. pathID is the path the modules' ids are made from.
+//
+// A problem small enough to be analysed is designed from what the model read
+// of it and of the learner's attempt (see knowledge_analysis.go); when that
+// comes to no route, it is laid out from its material like any other.
 func DesignOutline(ctx context.Context, pathID string, request OutlineRequest) (*DesignedOutline, error) {
+	design, err := designRoute(ctx, pathID, request)
+	if design != nil && request.LearnerMessage == openingOf(request) {
+		design.Opening = request.LearnerMessage
+	}
+	return design, err
+}
+
+func designRoute(ctx context.Context, pathID string, request OutlineRequest) (*DesignedOutline, error) {
+	if analysisApplies(request) {
+		design, err := analyzeOutline(ctx, pathID, request)
+		if err == nil {
+			return design, nil
+		}
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+	}
 	design, err := designOutline(ctx, pathID, request, true)
 	if err != nil && len(request.Materials.Themes) > 0 && outlineFault(err) {
 		// The skeleton could not be annotated into a route. What the base
@@ -332,15 +375,7 @@ func readOutline(pathID string, themes []OutlineTheme, materials OutlineMaterial
 	if discarded == nil {
 		discarded = []DiscardedModule{}
 	}
-	design := &DesignedOutline{
-		Modules: modules, Discarded: discarded, Unavailable: materials.Unavailable,
-	}
-	if coverage := OutlineCoverageReport(boundedSources(materials), rawModules); coverage.Documents > 0 {
-		design.Coverage = &coverage
-	}
-	if description, isText := data["description"].(string); isText {
-		design.Description = clampRunes(PyStrip(description), OutlineDescriptionRunes)
-	}
+	design := assembled(modules, discarded, materials, rawModules, asString(data["description"]))
 	placed := placedThemes(rawModules)
 	for _, theme := range themes {
 		if placed[outlineKey(theme.Landmark)] {

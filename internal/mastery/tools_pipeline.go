@@ -246,6 +246,15 @@ func QuizTool(store SemanticStore, args ToolArgs, source ToolSource) (*ToolOutco
 			if !kp.IsExamined() {
 				return &InteractionError{Message: UnexaminedRefusal(kp)}
 			}
+			// A step asked again is asked in a new situation: the same words
+			// with the same numbers ask whether they remember the last answer.
+			// Showing again the card the path holds open poses nothing, and is
+			// no new question.
+			if !showingOpen(tx.ActiveInteraction(), sessionID) {
+				if asked := tx.Progress().LastQuestion[kpID]; SameQuestion(asked, question) {
+					return &InteractionError{Message: RepeatedQuestionRefusal(kp, asked)}
+				}
+			}
 			pending.ModuleID = moduleID
 			return nil
 		}); err != nil {
@@ -264,7 +273,17 @@ func QuizTool(store SemanticStore, args ToolArgs, source ToolSource) (*ToolOutco
 			PendingAction: action, ReplaceQuestionID: argText(args, "replace_question_id"),
 			ResumeQuestionID: resumeID, SessionID: sessionID, TurnID: turnID,
 		})
-		return err
+		if err != nil || !created {
+			return err
+		}
+		// The question now asked is the one this objective was asked last.
+		progress := tx.Progress()
+		if progress.LastQuestion == nil {
+			progress.LastQuestion = map[string]string{}
+		}
+		progress.LastQuestion[interaction.Question.KnowledgePointID] = interaction.Question.Prompt
+		tx.Touch()
+		return nil
 	}); err != nil {
 		if outcome, refused := lifecycleFailure(err); refused {
 			return outcome, nil
@@ -312,11 +331,18 @@ func QuizTool(store SemanticStore, args ToolArgs, source ToolSource) (*ToolOutco
 
 func anyArgSet(args ToolArgs, keys []string) bool {
 	for _, key := range keys {
-		if argIsSet(args, key) {
+		if args[key] != nil {
 			return true
 		}
 	}
 	return false
+}
+
+// showingOpen reports whether a mastery_quiz call that retains its pending
+// action would only show again the question the path holds open — one this
+// conversation posed — as RegisterQuestion hands that one back.
+func showingOpen(active *Interaction, sessionID string) bool {
+	return active != nil && !(sessionID != "" && active.SessionID != "" && active.SessionID != sessionID)
 }
 
 func pendingOptions(options []OptionPair) []*PendingOption {

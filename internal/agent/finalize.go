@@ -65,6 +65,9 @@ func (e *AgentEngine) streamFinalAnswerToEventBus(
 	providerDone := false
 	terminalContent := ""
 	splitter := agenttools.NewThinkStreamSplitter()
+	// An answer that may state one the learner has yet to earn is not streamed:
+	// it is read first, and reaches them whole or not at all (answer_guard.go).
+	held := e.holdsAnswer()
 
 	var llmResult *streamLLMResult
 	var err error
@@ -117,7 +120,7 @@ func (e *AgentEngine) streamFinalAnswerToEventBus(
 					terminalContent += answerContent
 					return
 				}
-				if answerContent != "" {
+				if answerContent != "" && !held {
 					logger.Debugf(ctx, "[Agent][FinalAnswer] Emitting answer chunk: %d chars", len(answerContent))
 					_ = e.eventBus.Emit(ctx, event.Event{
 						ID:        answerID,
@@ -185,6 +188,12 @@ func (e *AgentEngine) streamFinalAnswerToEventBus(
 	}
 	_, tail := splitter.Flush()
 	truncated := isLengthFinishReason(llmResult.FinishReason)
+	if held {
+		// Nothing of it was streamed: the answer is emitted once, as it may
+		// be read — without the sentences that state an answer the learner
+		// has yet to earn (see answer_guard.go).
+		fullAnswer, terminalContent, tail = e.readableText(fullAnswer), "", ""
+	}
 	_ = e.eventBus.Emit(ctx, event.Event{
 		ID: answerID, Type: event.EventAgentFinalAnswer, SessionID: sessionID,
 		Data: event.AgentFinalAnswerData{Content: terminalContent + tail, Done: true, Truncated: truncated},

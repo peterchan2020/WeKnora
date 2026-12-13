@@ -207,6 +207,10 @@ type MasteryService interface {
 	// that is examined, one already recorded, or a turn that taught nothing;
 	// kpID empty records nothing.
 	RecordLesson(ctx context.Context, tenantID uint64, kpID, sessionID, turnID string, taught bool) error
+	// UnearnedAnswers is the final answers of the problems the session's route
+	// was cut from that the learner has yet to produce themselves (see
+	// types.MasteryAnswerReader). None on a session on no path.
+	UnearnedAnswers(ctx context.Context, tenantID uint64, sessionID string) ([]string, error)
 	// HoldTurnPath takes the turn's lease on the path its session is bound to,
 	// for as long as the turn runs: a second conversation's turn on the same
 	// path is refused with an error wrapping the service's ErrMasteryPathBusy

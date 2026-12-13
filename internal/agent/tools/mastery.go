@@ -83,6 +83,24 @@ func MasteryToolData(toolName string, metadata map[string]any) map[string]any {
 	return data
 }
 
+// NextStepOf is the route's next step as a mastery tool's result reports it:
+// the action it asks for, the objective it names, and the gate that objective
+// has to clear, from the "next" of the payload the tool carries under its own
+// name — the grade, the assessment and the status all end on what the route
+// wants done next. "", "", "" from a result that says nothing of it: a failed
+// call, or a tool that rules on nothing.
+func NextStepOf(toolName string, result *types.ToolResult) (string, string, string) {
+	if result == nil || !result.Success {
+		return "", "", ""
+	}
+	payload, _ := result.Data[toolName].(map[string]any)
+	next, _ := payload["next"].(map[string]any)
+	action, _ := next["action"].(string)
+	objective, _ := next["knowledge_point_id"].(string)
+	gate, _ := next["gate"].(string)
+	return action, objective, gate
+}
+
 // rawCallArgsKey is where the engine keeps a provider's arguments that could
 // not be parsed (cut off mid-emission, malformed JSON): the raw text itself,
 // since nothing in it can be trusted to be well-formed.

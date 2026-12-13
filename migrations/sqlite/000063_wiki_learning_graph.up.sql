@@ -8,7 +8,7 @@
 -- confirmed it. A build replaces the relations a model wrote and leaves a
 -- person's alone.
 --
--- PostgreSQL twin: versioned/000145_wiki_learning_graph.
+-- PostgreSQL twin: versioned/000148_wiki_learning_graph.
 
 CREATE TABLE IF NOT EXISTS wiki_page_relations (
     id VARCHAR(36) PRIMARY KEY,

@@ -305,6 +305,78 @@ func TestMasteryServiceDesignPathLeavesAStudiedPathAlone(t *testing.T) {
 	require.Len(t, kept.Modules, 3)
 }
 
+// analysedRoute is a reply to a design of a problem the learner tried: the
+// answer the model worked out, what it read of the attempt, and objectives cut
+// from its own solution.
+const analysedRoute = `{"worked_answer":"540 eggs","learner_attempt":"wrong",
+ "misconception":"Added the hens that left, where they were to be taken away.",
+ "description":"From counting what changed to the eggs of a day.",
+ "modules":[
+  {"name":"Count what left","objective":"Take the hens that left from the flock",
+   "materials":["hens-problem.md"],
+   "knowledge_points":[{"name":"Subtract the hens that left, not add them","type":"procedure",
+    "evidence":"flawed","error":"added them"}]},
+  {"name":"Count the eggs","objective":"Multiply the flock by the eggs of each hen",
+   "materials":["hens-problem.md"],
+   "knowledge_points":[{"name":"Multiply the flock by the eggs of each hen","type":"procedure","evidence":"unshown"}]}]}`
+
+// A route cut from a problem is cut from the learner's own words. The tutor's
+// goal is its summary of them, and can keep no trace of the attempt; so the
+// design is shown what the learner wrote, and the path keeps it — a route
+// designed again from a card's button brings no message of its own.
+func TestMasteryServiceDesignPathIsCutFromTheLearnersOwnWords(t *testing.T) {
+	f := newBuildFixture(t)
+	ctx := englishContext()
+	f.model.replies = []string{analysedRoute}
+	const ownWords = "I tried this problem on my own and got 588 eggs. Here is my work: 10 - 2 = 8, " +
+		"8 + 7 = 15, 15 × 36 = 540."
+	problem := &types.MasteryMaterials{Attachments: []types.MasteryText{{
+		Name: "hens-problem.md", Content: "A farmer has 10 hens, each laying 36 eggs a day. 2 are sold and 7 bought.",
+	}}}
+
+	design, err := f.service.DesignPath(ctx, 7, "learner", "s1", types.MasteryDesignRequest{
+		Goal: "The learner wants to master multi-step word problems.", Materials: problem, LearnerMessage: ownWords,
+	})
+	require.NoError(t, err)
+	require.Len(t, f.model.requests, 1)
+	told, shown := f.model.requests[0].messages[0].Content, f.model.requests[0].messages[1].Content
+	require.Contains(t, told, "read the learner's attempt", "a problem the learner tried is analysed, not laid out")
+	require.Contains(t, shown, "What the learner wrote: "+ownWords)
+	require.NotContains(t, shown, "multi-step word problems", "the tutor's summary is not what is read")
+	require.Len(t, design.Modules, 2)
+
+	// The route's card says what the design read of the learner's attempt.
+	card, err := f.service.DescribePath(ctx, 7, "learner", design.ID)
+	require.NoError(t, err)
+	var read []string
+	for _, module := range card.Modules {
+		for _, point := range module.KnowledgePoints {
+			read = append(read, point.Evidence+" "+point.Requirement)
+		}
+	}
+	require.Equal(t, []string{"flawed ", "unshown understand"}, read)
+
+	stored, err := f.service.LoadState(ctx, 7, design.ID)
+	require.NoError(t, err)
+	require.Equal(t, ownWords, stored.Opening)
+	require.Equal(t, []string{"540 eggs"}, stored.WorkedAnswers, "the answer is held back until the learner works it out")
+	require.False(t, stored.AnswerEarned)
+	require.Equal(t, "en", stored.LearnerLanguage)
+
+	// Designed again from the card: the request carries no message, and the
+	// route is still cut from the words the path kept.
+	f.model.replies = append(f.model.replies, analysedRoute)
+	again, err := f.service.DesignPath(ctx, 7, "learner", "s1", types.MasteryDesignRequest{Restart: true})
+	require.NoError(t, err)
+	require.Equal(t, design.ID, again.ID, "a draft has its route replaced in place")
+	require.Contains(t, f.model.requests[1].messages[0].Content, "read the learner's attempt")
+	require.Contains(t, f.model.requests[1].messages[1].Content, "What the learner wrote: "+ownWords)
+	stored, err = f.service.LoadState(ctx, 7, design.ID)
+	require.NoError(t, err)
+	require.Equal(t, ownWords, stored.Opening)
+	require.Equal(t, []string{"540 eggs"}, stored.WorkedAnswers)
+}
+
 // Confirming is what the card's start does: the draft the session is on
 // becomes studiable, and pressing it again starts nothing twice.
 func TestMasteryServiceConfirmPathStartsTheDraftOnce(t *testing.T) {

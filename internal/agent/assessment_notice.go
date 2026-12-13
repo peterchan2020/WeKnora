@@ -29,7 +29,6 @@ import (
 	agenttools "github.com/Tencent/WeKnora/internal/agent/tools"
 	"github.com/Tencent/WeKnora/internal/event"
 	"github.com/Tencent/WeKnora/internal/mastery"
-	"github.com/Tencent/WeKnora/internal/types"
 )
 
 // An answer that was not graded must not look graded. The tutor is told by its
@@ -79,7 +78,10 @@ func (e *AgentEngine) settleAssessmentNotice(
 	if outcome == "" {
 		return
 	}
-	notice := mastery.AssessmentNotice(outcome, types.LanguageFromContextOrDefault(ctx))
+	// The learner's own line, in their language: a notice is the engine's, not
+	// the tutor's prose, and an English learner at a Chinese interface reads
+	// it in English (see noticeLanguage).
+	notice := mastery.AssessmentNotice(outcome, e.noticeLanguage(ctx, verdict.finalAnswer))
 	spoken := verdict.finalAnswer
 	answer := mastery.WithAssessmentNotice(notice, spoken, cardAnswer)
 	if answer == spoken {
@@ -87,7 +89,7 @@ func (e *AgentEngine) settleAssessmentNotice(
 	}
 	verdict.finalAnswer = answer
 	// A held answer is emitted whole by the caller, notice and all.
-	if e.holdCollaborationAnswer || e.eventBus == nil || verdict.answerID == "" {
+	if verdict.held || e.holdCollaborationAnswer || e.eventBus == nil || verdict.answerID == "" {
 		return
 	}
 	_ = e.eventBus.Emit(ctx, event.Event{

@@ -81,6 +81,25 @@ func TestMasteryDesignPathPutsTheRouteOnTheCard(t *testing.T) {
 	require.Zero(t, NewMasteryTool(ToolMasteryConfirmPath, nil, types.MasteryModels{}).(*MasteryTool).ExecutionTimeout())
 }
 
+// The learner's own words travel beside the goal: the goal is the tutor's
+// paraphrase of what they wrote, and a route cut from a problem is cut from
+// the attempt in their message, not from the paraphrase.
+func TestMasteryDesignPathHandsOverTheLearnersOwnWords(t *testing.T) {
+	fake := newFakeMasteryService()
+	fake.design = designedRoute
+	const ownWords = "I tried this problem on my own and got 588 eggs. Here is my work: 10 - 2 = 8, 8 + 7 = 15."
+	ctx := routeTurn(routeMaterials)
+	exec, _ := ToolExecFromContext(ctx)
+	exec.UserQuery = ownWords
+
+	result, err := NewMasteryTool(ToolMasteryDesignPath, fake, types.MasteryModels{}).Execute(ctx,
+		json.RawMessage(`{"goal":"Word problems about eggs"}`))
+	require.NoError(t, err)
+	require.True(t, result.Success)
+	require.Equal(t, ownWords, fake.request.LearnerMessage)
+	require.Equal(t, "Word problems about eggs", fake.request.Goal, "the tutor's summary goes as the goal")
+}
+
 // A first design is named by its goal. Only a route already on the card — one
 // the session is on — can be revised or designed again without one.
 func TestMasteryDesignPathNeedsAGoalOnNoPath(t *testing.T) {

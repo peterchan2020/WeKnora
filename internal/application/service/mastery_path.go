@@ -129,10 +129,22 @@ func (s *masteryService) createPath(ctx context.Context, tenantID uint64, userID
 	id := newID()
 	progress := mastery.NewLearningProgress(id, s.now())
 	progress.Name = name
+	// What the learner wrote when they asked for the route, when the route was
+	// cut from a problem and their attempt at it: the path keeps it, as a route
+	// designed again from a card's button is cut from the same words. Their
+	// language is read off their own words before the goal, which is the
+	// tutor's summary of them.
+	written := goal
+	if outline != nil && outline.Opening != "" {
+		progress.Opening = outline.Opening
+		written = outline.Opening + "\n" + goal
+	}
 	// A route is taught before it is quizzed, unless the learner asked to be
 	// tested: nobody is asked how they want to be taught, so it is read off
 	// their goal.
 	progress.SetTeachingStrategyFrom(goal)
+	// The route's language is the learner's own, read off what they wrote.
+	progress.SetLearnerLanguageFrom(written)
 	description := ""
 	if outline != nil {
 		// The path opens on the first of its modules, as a route installed
@@ -140,6 +152,9 @@ func (s *masteryService) createPath(ctx context.Context, tenantID uint64, userID
 		mastery.ReplaceModules(progress, outline.Modules)
 		progress.CurrentModuleID, progress.CurrentKpIndex = outline.Modules[0].ID, 0
 		description = outline.Description
+		// A route cut from a problem holds its answer back until the learner
+		// has worked it out themselves.
+		mastery.KeepWorkedAnswers(progress, written, outline.Analysis)
 		// On a route cut from a learning graph an objective's prerequisites
 		// are its gates; the engine reads them off the objectives themselves.
 		progress.PrerequisiteGating = outline.Learning != nil

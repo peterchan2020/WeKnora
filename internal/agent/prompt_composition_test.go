@@ -339,6 +339,10 @@ func TestMasteryTutorShipsWithItsPrompt(t *testing.T) {
 			// wrong key corrected — never left counting against the learner.
 			"Repair a verdict that does not hold with `mastery_repair_question`",
 			"instead of keeping the false negative as evidence", "A challenge alone is not proof of mastery",
+			// Each step is taught and checked as the engine's `next.method` says,
+			// by its kind of knowledge; and the answer to the learner's own
+			// problem is theirs to work out.
+			"Teach and check as `next`'s `method` says.", "The final answer comes last.",
 		},
 		"zh-CN": {
 			"本轮到此为止", "以冒号结尾", "<engine_ruling>",
@@ -350,6 +354,7 @@ func TestMasteryTutorShipsWithItsPrompt(t *testing.T) {
 			"- **`teach`（未触碰，先教后考）**", "学习者要你讲、要你教、要你带着读", "没有讲解的出题会被引擎退回",
 			"`design_notes`", "`must_cover`", "把这些文件也覆盖", "不要假装读过它",
 			"就用 `mastery_repair_question` 修复", "不要把这次假阴性留作证据", "申诉本身不是掌握证明",
+			"按 `next` 的 `method` 教和考。", "最终答案后置。",
 		},
 	}
 	mounted := []string{

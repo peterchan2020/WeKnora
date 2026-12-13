@@ -355,6 +355,13 @@ type NextStep struct {
 	// for: set only when the objective is next because it is a prerequisite of
 	// one that is not mastered.
 	UnblocksID, UnblocksName string
+	// Evidence is what the learner's own attempt showed of the objective as
+	// the route was designed, and LearnerError what they got wrong on it (see
+	// KnowledgePoint). Both empty on a route designed with no attempt to read.
+	Evidence, LearnerError string
+	// Method is how the objective is taught and checked, by its kind of
+	// knowledge and where the learner stands on it (see TeachingMethod).
+	Method *Method
 }
 
 // ToDict renders the payload the tutor's tools and the dashboard consume.
@@ -388,6 +395,15 @@ func (n *NextStep) ToDict() map[string]any {
 	}
 	if n.UnblocksID != "" {
 		step["unblocks"] = map[string]any{"id": n.UnblocksID, "name": n.UnblocksName}
+	}
+	if n.Evidence != "" {
+		step["evidence"] = n.Evidence
+		if n.LearnerError != "" {
+			step["learner_error"] = n.LearnerError
+		}
+	}
+	if method := n.Method.ToDict(); method != nil {
+		step["method"] = method
 	}
 	return step
 }
@@ -503,7 +519,7 @@ func NextObjective(progress *LearningProgress, now float64, pendingSessionID str
 			if reason == "" {
 				reason = "This objective is due for spaced-repetition review."
 			}
-			return &NextStep{
+			step := &NextStep{
 				Action:             "review",
 				ModuleID:           moduleID,
 				ModuleName:         moduleName,
@@ -517,7 +533,11 @@ func NextObjective(progress *LearningProgress, now float64, pendingSessionID str
 				Requirement:        kp.Requirement(),
 				Reason:             reason,
 				ForgettingRisk:     task.ForgettingRisk,
+				Evidence:           kp.Evidence,
+				LearnerError:       kp.LearnerError,
 			}
+			step.Method = TeachingMethod(progress, step)
+			return step
 		}
 	}
 
@@ -589,7 +609,7 @@ func objectiveStep(progress *LearningProgress, module *LearningModule, kp *Knowl
 		reason = "The learner only needs to understand this objective, and has not shown it yet: " +
 			"one right answer clears it."
 	}
-	return &NextStep{
+	step := &NextStep{
 		Action:             action,
 		ModuleID:           module.ID,
 		ModuleName:         module.Name,
@@ -603,7 +623,11 @@ func objectiveStep(progress *LearningProgress, module *LearningModule, kp *Knowl
 		Requirement:        requirement,
 		Reason:             reason,
 		Page:               kp.Page,
+		Evidence:           kp.Evidence,
+		LearnerError:       kp.LearnerError,
 	}
+	step.Method = TeachingMethod(progress, step)
+	return step
 }
 
 // prerequisiteStep is the objective to clear before kp, when prerequisites are

@@ -8,7 +8,7 @@
 -- confirmed it. A build replaces the relations a model wrote and leaves a
 -- person's alone.
 --
--- SQLite twin: sqlite/000058_wiki_learning_graph.
+-- SQLite twin: sqlite/000063_wiki_learning_graph.
 
 CREATE TABLE IF NOT EXISTS wiki_page_relations (
     id VARCHAR(36) PRIMARY KEY,

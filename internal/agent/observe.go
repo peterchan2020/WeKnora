@@ -14,6 +14,7 @@ import (
 	"github.com/Tencent/WeKnora/internal/common"
 	"github.com/Tencent/WeKnora/internal/event"
 	"github.com/Tencent/WeKnora/internal/logger"
+	"github.com/Tencent/WeKnora/internal/mastery"
 	"github.com/Tencent/WeKnora/internal/modelcontext"
 	"github.com/Tencent/WeKnora/internal/models/chat"
 	"github.com/Tencent/WeKnora/internal/types"
@@ -349,6 +350,10 @@ type responseVerdict struct {
 	// before the loop-end steer drain: a pending inject continues the turn,
 	// and a premature Done tells the client the session is idle.
 	answerID string
+	// held says the round's answer text was held back while it was written —
+	// it may state an answer the learner has yet to earn — and has reached
+	// nobody: it is emitted once it is read (see releaseHeldAnswer).
+	held bool
 }
 
 // isNaturalStopFinishReason reports whether a provider finish reason means the
@@ -401,6 +406,11 @@ func (e *AgentEngine) analyzeResponse(
 		answer := response.Content
 		if answer == "" {
 			answer = "Sorry, this request was blocked by the content safety policy. Please try rephrasing your question."
+		}
+		// Text no stream carried is read for an answer the learner has yet to
+		// earn before it is handed over (see answer_guard.go).
+		if !response.AnswerStreamed {
+			answer = e.readableText(answer)
 		}
 
 		answerID := generateEventID("answer")
@@ -470,11 +480,15 @@ func (e *AgentEngine) analyzeResponse(
 		//   (b) Not streamed live (e.g. the content only surfaced in the
 		//       accumulated result) — emit the full content, then Done.
 		var answerID string
+		held := false
 		if response.AnswerStreamed && response.AnswerEventID != "" {
 			answerID = response.AnswerEventID
 		} else {
 			answerID = generateEventID("answer")
-			if response.Content != "" && !e.holdCollaborationAnswer {
+			// A round whose text was held while it is written is emitted once
+			// it is read, or not at all (see releaseHeldAnswer).
+			held = e.holdAnswer && !e.holdCollaborationAnswer
+			if response.Content != "" && !e.holdCollaborationAnswer && !held {
 				e.eventBus.Emit(ctx, event.Event{
 					ID:        answerID,
 					Type:      event.EventAgentFinalAnswer,
@@ -496,6 +510,7 @@ func (e *AgentEngine) analyzeResponse(
 			emptyContent: false,
 			step:         step,
 			answerID:     answerID,
+			held:         held,
 		}
 	}
 
@@ -545,7 +560,10 @@ func (e *AgentEngine) analyzeResponse(
 		if e.holdCollaborationAnswer && answerID == "" {
 			answerID = generateEventID("answer")
 		}
-		if (!response.AnswerStreamed || answerID == "") && !e.holdCollaborationAnswer {
+		// A round whose text was held while it is written is emitted once it is
+		// read, or not at all (see releaseHeldAnswer).
+		held := e.holdAnswer && !e.holdCollaborationAnswer
+		if (!response.AnswerStreamed || answerID == "") && !e.holdCollaborationAnswer && !held {
 			answerID = generateEventID("answer")
 			_ = e.eventBus.Emit(ctx, event.Event{
 				ID:        answerID,
@@ -557,6 +575,8 @@ func (e *AgentEngine) analyzeResponse(
 					Truncated: true,
 				},
 			})
+		} else if answerID == "" {
+			answerID = generateEventID("answer")
 		}
 
 		step.Truncated = true
@@ -566,6 +586,7 @@ func (e *AgentEngine) analyzeResponse(
 			truncated:   true,
 			step:        step,
 			answerID:    answerID,
+			held:        held,
 		}
 	}
 
@@ -700,6 +721,22 @@ func writeMasteryTurn(sb *strings.Builder, turn *types.MasteryTurnOpening) {
 	}
 	sb.WriteString(indentLines(block, "  "))
 	sb.WriteByte('\n')
+	// Whose language the turn is in: the learner's, whatever language the
+	// interface, the route's card and the material are in.
+	if turn.LearnerLanguage != "" {
+		sb.WriteString("  " + learnerLanguageLine(turn.LearnerLanguage) + "\n")
+	}
+}
+
+// learnerLanguageLine tells the tutor what language to teach in.
+func learnerLanguageLine(language string) string {
+	if language == "zh" {
+		return "<learner_language>The learner writes in Chinese: explain and pose questions in " +
+			"Chinese whatever language the interface, the route's card or the material is in.</learner_language>"
+	}
+	return "<learner_language>The learner writes in " + mastery.LanguageName(language) +
+		": explain and pose questions in " + mastery.LanguageName(language) +
+		" whatever language the interface, the route's card or the material is in.</learner_language>"
 }
 
 // MasteryUnavailableBlock is a mastery turn's opening when the path's status

@@ -5,7 +5,7 @@
 -- revision as the fallback fence, so its JSON stays text: nothing queries
 -- inside it, and text round-trips the engine's numbers exactly.
 --
--- SQLite twin: sqlite/000056_mastery.
+-- SQLite twin: sqlite/000061_mastery.
 
 CREATE TABLE IF NOT EXISTS mastery_paths (
     id VARCHAR(36) PRIMARY KEY,

@@ -1,7 +1,7 @@
 -- Mastery paths: the route and the learner's progress on it as one aggregate
 -- document, the chat sessions bound to it, and the questions posed on it with
 -- their answer keys.
--- PostgreSQL twin: versioned/000143_mastery.
+-- PostgreSQL twin: versioned/000146_mastery.
 
 CREATE TABLE IF NOT EXISTS mastery_paths (
     id VARCHAR(36) PRIMARY KEY,

@@ -303,6 +303,11 @@ type MasteryDesignRequest struct {
 	// Goal is what the learner wants to master, in their own words. It names
 	// a route designed for a session on no path.
 	Goal string
+	// LearnerMessage is what the learner wrote in the turn that asked for the
+	// route, when the turn is their own words. The tutor's goal is its summary
+	// of that; a route cut from a problem is cut from the attempt itself, which
+	// only the message carries. Empty from a card's button.
+	LearnerMessage string
 	// Name is what the learner called the path; empty derives it from the goal.
 	Name string
 	// Instructions is what the learner asked to change on the route their
@@ -496,6 +501,10 @@ type MasteryObjectiveView struct {
 	// route classified it: "understand", "familiar" or "none". Absent for one
 	// that asks for mastery, as every objective did before requirements.
 	Requirement string `json:"requirement,omitempty"`
+	// Evidence is what the route's design read of the learner's own attempt on
+	// the objective: "flawed", "unshown" or "correct". Absent on a route that
+	// read no attempt.
+	Evidence string `json:"evidence,omitempty"`
 	// Page is the wiki page the objective teaches, on a route cut from a
 	// knowledge base's learning graph.
 	Page *MasteryObjectivePage `json:"page,omitempty"`

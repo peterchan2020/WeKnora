@@ -1187,6 +1187,7 @@ func (e *AgentEngine) appendToolResults(
 			Role:               "assistant",
 			Content:            step.Thought,
 			ReasoningContent:   step.ReasoningContent,
+			ReplayModelKey:     step.ReplayModelKey,
 			ReasoningSignature: step.ReasoningSignature,
 			ReasoningMetadata:  step.ReasoningMetadata,
 		}

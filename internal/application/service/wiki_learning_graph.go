@@ -155,7 +155,7 @@ func NewWikiLearningGraphService(graphs interfaces.WikiLearningGraphRepository,
 		graphs: graphs, pages: pages, kb: kb, knowledge: knowledge,
 		models: models, tasks: tasks, pending: pending, redisClient: redisClient,
 		progressEvery: wikiLearningProgressEvery,
-		now: time.Now, newID: uuid.NewString,
+		now:           time.Now, newID: uuid.NewString,
 	}
 }
 

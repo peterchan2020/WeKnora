@@ -177,10 +177,10 @@ type WikiLearningGraphStatus struct {
 	// State is "none", "building", "ready", "stale", "failed" or "disabled":
 	// stale is a graph built from pages that have changed since, and disabled
 	// a base that switched the graph off.
-	State       string                  `json:"state"`
-	Fingerprint string                  `json:"fingerprint,omitempty"`
-	Error       string                  `json:"error,omitempty"`
-	BuiltAt     *time.Time              `json:"built_at,omitempty"`
+	State       string     `json:"state"`
+	Fingerprint string     `json:"fingerprint,omitempty"`
+	Error       string     `json:"error,omitempty"`
+	BuiltAt     *time.Time `json:"built_at,omitempty"`
 	// UpdatedAt is when the row was last written: for a build that is running,
 	// when it last said how far it had got.
 	UpdatedAt *time.Time              `json:"updated_at,omitempty"`
@@ -192,8 +192,8 @@ type WikiLearningGraphStatus struct {
 // stands in and the relations between them.
 type WikiLearningGraphResponse struct {
 	WikiLearningGraphStatus
-	Pages     []WikiLearningPage      `json:"pages"`
-	Relations []*WikiPageRelation     `json:"relations"`
+	Pages     []WikiLearningPage  `json:"pages"`
+	Relations []*WikiPageRelation `json:"relations"`
 }
 
 // WikiLearningPage is one page of a learning graph as its API reads it.

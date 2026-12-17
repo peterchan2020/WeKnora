@@ -133,6 +133,59 @@ func TestWikiLearningGraphRepositoryReadsWhatABuildReads(t *testing.T) {
 	})
 }
 
+// How the live pages of a base stand is what a build tells a wiki changed
+// under it by: how many pages its base has — not another base's, and not an
+// archived or a deleted one — and when one of them was last written. What a
+// build writes onto a page's metadata is no write to the wiki; a page written
+// to, or gone, is.
+func TestWikiLearningGraphRepositoryStampsTheWiki(t *testing.T) {
+	learningBackends(t, func(t *testing.T, db *gorm.DB) {
+		repo := NewWikiLearningGraphRepository(db)
+		ctx := context.Background()
+		early := time.Date(2026, 11, 1, 9, 0, 0, 0, time.UTC)
+		later := early.Add(3 * time.Hour)
+		pages := []*types.WikiPage{
+			learningPage("p-1", "kb-1", "concept/basis", early),
+			learningPage("p-2", "kb-1", "concept/vectors", later),
+			learningPage("p-3", "kb-1", "concept/retired", later.Add(time.Hour)),
+			learningPage("p-4", "kb-2", "concept/elsewhere", later.Add(2*time.Hour)),
+		}
+		pages[2].Status = types.WikiPageStatusArchived
+		require.NoError(t, db.Create(&pages).Error)
+
+		none, err := repo.WikiPageStamp(ctx, "kb-none")
+		require.NoError(t, err)
+		require.Equal(t, types.WikiPageStamp{}, none, "a base with no page reads as written")
+		stamp, err := repo.WikiPageStamp(ctx, "kb-1")
+		require.NoError(t, err)
+		require.Equal(t, 2, stamp.Pages)
+		require.True(t, stamp.Written.Equal(later), "the wiki reads as last written at %s, want %s", stamp.Written, later)
+		require.True(t, stamp.Same(types.WikiPageStamp{Pages: 2, Written: later.In(time.Local)}),
+			"the same instant in another zone is the same wiki")
+
+		// What a build writes onto a page is no write to the wiki.
+		annotated := types.JSON(`{"category":"linear algebra","learning":{"teachable":true,"key_ideas":[],"version":2}}`)
+		require.NoError(t, repo.UpdatePageMetadata(ctx, "kb-1", "concept/basis", annotated))
+		again, err := repo.WikiPageStamp(ctx, "kb-1")
+		require.NoError(t, err)
+		require.True(t, again.Same(stamp), "a build's own write moved the wiki: %v, then %v", stamp, again)
+
+		// A page written to is.
+		require.NoError(t, db.Model(&types.WikiPage{}).Where("id = ?", "p-1").Update("summary", "What a basis spans").Error)
+		written, err := repo.WikiPageStamp(ctx, "kb-1")
+		require.NoError(t, err)
+		require.False(t, written.Same(stamp), "a page written to did not move the wiki")
+		require.True(t, written.Written.After(stamp.Written))
+
+		// And a page gone is.
+		require.NoError(t, db.Delete(&types.WikiPage{}, "id = ?", "p-2").Error)
+		gone, err := repo.WikiPageStamp(ctx, "kb-1")
+		require.NoError(t, err)
+		require.Equal(t, 1, gone.Pages)
+		require.False(t, gone.Same(written))
+	})
+}
+
 // Where a page stands in the material is read off its chunks: the document
 // each is from, and its place in it. A chunk that is gone is not read.
 func TestWikiLearningGraphRepositoryListsChunkPositions(t *testing.T) {

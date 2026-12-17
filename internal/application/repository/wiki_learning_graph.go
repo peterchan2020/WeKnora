@@ -38,6 +38,31 @@ func (r *wikiLearningGraphRepository) ListLearningPages(ctx context.Context, kbI
 	return pages, err
 }
 
+func (r *wikiLearningGraphRepository) WikiPageStamp(ctx context.Context, kbID string,
+) (types.WikiPageStamp, error) {
+	// The live pages are counted, and the last one written is read by its own
+	// column: a time read as the pages read theirs, on every engine.
+	live := func() *gorm.DB {
+		return r.db.WithContext(ctx).Model(&types.WikiPage{}).
+			Where("knowledge_base_id = ? AND status <> ?", kbID, types.WikiPageStatusArchived)
+	}
+	stamp := types.WikiPageStamp{}
+	var pages int64
+	if err := live().Count(&pages).Error; err != nil {
+		return types.WikiPageStamp{}, err
+	}
+	stamp.Pages = int(pages)
+	if pages == 0 {
+		return stamp, nil
+	}
+	var latest types.WikiPage
+	if err := live().Select("updated_at").Order("updated_at DESC").Limit(1).Find(&latest).Error; err != nil {
+		return types.WikiPageStamp{}, err
+	}
+	stamp.Written = latest.UpdatedAt
+	return stamp, nil
+}
+
 func (r *wikiLearningGraphRepository) UpdatePageMetadata(ctx context.Context, kbID, slug string,
 	metadata types.JSON,
 ) error {

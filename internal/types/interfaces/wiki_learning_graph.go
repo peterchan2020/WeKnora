@@ -21,6 +21,11 @@ type WikiLearningGraphRepository interface {
 	// ListLearningPages reads the live pages of a knowledge base a learning
 	// graph is built from, each with what a build reads of it.
 	ListLearningPages(ctx context.Context, kbID string) ([]*types.WikiPage, error)
+	// WikiPageStamp is how the live pages of a knowledge base stand — how many,
+	// and when one was last written — by which a build tells that the wiki
+	// changed under it. What a build writes onto a page's metadata is no write
+	// to the wiki.
+	WikiPageStamp(ctx context.Context, kbID string) (types.WikiPageStamp, error)
 	// UpdatePageMetadata writes a page's metadata and nothing else on it: no
 	// version, no links, no time stamp a listing sorts by.
 	UpdatePageMetadata(ctx context.Context, kbID, slug string, metadata types.JSON) error

@@ -88,6 +88,22 @@ func (r *fakeLearningRepo) ListLearningPages(_ context.Context, _ string) ([]*ty
 	return rows, nil
 }
 
+func (r *fakeLearningRepo) WikiPageStamp(_ context.Context, _ string) (types.WikiPageStamp, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	stamp := types.WikiPageStamp{}
+	for _, page := range r.pages {
+		if page.Status == types.WikiPageStatusArchived {
+			continue
+		}
+		stamp.Pages++
+		if page.UpdatedAt.After(stamp.Written) {
+			stamp.Written = page.UpdatedAt
+		}
+	}
+	return stamp, nil
+}
+
 func (r *fakeLearningRepo) UpdatePageMetadata(_ context.Context, _, slug string, metadata types.JSON) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()

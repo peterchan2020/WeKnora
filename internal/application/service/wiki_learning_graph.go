@@ -1075,7 +1075,7 @@ func (s *wikiLearningGraphService) annotate(ctx context.Context, kbID string, ro
 			shown = append(shown, mastery.TriagePage{Slug: row.Slug, Title: row.Title, Summary: row.Summary})
 		}
 		calls.Add(1)
-		reply, err := s.ask(ctx, model, wikiLearningAnnotationTokens, mastery.TeachablePrompt(language, shown))
+		reply, err := s.ask(ctx, run, model, wikiLearningAnnotationTokens, mastery.TeachablePrompt(language, shown))
 		if err != nil {
 			failed.Add(1)
 			logger.Warnf(ctx, "[Mastery] the pages that can be learned of knowledge base %s could not be "+
@@ -1114,7 +1114,7 @@ func (s *wikiLearningGraphService) annotate(ctx context.Context, kbID string, ro
 		}
 		row := pending[index]
 		calls.Add(1)
-		annotation, err := s.readAnnotation(ctx, model, language, row)
+		annotation, err := s.readAnnotation(ctx, run, model, language, row)
 		if err == nil {
 			err = s.writeLearning(ctx, kbID, row, *annotation)
 		}
@@ -1132,7 +1132,6 @@ func (s *wikiLearningGraphService) annotate(ctx context.Context, kbID string, ro
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
-	run.counted(func(stats *types.WikiLearningGraphStats) { stats.Calls = int(calls.Load()) })
 	if attempted := calls.Load(); attempted > 0 && failed.Load()*2 > attempted {
 		return fmt.Errorf("%w: %d of %d calls failed", errWikiLearningGraphUnanswered, failed.Load(), attempted)
 	}
@@ -1146,10 +1145,10 @@ func (s *wikiLearningGraphService) annotate(ctx context.Context, kbID string, ro
 }
 
 // readAnnotation is what one page teaches, as a model reads it.
-func (s *wikiLearningGraphService) readAnnotation(ctx context.Context, model chat.Chat, language string,
-	row *types.WikiPage,
+func (s *wikiLearningGraphService) readAnnotation(ctx context.Context, run *learningRun, model chat.Chat,
+	language string, row *types.WikiPage,
 ) (*types.WikiPageLearning, error) {
-	reply, err := s.ask(ctx, model, wikiLearningAnnotationTokens, mastery.PageAnnotationPrompt(language,
+	reply, err := s.ask(ctx, run, model, wikiLearningAnnotationTokens, mastery.PageAnnotationPrompt(language,
 		mastery.AnnotationInput{
 			Title: row.Title, Summary: row.Summary, Content: cutRunes(row.Content, wikiLearningContentRunes),
 		}))
@@ -1285,7 +1284,6 @@ func (s *wikiLearningGraphService) label(ctx context.Context, kbID string, tenan
 	}
 	run.adopt(kept)
 	run.inPhase(types.WikiLearningPhaseRelations, run.answeredCount(), len(plan), s.now())
-	var calls atomic.Int64
 	// askOne makes one call of the plan and keeps what it came to. It reports
 	// whether the call answered: one that failed is asked again, in this task
 	// or the one that follows, and is counted missed only when none answers.
@@ -1307,8 +1305,7 @@ func (s *wikiLearningGraphService) label(ctx context.Context, kbID string, tenan
 			row.Calls = before.Calls
 		}
 		row.Calls++
-		calls.Add(1)
-		reply, err := s.ask(ctx, model, wikiLearningRelationTokens, mastery.RelationsPrompt(language, batch))
+		reply, err := s.ask(ctx, run, model, wikiLearningRelationTokens, mastery.RelationsPrompt(language, batch))
 		if err != nil {
 			if ctx.Err() == nil {
 				logger.Warnf(ctx, "[Mastery] the relations of %d wiki pages of knowledge base %s could not "+
@@ -1418,7 +1415,6 @@ func (s *wikiLearningGraphService) label(ctx context.Context, kbID string, tenan
 		}
 		return rows[i].Relation < rows[j].Relation
 	})
-	run.counted(func(stats *types.WikiLearningGraphStats) { stats.Calls += int(calls.Load()) })
 	// A call no task answered is missed: the graph is not current until one
 	// does, and the next build asks it again.
 	return rows, len(run.unanswered(plan)), nil
@@ -1464,15 +1460,19 @@ func refusedBudget(err error) bool {
 }
 
 // ask is one request of a build: the prompt as a user message, answered with
-// the reply's text. A reply that carries no JSON is asked for again with its
-// reasoning off, as a reasoning model may spend its budget before its answer.
-func (s *wikiLearningGraphService) ask(ctx context.Context, model chat.Chat, fallback int, prompt string,
+// the reply's text. Each request is counted on the run as it is made, so that
+// a build in flight says how many it has made. A reply that carries no JSON is
+// asked for again with its reasoning off, as a reasoning model may spend its
+// budget before its answer.
+func (s *wikiLearningGraphService) ask(ctx context.Context, run *learningRun, model chat.Chat,
+	fallback int, prompt string,
 ) (string, error) {
 	last := ""
 	options := &chat.ChatOptions{Temperature: wikiLearningTemperature, MaxTokens: s.replyBudget(ctx, model, fallback)}
 	wide := true
 	call := func() (*types.ChatResponse, error) {
 		messages := []chat.Message{{Role: "user", Content: prompt}}
+		run.counted(func(stats *types.WikiLearningGraphStats) { stats.Calls++ })
 		reply, err := model.Chat(types.WithLLMCallMetadata(ctx, wikiLearningPurpose, ""), messages, options)
 		if err == nil || !wide || !refusedBudget(err) {
 			return reply, err

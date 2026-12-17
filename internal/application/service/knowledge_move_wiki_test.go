@@ -179,9 +179,15 @@ func TestMoveOneKnowledgeReuseVectorsIngestsIntoTargetKB(t *testing.T) {
 	assert.Equal(t, "kb-dst", chunkRepo.movedToKB)
 
 	dstOps := opsFor(pendingRepo.ops, "kb-dst")
-	require.Len(t, dstOps, 1)
+	require.Len(t, dstOps, 2)
 	assert.Equal(t, WikiOpIngest, dstOps[0].Op)
 	assert.Equal(t, "kn-1", dstOps[0].DedupKey)
+	// The document is on its way into the target's wiki, so a note says the
+	// target's learning graph is due once that wiki settles.
+	assert.Equal(t, types.TypeWikiLearningGraph, dstOps[1].TaskType)
+	assert.Equal(t, wikiLearningDueOp, dstOps[1].Op)
+	assert.Equal(t, wikiTaskScope, dstOps[1].Scope)
+	assert.Equal(t, wikiLearningDueKey, dstOps[1].DedupKey)
 }
 
 func TestMoveOneKnowledgeManualOnlyTargetSkipsWikiIngest(t *testing.T) {

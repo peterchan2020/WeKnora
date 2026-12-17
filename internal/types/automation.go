@@ -131,6 +131,10 @@ type Automation struct {
 	ActiveRunStatus     string `json:"active_run_status" gorm:"-" extensions:"x-agent,x-agent-response"`
 	ConsecutiveFailures int    `json:"consecutive_failures" gorm:"not null;default:0"`
 	PausedReason        string `json:"paused_reason"   gorm:"type:text;not null;default:''" extensions:"x-agent,x-agent-response"`
+	// MasteryPathID is the mastery path whose spaced-repetition reviews this
+	// automation runs; "" for every other automation. The mastery service sets
+	// it when it creates the automation — a caller never does.
+	MasteryPathID string `json:"mastery_path_id,omitempty" gorm:"type:varchar(36);not null;default:''"`
 	// Version guards claiming a due run against other instances.
 	Version   int64          `json:"-"          gorm:"not null;default:0"`
 	CreatedAt time.Time      `json:"created_at"`

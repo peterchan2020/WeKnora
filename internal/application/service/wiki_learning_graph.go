@@ -1,9 +1,11 @@
 package service
 
 // The learning graph of a knowledge base's wiki. It is built once per change
-// to the pages — what each page teaches is read onto the page itself, and the
-// relations between pages are labelled beside them — and read, without a
-// model, by every route cut from it.
+// to the base's files — a document added to it, or one parsed again — and
+// read, without a model, by every route cut from it. What each page teaches is
+// read onto the page itself, the relations between pages are labelled beside
+// them, and each relation call is kept as it is answered, so that a build too
+// large for one task goes on from where the task before it stopped.
 
 import (
 	"context"
@@ -33,10 +35,16 @@ const (
 	wikiLearningPurpose = "wiki_learning_graph"
 	// wikiLearningTemperature keeps what a page is read as the same read twice.
 	wikiLearningTemperature = 0.2
-	// wikiLearningAnnotationTokens and wikiLearningRelationTokens bound one
-	// reply of each kind of call.
+	// wikiLearningAnnotationTokens and wikiLearningRelationTokens are what one
+	// reply of each kind of call is allowed when a model declares no maximum
+	// of its own, and when a provider refuses the wider budget.
 	wikiLearningAnnotationTokens = 4096
 	wikiLearningRelationTokens   = 8192
+	// wikiLearningWideTokens is what a reply is allowed when its model declares
+	// no maximum: a reasoning model spends part of its budget before its
+	// answer, and a cap below what the reasoning needs returns no answer at
+	// all. A model's own declared maximum is what it is allowed otherwise.
+	wikiLearningWideTokens = 65536
 	// wikiLearningContentRunes is how much of a page an annotation is shown.
 	wikiLearningContentRunes = 6000
 	// wikiLearningTriageSize is how many pages the call that sorts the pages
@@ -54,26 +62,40 @@ const (
 	// wikiLearningBuildStale is how long after a build last said it was
 	// running it is taken for lost.
 	wikiLearningBuildStale = 30 * time.Minute
-	// wikiLearningPollInterval is how often a route waiting for a build in
-	// flight looks again.
-	wikiLearningPollInterval = 2 * time.Second
+	// wikiLearningProgressEvery is how often a build that is running says how
+	// far it has got.
+	wikiLearningProgressEvery = 15 * time.Second
+	// wikiLearningRunBudget is how long one task of a build works before it
+	// hands the rest to the task that follows it. A build is bounded by its
+	// task's deadline, and a large base's calls do not fit in one: each task
+	// keeps what it answered, and the next goes on from there.
+	wikiLearningRunBudget = 40 * time.Minute
 	// wikiLearningRecheckDelay is how long the build left waiting by one that
 	// found another running looks again.
 	wikiLearningRecheckDelay = 2 * time.Minute
-	// wikiLearningTaskTimeout bounds a scheduled build. It is the wiki ingest
-	// batch's own budget: a build is the wiki's work, and on a large base its
-	// relation calls run as long as a batch.
+	// wikiLearningTaskTimeout bounds a scheduled build's task.
 	wikiLearningTaskTimeout = 60 * time.Minute
 	// wikiLearningChunkSpan packs a chunk's place in its document and its
 	// document's place in the base into one number a page is ordered by.
 	wikiLearningChunkSpan = 1_000_000
 	// wikiPageLearningKey is where a page keeps what it teaches.
 	wikiPageLearningKey = "learning"
+	// wikiLearningDueOp and wikiLearningDueKey name the note that a document
+	// was added to a base, or parsed again, since its graph was last built: a
+	// row of the pending-ops queue under the build's own task type, read by
+	// the finalize pass that follows the document's batch, and removed by the
+	// build it asks for.
+	wikiLearningDueOp  = "sources"
+	wikiLearningDueKey = "sources-changed"
 )
 
 // errWikiLearningGraphUnanswered is a build the model did not answer: more of
 // its calls failed than came back.
 var errWikiLearningGraphUnanswered = errors.New("the model did not answer the learning graph")
+
+// errWikiLearningGraphMore is a task's share of a build that is at its end
+// with work left: what it answered is kept, and the rest is the next task's.
+var errWikiLearningGraphMore = errors.New("the build goes on in its next task")
 
 // WikiLearningGraphPayload is what a scheduled build is told.
 type WikiLearningGraphPayload struct {
@@ -89,24 +111,33 @@ type wikiLearningGraphService struct {
 	knowledge interfaces.KnowledgeService
 	models    interfaces.ModelService
 	tasks     interfaces.TaskEnqueuer
+	// pending holds the note that a base's files changed since its graph was
+	// built; nil where no queue of pending ops is kept.
+	pending interfaces.TaskPendingOpsRepository
 	// redisClient is nil in Lite mode (no Redis), where the builds of one
 	// process are kept apart in liteLocks instead.
 	redisClient *redis.Client
 	liteLocks   sync.Map
-	now         func() time.Time
-	newID       func() string
+	// budgets is what each model's replies were last allowed, by model id.
+	budgets sync.Map
+	// progressEvery is how often a running build says how far it has got.
+	progressEvery time.Duration
+	now           func() time.Time
+	newID         func() string
 }
 
 // NewWikiLearningGraphService keeps a knowledge base's pages, its documents,
-// the models a build asks of and the queue a scheduled build runs on together.
+// the models a build asks of, the queue a scheduled build runs on and the note
+// that says a build is due together.
 func NewWikiLearningGraphService(graphs interfaces.WikiLearningGraphRepository,
 	pages interfaces.WikiPageService, kb interfaces.KnowledgeBaseService,
 	knowledge interfaces.KnowledgeService, models interfaces.ModelService,
-	tasks interfaces.TaskEnqueuer, redisClient *redis.Client,
+	tasks interfaces.TaskEnqueuer, pending interfaces.TaskPendingOpsRepository, redisClient *redis.Client,
 ) interfaces.WikiLearningGraphService {
 	return &wikiLearningGraphService{
 		graphs: graphs, pages: pages, kb: kb, knowledge: knowledge,
-		models: models, tasks: tasks, redisClient: redisClient,
+		models: models, tasks: tasks, pending: pending, redisClient: redisClient,
+		progressEvery: wikiLearningProgressEvery,
 		now: time.Now, newID: uuid.NewString,
 	}
 }
@@ -473,7 +504,7 @@ func (s *wikiLearningGraphService) learningOn(ctx context.Context, kbID string) 
 	return base.UsesLearningGraph(), nil
 }
 
-// Graph is the learning graph a route is cut from.
+// Graph is the learning graph as it stands.
 func (s *wikiLearningGraphService) Graph(ctx context.Context, kbID string,
 ) (*mastery.LearningGraph, bool, error) {
 	on, err := s.learningOn(ctx, kbID)
@@ -490,16 +521,75 @@ func (s *wikiLearningGraphService) Graph(ctx context.Context, kbID string,
 	return state.graph, state.current(), nil
 }
 
+// RouteGraph is the graph a route is cut from, however it stands. Nothing is
+// built or waited for here: a graph is built when the base's files change, and
+// a route designed before that build ends is cut from the graph as it was last
+// built — with the relations it had — rather than from the base's files.
+//
+// standing says how the graph stands beyond that: stale when the pages changed
+// since it was built, and pending while nothing was built whole yet — whether
+// the route is cut from what the build in flight has written so far, or from
+// the base's outline, no page of the graph being there to cut from.
+func (s *wikiLearningGraphService) RouteGraph(ctx context.Context, kbID string,
+) (*mastery.LearningGraph, string, error) {
+	on, err := s.learningOn(ctx, kbID)
+	if err != nil || !on {
+		return nil, "", err
+	}
+	state, err := s.load(ctx, kbID)
+	if err != nil {
+		return nil, "", err
+	}
+	if len(state.graph.Teachable()) == 0 {
+		if state.building(s.now()) {
+			return nil, types.MasteryLearningGraphPending, nil
+		}
+		return nil, "", nil
+	}
+	standing := ""
+	if !state.current() {
+		standing = types.MasteryLearningGraphStale
+		if state.row == nil || state.row.BuiltAt == nil {
+			// Nothing was built whole yet: the route is cut from what the
+			// build in flight, or the one to come, has written so far.
+			standing = types.MasteryLearningGraphPending
+		}
+	}
+	return state.graph, standing, nil
+}
+
+// Status is how the graph stands — its state, when it was last built whole,
+// what it holds and how far a build in flight has got — without its pages and
+// relations: what a page that watches a build reads again and again.
+func (s *wikiLearningGraphService) Status(ctx context.Context, kbID string,
+) (*types.WikiLearningGraphStatus, error) {
+	response, err := s.read(ctx, kbID, false)
+	if err != nil {
+		return nil, err
+	}
+	return &response.WikiLearningGraphStatus, nil
+}
+
 // Describe is the graph as its API reads it.
 func (s *wikiLearningGraphService) Describe(ctx context.Context, kbID string,
+) (*types.WikiLearningGraphResponse, error) {
+	return s.read(ctx, kbID, true)
+}
+
+// read is the graph as its API reads it — how it stands and, asked whole, its
+// teachable pages and the relations between them, none of which are read for
+// a page that only watches a build.
+func (s *wikiLearningGraphService) read(ctx context.Context, kbID string, whole bool,
 ) (*types.WikiLearningGraphResponse, error) {
 	on, err := s.learningOn(ctx, kbID)
 	if err != nil {
 		return nil, err
 	}
 	response := &types.WikiLearningGraphResponse{
-		KnowledgeBaseID: kbID,
-		Pages:           []types.WikiLearningPage{}, Relations: []*types.WikiPageRelation{},
+		WikiLearningGraphStatus: types.WikiLearningGraphStatus{KnowledgeBaseID: kbID},
+	}
+	if whole {
+		response.Pages, response.Relations = []types.WikiLearningPage{}, []*types.WikiPageRelation{}
 	}
 	if !on {
 		response.State = "disabled"
@@ -512,7 +602,12 @@ func (s *wikiLearningGraphService) Describe(ctx context.Context, kbID string,
 	response.State = state.stateName(s.now())
 	if state.row != nil {
 		response.Fingerprint, response.Error, response.BuiltAt = state.row.Fingerprint, state.row.Error, state.row.BuiltAt
+		updated := state.row.UpdatedAt
+		response.UpdatedAt = &updated
 		response.Stats = storedStats(state.row)
+	}
+	if !whole {
+		return response, nil
 	}
 	relations, err := s.graphs.ListRelations(ctx, kbID)
 	if err != nil {
@@ -589,121 +684,115 @@ func (s *wikiLearningGraphService) Candidates(ctx context.Context, kbID, goal st
 	return candidates, nil
 }
 
-// ── bringing the graph up to date ────────────────────────────────────────────
+// ── a running build ─────────────────────────────────────────────────────────
 
-// Ensure brings the learning graph up to date with the pages for a route about
-// to be cut from it, and returns the graph to cut the route from.
-//
-// A graph built before is returned as it was built, with
-// ErrWikiLearningGraphPending: a route is not held up by pages that changed
-// since, and the graph is brought up to date in the background. A graph never
-// built is built here and now while wait allows — a build already in flight is
-// waited for — and once wait runs out the build goes on in the background, and
-// the graph is nil with the same error. A base that switched its graph off is
-// refused with ErrWikiLearningGraphOff.
-func (s *wikiLearningGraphService) Ensure(ctx context.Context, kbID string, model chat.Chat,
-	wait time.Duration,
-) (*mastery.LearningGraph, error) {
-	on, err := s.learningOn(ctx, kbID)
-	if err != nil {
-		return nil, err
-	}
-	if !on {
-		return nil, interfaces.ErrWikiLearningGraphOff
-	}
-	state, err := s.load(ctx, kbID)
-	if err != nil {
-		return nil, err
-	}
-	if len(state.graph.Teachable()) == 0 {
-		return nil, interfaces.ErrWikiLearningGraphEmpty
-	}
-	if state.current() {
-		return state.graph, nil
-	}
-	if builtBefore(state.row) {
-		if !state.building(s.now()) {
-			if err := s.schedule(ctx, s.tenantID(ctx, kbID), kbID, types.LanguageFromContextOrDefault(ctx)); err != nil {
-				logger.Warnf(ctx, "[Mastery] a build of the learning graph of knowledge base %s could not be "+
-					"scheduled: %v", kbID, err)
-			}
-		}
-		return state.graph, fmt.Errorf("%w: the pages changed since the graph was built",
-			interfaces.ErrWikiLearningGraphPending)
-	}
-	if state.building(s.now()) {
-		return s.await(ctx, kbID, wait)
-	}
-	buildCtx, cancel := context.WithTimeout(ctx, wait)
-	defer cancel()
-	graph, _, err := s.build(buildCtx, kbID, s.tenantID(ctx, kbID), model, wikiLearningLanguage(ctx, ""))
-	switch {
-	case err == nil:
-		return graph, nil
-	case errors.Is(err, interfaces.ErrWikiLearningGraphBusy):
-		return s.await(ctx, kbID, wait)
-	case buildCtx.Err() != nil:
-		// The route could not wait for the build: what the build wrote so far
-		// stays with the pages, and the build goes on in the background.
-		s.schedule(ctx, s.tenantID(ctx, kbID), kbID, types.LanguageFromContextOrDefault(ctx))
-		return nil, fmt.Errorf("%w: %v", interfaces.ErrWikiLearningGraphPending, err)
-	}
-	return nil, err
+// learningRun is one task's share of a build: the row it keeps saying the
+// build is running on, what it has counted, the relation calls it keeps, and
+// when it hands the rest to the task that follows it.
+type learningRun struct {
+	// base is the row as a build in flight keeps it: building, and saying when
+	// the graph was last built whole.
+	base     types.WikiLearningGraph
+	deadline time.Time
+	// mu keeps what the run counts, and the relation calls it keeps, to one
+	// writer at a time.
+	mu       sync.Mutex
+	stats    types.WikiLearningGraphStats
+	batches  map[string]*types.WikiLearningBatch
+	answered int
 }
 
-// builtBefore reports whether a knowledge base's learning graph was ever built
-// whole, whatever became of the builds since.
-func builtBefore(row *types.WikiLearningGraph) bool {
-	return row != nil && row.BuiltAt != nil && row.Fingerprint != ""
+// outOfTime reports whether the task's share of the build is at its end: a
+// call started now may not finish inside the task's deadline.
+func (run *learningRun) outOfTime(now time.Time) bool {
+	return !now.Before(run.deadline)
 }
 
-// await is the graph once a build in flight has brought it up to date, or
-// ErrWikiLearningGraphPending when wait ran out first.
-func (s *wikiLearningGraphService) await(ctx context.Context, kbID string, wait time.Duration,
-) (*mastery.LearningGraph, error) {
-	deadline := time.Now().Add(wait)
-	ticker := time.NewTicker(wikiLearningPollInterval)
-	defer ticker.Stop()
-	for {
-		state, err := s.load(ctx, kbID)
-		if err != nil {
-			return nil, err
-		}
-		if state.current() {
-			return state.graph, nil
-		}
-		if !state.building(s.now()) {
-			if state.row != nil && state.row.Status == types.WikiLearningGraphFailed {
-				return nil, fmt.Errorf("the learning graph could not be built: %s", state.row.Error)
-			}
-			break
-		}
-		if !time.Now().Before(deadline) {
-			break
-		}
-		select {
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		case <-ticker.C:
-		}
-	}
-	return nil, interfaces.ErrWikiLearningGraphPending
+// counted adds to what the run has counted, under its lock.
+func (run *learningRun) counted(add func(stats *types.WikiLearningGraphStats)) {
+	run.mu.Lock()
+	defer run.mu.Unlock()
+	add(&run.stats)
 }
 
-// tenantID is the tenant a knowledge base belongs to, as the request knows it
-// or the base says.
-func (s *wikiLearningGraphService) tenantID(ctx context.Context, kbID string) uint64 {
-	if tenantID, ok := types.TenantIDFromContext(ctx); ok {
-		return tenantID
+// inPhase says the build is in a phase of total calls, done of which have
+// settled.
+func (run *learningRun) inPhase(phase string, done, total int, at time.Time) {
+	run.counted(func(stats *types.WikiLearningGraphStats) {
+		stats.Progress = &types.WikiLearningGraphProgress{Phase: phase, Done: done, Total: total, At: at}
+	})
+}
+
+// snapshot is what the run has counted, and the relation calls it keeps, as
+// they stand.
+func (run *learningRun) snapshot() (types.WikiLearningGraphStats, map[string]*types.WikiLearningBatch) {
+	run.mu.Lock()
+	defer run.mu.Unlock()
+	stats := run.stats
+	calls := make(map[string]*types.WikiLearningBatch, len(run.batches))
+	for key, batch := range run.batches {
+		calls[key] = batch
 	}
-	if s.kb == nil {
-		return 0
+	return stats, calls
+}
+
+// adopt takes over the relation calls earlier tasks of the build kept: the
+// ones answered count as answered, the others are asked again.
+func (run *learningRun) adopt(batches map[string]*types.WikiLearningBatch) {
+	run.mu.Lock()
+	defer run.mu.Unlock()
+	run.batches, run.answered = map[string]*types.WikiLearningBatch{}, 0
+	for key, batch := range batches {
+		run.batches[key] = batch
+		if batch.Answered {
+			run.answered++
+		}
 	}
-	base, err := s.kb.GetKnowledgeBaseByIDOnly(ctx, kbID)
-	if err != nil || base == nil {
-		return 0
+}
+
+// call is a relation call the run keeps, by key; nil for none.
+func (run *learningRun) call(key string) *types.WikiLearningBatch {
+	run.mu.Lock()
+	defer run.mu.Unlock()
+	return run.batches[key]
+}
+
+// keep puts a relation call among the run's, and counts it answered when it
+// is and was not.
+func (run *learningRun) keep(batch *types.WikiLearningBatch) {
+	run.mu.Lock()
+	defer run.mu.Unlock()
+	if run.batches == nil {
+		run.batches = map[string]*types.WikiLearningBatch{}
 	}
-	return base.TenantID
+	if before := run.batches[batch.Key]; batch.Answered && (before == nil || !before.Answered) {
+		run.answered++
+		if run.stats.Progress != nil {
+			run.stats.Progress.Done = run.answered
+		}
+	}
+	run.batches[batch.Key] = batch
+}
+
+// answeredCount is how many of the calls the run keeps have been answered.
+func (run *learningRun) answeredCount() int {
+	run.mu.Lock()
+	defer run.mu.Unlock()
+	return run.answered
+}
+
+// unanswered is the plan's calls, in the order given, that no task of the
+// build has answered.
+func (run *learningRun) unanswered(plan []string) []string {
+	run.mu.Lock()
+	defer run.mu.Unlock()
+	left := []string{}
+	for _, key := range plan {
+		if batch := run.batches[key]; batch == nil || !batch.Answered {
+			left = append(left, key)
+		}
+	}
+	return left
 }
 
 // build brings a knowledge base's learning graph up to date with its pages:
@@ -711,6 +800,12 @@ func (s *wikiLearningGraphService) tenantID(ctx context.Context, kbID string) ui
 // relations between those pages are labelled and stored, and the row of the
 // graph says what it was built from. A build already running for the same base
 // is refused, and a graph that is already current is returned as it is.
+//
+// A build is resumable. What a page teaches is kept on the page, and each
+// relation call is kept as it is answered; a task that runs out of its budget
+// — or is cut short by its deadline — leaves what it wrote where it is and
+// ends with errWikiLearningGraphMore rather than a failure, so that the task
+// that follows goes on from there.
 func (s *wikiLearningGraphService) build(ctx context.Context, kbID string, tenantID uint64,
 	model chat.Chat, language string,
 ) (*mastery.LearningGraph, *types.WikiLearningGraphStats, error) {
@@ -735,38 +830,101 @@ func (s *wikiLearningGraphService) build(ctx context.Context, kbID string, tenan
 		}
 		return state.graph, stats, nil
 	}
-	createdAt := s.now()
-	if previous != nil {
-		createdAt = previous.CreatedAt
-	}
-	if err := s.graphs.SaveGraph(ctx, &types.WikiLearningGraph{
+	run := &learningRun{deadline: s.now().Add(wikiLearningRunBudget)}
+	run.base = types.WikiLearningGraph{
 		KnowledgeBaseID: kbID, TenantID: tenantID, Status: types.WikiLearningGraphBuilding,
-		Fingerprint: fingerprintOf(previous), CreatedAt: createdAt, UpdatedAt: s.now(),
-	}); err != nil {
+		UpdatedAt: s.now(),
+	}
+	if previous != nil {
+		run.base.CreatedAt, run.base.Fingerprint = previous.CreatedAt, previous.Fingerprint
+		// When the graph was last built whole is not unmade by a build in
+		// flight: it is what a route is cut from meanwhile.
+		run.base.BuiltAt = previous.BuiltAt
+	}
+	if err := s.graphs.SaveGraph(ctx, &run.base); err != nil {
 		return nil, nil, err
 	}
+	// While the build runs its row says how far it has got — often enough
+	// that the row is believed to be a build in flight, and that a page
+	// reading it sees the build move.
+	stop, stopped := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(stopped)
+		ticker := time.NewTicker(s.progressEvery)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-stop:
+				return
+			case <-ticker.C:
+				s.report(ctx, run)
+			}
+		}
+	}()
+	// settle stops the heartbeat and waits for it, so that no late write of
+	// its own puts the row back to building after the build has said its last
+	// word on it.
+	settle := func() {
+		close(stop)
+		<-stopped
+	}
+	createdAt := run.base.CreatedAt
+	// gaveUp is how a build that cannot go on ends: the row says why, and goes
+	// back to what it said before — a build cut short is not a graph that
+	// could not be built, and the next one takes up where this stopped. Nothing
+	// is left to ask for it again: the task is retried by its queue, and after
+	// that the graph is built again when the base's files next change.
 	gaveUp := func(cause error) (*mastery.LearningGraph, *types.WikiLearningGraphStats, error) {
+		settle()
 		s.fail(ctx, kbID, tenantID, createdAt, previous, cause)
 		return nil, nil, cause
 	}
-	// The wiki's own fan-out governs how many calls the build makes at once.
+	// handedOn is a build at the end of this task's share with work left.
+	handedOn := func(cause error) (*mastery.LearningGraph, *types.WikiLearningGraphStats, error) {
+		settle()
+		s.report(ctx, run)
+		stats, _ := run.snapshot()
+		logger.Infof(ctx, "[Mastery] the build of the learning graph of knowledge base %s hands the rest on: %v",
+			kbID, cause)
+		return nil, &stats, errWikiLearningGraphMore
+	}
+	cutShort := func(err error) bool {
+		return errors.Is(err, errWikiLearningGraphMore) || errors.Is(err, context.Canceled) ||
+			errors.Is(err, context.DeadlineExceeded)
+	}
+
 	pageWorkers, relationWorkers := s.parallel(ctx, kbID)
-	stats := &types.WikiLearningGraphStats{}
-	if err := s.annotate(ctx, kbID, state.rows, model, language, pageWorkers, stats); err != nil {
+	if err := s.annotate(ctx, kbID, state.rows, model, language, pageWorkers, run); err != nil {
+		if cutShort(err) {
+			return handedOn(err)
+		}
 		return gaveUp(err)
 	}
 	// The pages are read again with what the calls wrote onto them.
 	if state, err = s.load(ctx, kbID); err != nil {
+		if cutShort(err) {
+			return handedOn(err)
+		}
 		return gaveUp(err)
 	}
-	relations, err := s.label(ctx, kbID, tenantID, state, model, language, relationWorkers, stats)
+	relations, missed, err := s.label(ctx, kbID, tenantID, state, model, language, relationWorkers, run)
 	if err != nil {
+		if cutShort(err) {
+			return handedOn(err)
+		}
 		return gaveUp(err)
 	}
+	run.counted(func(stats *types.WikiLearningGraphStats) { stats.Missed += missed })
 	if err := s.graphs.ReplaceRelations(ctx, tenantID, kbID, relations); err != nil {
+		if cutShort(err) {
+			return handedOn(err)
+		}
 		return gaveUp(err)
 	}
 	if state, err = s.load(ctx, kbID); err != nil {
+		if cutShort(err) {
+			return handedOn(err)
+		}
 		return gaveUp(err)
 	}
 	pages := state.graph.Teachable()
@@ -781,34 +939,64 @@ func (s *wikiLearningGraphService) build(ctx context.Context, kbID string, tenan
 		logger.Infof(ctx, "[Mastery] %d requires edges of knowledge base %s ran in a circle and were dropped",
 			len(broken), kbID)
 	}
-	stats.Pages, stats.Teachable, stats.CyclesBroken = len(state.graph.Pages), len(pages), len(broken)
-	for _, page := range pages {
-		stats.Ideas += len(page.Ideas)
-	}
-	stats.Relations = len(state.graph.Relations)
-	for _, relation := range state.graph.Relations {
-		if relation.Relation == mastery.RelationRequires {
-			stats.Requires++
+	run.counted(func(stats *types.WikiLearningGraphStats) {
+		stats.Pages, stats.Teachable, stats.CyclesBroken = len(state.graph.Pages), len(pages), len(broken)
+		for _, page := range pages {
+			stats.Ideas += len(page.Ideas)
 		}
-	}
+		stats.Relations = len(state.graph.Relations)
+		for _, relation := range state.graph.Relations {
+			if relation.Relation == mastery.RelationRequires {
+				stats.Requires++
+			}
+		}
+		// What was read was read whole: how far the build had got is no longer
+		// what its row is for.
+		stats.Progress = nil
+	})
+	stats, _ := run.snapshot()
 	encoded, err := json.Marshal(stats)
 	if err != nil {
 		return gaveUp(err)
 	}
+	settle()
 	builtAt := s.now()
 	if err := s.graphs.SaveGraph(ctx, &types.WikiLearningGraph{
 		KnowledgeBaseID: kbID, TenantID: tenantID, Status: types.WikiLearningGraphReady,
 		Fingerprint: state.graph.Fingerprint, Stats: types.JSON(encoded), BuiltAt: &builtAt,
 		CreatedAt: createdAt, UpdatedAt: builtAt,
 	}); err != nil {
-		return gaveUp(err)
+		s.fail(ctx, kbID, tenantID, createdAt, previous, err)
+		return nil, nil, err
 	}
 	logger.Infof(ctx,
 		"[Mastery] the learning graph of knowledge base %s was built: pages=%d teachable=%d ideas=%d "+
 			"relations=%d requires=%d cycles_broken=%d calls=%d",
 		kbID, stats.Pages, stats.Teachable, stats.Ideas, stats.Relations, stats.Requires,
 		stats.CyclesBroken, stats.Calls)
-	return state.graph, stats, nil
+	return state.graph, &stats, nil
+}
+
+// report writes the row of a running build with how far it has got. The write
+// is not held to the task's own context: a build cut short by its deadline
+// still says where it stopped.
+func (s *wikiLearningGraphService) report(ctx context.Context, run *learningRun) {
+	stats, _ := run.snapshot()
+	if stats.Progress == nil {
+		return
+	}
+	encoded, err := json.Marshal(stats)
+	if err != nil {
+		return
+	}
+	writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
+	row := run.base
+	row.Stats, row.UpdatedAt = types.JSON(encoded), s.now()
+	if err := s.graphs.SaveGraph(writeCtx, &row); err != nil {
+		logger.Warnf(ctx, "[Mastery] the build of the learning graph of knowledge base %s could not say how "+
+			"far it had got: %v", run.base.KnowledgeBaseID, err)
+	}
 }
 
 // fail records why a build gave up, for the next one to read and the API to
@@ -842,9 +1030,10 @@ func (s *wikiLearningGraphService) fail(ctx context.Context, kbID string, tenant
 // what is not, is written down as that, so it is not asked again. A page whose
 // annotation was read from the version it still has is not read again. A call
 // that fails costs its page this build; more failing than answering is a build
-// that did not take. workers is how many calls are made at once.
+// that did not take. A task that runs out of its budget leaves what it has not
+// asked to the task that follows. workers is how many calls are made at once.
 func (s *wikiLearningGraphService) annotate(ctx context.Context, kbID string, rows []*types.WikiPage,
-	model chat.Chat, language string, workers int, stats *types.WikiLearningGraphStats,
+	model chat.Chat, language string, workers int, run *learningRun,
 ) error {
 	var entities, pending []*types.WikiPage
 	for _, row := range rows {
@@ -864,8 +1053,15 @@ func (s *wikiLearningGraphService) annotate(ctx context.Context, kbID string, ro
 	for start := 0; start < len(entities); start += wikiLearningTriageSize {
 		triage = append(triage, entities[start:min(start+wikiLearningTriageSize, len(entities))])
 	}
+	// The phase is told in two steps, each a share of the calls that have
+	// settled: the calls that sort the entities, then the calls that read a
+	// page. out says the task's share is at its end and nothing more should be
+	// started.
+	var sorted, read atomic.Int64
+	out := func() bool { return ctx.Err() != nil || run.outOfTime(s.now()) }
+	run.inPhase(types.WikiLearningPhasePages, 0, len(triage), s.now())
 	inParallel(len(triage), workers, func(index int) {
-		if ctx.Err() != nil {
+		if out() {
 			return
 		}
 		shown := make([]mastery.TriagePage, 0, len(triage[index]))
@@ -873,42 +1069,44 @@ func (s *wikiLearningGraphService) annotate(ctx context.Context, kbID string, ro
 			shown = append(shown, mastery.TriagePage{Slug: row.Slug, Title: row.Title, Summary: row.Summary})
 		}
 		calls.Add(1)
-		reply, err := s.ask(ctx, model, wikiLearningAnnotationTokens,
-			mastery.TeachablePrompt(language, shown))
+		reply, err := s.ask(ctx, model, wikiLearningAnnotationTokens, mastery.TeachablePrompt(language, shown))
 		if err != nil {
 			failed.Add(1)
 			logger.Warnf(ctx, "[Mastery] the pages that can be learned of knowledge base %s could not be "+
 				"sorted (%d pages): %v", kbID, len(shown), err)
-			return
-		}
-		worthLearning := map[string]bool{}
-		for _, slug := range mastery.ReadTeachableSlugs(reply) {
-			worthLearning[slug] = true
-		}
-		for _, row := range triage[index] {
-			if worthLearning[row.Slug] {
-				mu.Lock()
-				pending = append(pending, row)
-				mu.Unlock()
-				continue
+		} else {
+			worthLearning := map[string]bool{}
+			for _, slug := range mastery.ReadTeachableSlugs(reply) {
+				worthLearning[slug] = true
 			}
-			// Not something to learn, and written down as that: the page is
-			// not asked about again until it changes.
-			if err := s.writeLearning(ctx, kbID, row, types.WikiPageLearning{
-				KeyIdeas: []types.WikiPageIdea{}, Teachable: false, Version: row.Version,
-			}); err != nil {
-				logger.Warnf(ctx, "[Mastery] what wiki page %s is could not be written: %v", row.Slug, err)
+			for _, row := range triage[index] {
+				if worthLearning[row.Slug] {
+					mu.Lock()
+					pending = append(pending, row)
+					mu.Unlock()
+					continue
+				}
+				// Not something to learn, and written down as that: the page is
+				// not asked about again until it changes.
+				if err := s.writeLearning(ctx, kbID, row, types.WikiPageLearning{
+					KeyIdeas: []types.WikiPageIdea{}, Teachable: false, Version: row.Version,
+				}); err != nil {
+					logger.Warnf(ctx, "[Mastery] what wiki page %s is could not be written: %v", row.Slug, err)
+				}
 			}
 		}
+		sorted.Add(1)
+		run.inPhase(types.WikiLearningPhasePages, int(sorted.Load()), len(triage), s.now())
 	})
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
+	run.inPhase(types.WikiLearningPhasePages, 0, len(pending), s.now())
 	inParallel(len(pending), workers, func(index int) {
-		row := pending[index]
-		if ctx.Err() != nil {
+		if out() {
 			return
 		}
+		row := pending[index]
 		calls.Add(1)
 		annotation, err := s.readAnnotation(ctx, model, language, row)
 		if err == nil {
@@ -919,22 +1117,25 @@ func (s *wikiLearningGraphService) annotate(ctx context.Context, kbID string, ro
 				failed.Add(1)
 				logger.Warnf(ctx, "[Mastery] what wiki page %s teaches could not be read: %v", row.Slug, err)
 			}
-			return
+		} else {
+			run.counted(func(stats *types.WikiLearningGraphStats) { stats.Annotated++ })
 		}
-		mu.Lock()
-		stats.Annotated++
-		mu.Unlock()
+		read.Add(1)
+		run.inPhase(types.WikiLearningPhasePages, int(read.Load()), len(pending), s.now())
 	})
-	stats.Calls = int(calls.Load())
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
+	run.counted(func(stats *types.WikiLearningGraphStats) { stats.Calls = int(calls.Load()) })
 	if attempted := calls.Load(); attempted > 0 && failed.Load()*2 > attempted {
 		return fmt.Errorf("%w: %d of %d calls failed", errWikiLearningGraphUnanswered, failed.Load(), attempted)
 	}
 	// A page whose call failed is read again by the next build: the graph is
 	// not current until one answers.
-	stats.Missed += int(failed.Load())
+	run.counted(func(stats *types.WikiLearningGraphStats) { stats.Missed += int(failed.Load()) })
+	if sorted.Load() < int64(len(triage)) || read.Load() < int64(len(pending)) {
+		return errWikiLearningGraphMore
+	}
 	return nil
 }
 
@@ -990,16 +1191,45 @@ func (s *wikiLearningGraphService) writeLearning(ctx context.Context, kbID strin
 	return nil
 }
 
+// learningBatchCandidate and learningBatchRelation are a relation call's pairs
+// and what it answered, as its row keeps them.
+type learningBatchCandidate struct {
+	A     string   `json:"a"`
+	B     string   `json:"b"`
+	Hints []string `json:"hints,omitempty"`
+}
+
+type learningBatchRelation struct {
+	Source    string  `json:"source"`
+	Target    string  `json:"target"`
+	Relation  string  `json:"relation"`
+	Weight    float64 `json:"weight"`
+	Rationale string  `json:"rationale,omitempty"`
+}
+
+// rowJSON is a value as a row keeps it; what cannot be encoded is kept as
+// nothing.
+func rowJSON(value any) types.JSON {
+	encoded, err := json.Marshal(value)
+	if err != nil {
+		return types.JSON("[]")
+	}
+	return types.JSON(encoded)
+}
+
 // label has the relations between the pages that can be learned named: the
 // pages are shown to a model in batches, each beside the ones a relation may
-// hold with, and what comes back is kept once per edge. workers is how many
-// batches are asked at once.
+// hold with, and what comes back is kept once per edge. Each call is kept as
+// it is answered, by what it was shown: a build that comes back for the graph
+// — cut short before, or asked again after a page changed — asks only the
+// calls no task of it has answered, and a call whose pages have not changed is
+// not asked again. workers is how many batches are asked at once.
 func (s *wikiLearningGraphService) label(ctx context.Context, kbID string, tenantID uint64,
-	state *learningState, model chat.Chat, language string, workers int, stats *types.WikiLearningGraphStats,
-) ([]*types.WikiPageRelation, error) {
+	state *learningState, model chat.Chat, language string, workers int, run *learningRun,
+) ([]*types.WikiPageRelation, int, error) {
 	pages := state.graph.Teachable()
 	if len(pages) < 2 {
-		return nil, nil
+		return nil, 0, nil
 	}
 	bySlug := map[string]*mastery.LearningPage{}
 	known := map[string]bool{}
@@ -1015,43 +1245,145 @@ func (s *wikiLearningGraphService) label(ctx context.Context, kbID string, tenan
 	}
 	batches := mastery.LearningBatches(pages,
 		mastery.LearningCandidates(pages, links, wikiLearningNeighbours), wikiLearningBatchSize)
-	labelled := make([][]mastery.LearningRelation, len(batches))
-	var calls, failed atomic.Int64
-	inParallel(len(batches), workers, func(index int) {
-		if ctx.Err() != nil {
-			return
+	// The plan is keyed by what its calls are shown: two calls shown the same
+	// are one.
+	at := map[string]int{}
+	for index, batch := range batches {
+		key := mastery.LearningBatchKey(batch)
+		if _, seen := at[key]; !seen {
+			at[key] = index
 		}
+	}
+	plan := make([]string, 0, len(at))
+	for key := range at {
+		plan = append(plan, key)
+	}
+	sort.Strings(plan)
+	stored, err := s.graphs.ListLearningBatches(ctx, kbID)
+	if err != nil {
+		return nil, 0, err
+	}
+	kept, stale := map[string]*types.WikiLearningBatch{}, []string{}
+	for _, batch := range stored {
+		if _, inPlan := at[batch.Key]; inPlan {
+			kept[batch.Key] = batch
+			continue
+		}
+		// A call no build would make now — a page changed since — is kept no
+		// longer: it stood for what it was shown, and that is gone.
+		stale = append(stale, batch.Key)
+	}
+	if err := s.graphs.DeleteLearningBatches(ctx, kbID, stale); err != nil {
+		logger.Warnf(ctx, "[Mastery] %d relation calls of knowledge base %s that no build would make could "+
+			"not be removed: %v", len(stale), kbID, err)
+	}
+	run.adopt(kept)
+	run.inPhase(types.WikiLearningPhaseRelations, run.answeredCount(), len(plan), s.now())
+	var calls atomic.Int64
+	// askOne makes one call of the plan and keeps what it came to. It reports
+	// whether the call answered: one that failed is asked again, in this task
+	// or the one that follows, and is counted missed only when none answers.
+	askOne := func(key string) bool {
+		batch := batches[at[key]]
+		shown := make([]string, 0, len(batch.Pages))
+		for _, page := range batch.Pages {
+			shown = append(shown, page.Slug)
+		}
+		pairs := make([]learningBatchCandidate, 0, len(batch.Candidates))
+		for _, candidate := range batch.Candidates {
+			pairs = append(pairs, learningBatchCandidate{A: candidate.A, B: candidate.B, Hints: candidate.Hints})
+		}
+		row := &types.WikiLearningBatch{
+			KnowledgeBaseID: kbID, Key: key, TenantID: tenantID,
+			Pages: rowJSON(shown), Candidates: rowJSON(pairs),
+		}
+		if before := run.call(key); before != nil {
+			row.Calls = before.Calls
+		}
+		row.Calls++
 		calls.Add(1)
-		reply, err := s.ask(ctx, model, wikiLearningRelationTokens,
-			mastery.RelationsPrompt(language, batches[index]))
+		reply, err := s.ask(ctx, model, wikiLearningRelationTokens, mastery.RelationsPrompt(language, batch))
 		if err != nil {
 			if ctx.Err() == nil {
-				failed.Add(1)
 				logger.Warnf(ctx, "[Mastery] the relations of %d wiki pages of knowledge base %s could not "+
-					"be read: %v", len(batches[index].Pages), kbID, err)
+					"be read: %v", len(batch.Pages), kbID, err)
 			}
-			return
+			// Nothing is kept of a call that failed: it is asked again, in this
+			// task or the one that follows.
+			return false
 		}
-		labelled[index] = mastery.ReadLearningRelations(reply, known)
-	})
-	stats.Calls += int(calls.Load())
-	if ctx.Err() != nil {
-		return nil, ctx.Err()
+		relations := make([]learningBatchRelation, 0)
+		for _, relation := range mastery.ReadLearningRelations(reply, known) {
+			relations = append(relations, learningBatchRelation{
+				Source: relation.Source, Target: relation.Target, Relation: relation.Relation,
+				Weight: relation.Weight, Rationale: relation.Rationale,
+			})
+		}
+		row.Answered, row.Relations = true, rowJSON(relations)
+		if err := s.graphs.SaveLearningBatch(ctx, row); err != nil {
+			logger.Warnf(ctx, "[Mastery] what a relation call of knowledge base %s answered could not be "+
+				"kept: %v", kbID, err)
+			return false
+		}
+		run.keep(row)
+		return true
 	}
-	if attempted, missed := calls.Load(), failed.Load(); attempted > 0 && missed == attempted {
-		return nil, fmt.Errorf("%w: %d of %d calls failed", errWikiLearningGraphUnanswered, missed, attempted)
+	// A call that failed is asked again, once, in the same task.
+	for pass := 0; pass < 2; pass++ {
+		pending := run.unanswered(plan)
+		if len(pending) == 0 {
+			break
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, 0, err
+		}
+		if run.outOfTime(s.now()) {
+			return nil, 0, errWikiLearningGraphMore
+		}
+		var saved, failed atomic.Int64
+		inParallel(len(pending), workers, func(index int) {
+			if ctx.Err() != nil || run.outOfTime(s.now()) {
+				return // left to the task that follows
+			}
+			if askOne(pending[index]) {
+				saved.Add(1)
+			} else {
+				failed.Add(1)
+			}
+		})
+		if err := ctx.Err(); err != nil {
+			return nil, 0, err
+		}
+		if pass == 0 && saved.Load() == 0 && failed.Load() == int64(len(pending)) {
+			// Nothing came back of the whole plan: no call of it is asked twice.
+			break
+		}
 	}
-	// A batch that failed is asked again by the next build: what it was to
-	// name is missing until one answers.
-	stats.Missed += int(failed.Load())
+	// More of the plan left unanswered than answered is a build the model did
+	// not take — counted against the whole plan, so that one call that fails
+	// again and again is missed, not a build that never ends.
+	if left := run.unanswered(plan); len(left) > 0 && len(left)*2 > len(plan) {
+		return nil, 0, fmt.Errorf("%w: %d of %d calls failed", errWikiLearningGraphUnanswered, len(left), len(plan))
+	}
+	_, callsKept := run.snapshot()
 	// One edge is kept once: of two readings of it, the firmer.
 	firmest := map[string]*mastery.LearningRelation{}
-	for _, batch := range labelled {
-		for _, relation := range batch {
-			key := relation.Source + "\x00" + relation.Target + "\x00" + relation.Relation
-			if kept := firmest[key]; kept == nil || relation.Weight > kept.Weight {
-				relation := relation
-				firmest[key] = &relation
+	for _, key := range plan {
+		batch := callsKept[key]
+		if batch == nil || !batch.Answered {
+			continue
+		}
+		held := []learningBatchRelation{}
+		if json.Unmarshal(batch.Relations, &held) != nil {
+			continue
+		}
+		for _, relation := range held {
+			edge := relation.Source + "\x00" + relation.Target + "\x00" + relation.Relation
+			if keptRelation := firmest[edge]; keptRelation == nil || relation.Weight > keptRelation.Weight {
+				firmest[edge] = &mastery.LearningRelation{
+					Source: relation.Source, Target: relation.Target, Relation: relation.Relation,
+					Weight: relation.Weight, Rationale: relation.Rationale,
+				}
 			}
 		}
 	}
@@ -1080,23 +1412,79 @@ func (s *wikiLearningGraphService) label(ctx context.Context, kbID string, tenan
 		}
 		return rows[i].Relation < rows[j].Relation
 	})
-	return rows, nil
+	run.counted(func(stats *types.WikiLearningGraphStats) { stats.Calls += int(calls.Load()) })
+	// A call no task answered is missed: the graph is not current until one
+	// does, and the next build asks it again.
+	return rows, len(run.unanswered(plan)), nil
+}
+
+// ── asking the model ────────────────────────────────────────────────────────
+
+// replyBudget is what one reply to model is allowed: the model's own maximum,
+// as it declares it or as the catalogue knows it. A reasoning model spends
+// part of its budget before its answer, and a cap below what the reasoning
+// needs returns no answer at all; a fixed cap is what a build was cut off by.
+// A model that declares no maximum is allowed wikiLearningWideTokens, and a
+// provider that refuses it is asked again within fallback, and allowed that
+// from then on.
+func (s *wikiLearningGraphService) replyBudget(ctx context.Context, model chat.Chat, fallback int) int {
+	id := model.GetModelID()
+	if allowed, ok := s.budgets.Load(id); ok {
+		return allowed.(int)
+	}
+	allowed := 0
+	if s.models != nil {
+		if info, err := s.models.GetModelByID(ctx, id); err == nil && info != nil {
+			allowed = modelMaxOutputTokens(info)
+		}
+	}
+	if allowed <= 0 {
+		allowed = wikiLearningWideTokens
+	}
+	s.budgets.Store(id, allowed)
+	return allowed
+}
+
+// refusedBudget reports whether a provider refused a request for the completion
+// budget it asked, as its error says so.
+func refusedBudget(err error) bool {
+	message := strings.ToLower(err.Error())
+	for _, field := range []string{"max_tokens", "max_completion_tokens", "max_output_tokens"} {
+		if strings.Contains(message, field) {
+			return true
+		}
+	}
+	return false
 }
 
 // ask is one request of a build: the prompt as a user message, answered with
 // the reply's text. A reply that carries no JSON is asked for again with its
 // reasoning off, as a reasoning model may spend its budget before its answer.
-func (s *wikiLearningGraphService) ask(ctx context.Context, model chat.Chat, tokens int, prompt string,
+func (s *wikiLearningGraphService) ask(ctx context.Context, model chat.Chat, fallback int, prompt string,
 ) (string, error) {
 	last := ""
-	options := &chat.ChatOptions{Temperature: wikiLearningTemperature, MaxTokens: tokens}
+	options := &chat.ChatOptions{Temperature: wikiLearningTemperature, MaxTokens: s.replyBudget(ctx, model, fallback)}
+	wide := true
+	call := func() (*types.ChatResponse, error) {
+		messages := []chat.Message{{Role: "user", Content: prompt}}
+		reply, err := model.Chat(types.WithLLMCallMetadata(ctx, wikiLearningPurpose, ""), messages, options)
+		if err == nil || !wide || !refusedBudget(err) {
+			return reply, err
+		}
+		// The provider would not take the budget the model's maximum allowed:
+		// it is asked again within the fallback, which is what the model is
+		// allowed from now on.
+		wide = false
+		s.budgets.Store(model.GetModelID(), fallback)
+		options.MaxTokens = fallback
+		return model.Chat(types.WithLLMCallMetadata(ctx, wikiLearningPurpose, ""), messages, options)
+	}
 	for attempt := 0; attempt < 2; attempt++ {
 		if attempt > 0 {
 			off := false
 			options.Thinking = &off
 		}
-		reply, err := model.Chat(types.WithLLMCallMetadata(ctx, wikiLearningPurpose, ""),
-			[]chat.Message{{Role: "user", Content: prompt}}, options)
+		reply, err := call()
 		if err != nil {
 			return "", err
 		}
@@ -1169,18 +1557,7 @@ func (s *wikiLearningGraphService) acquire(ctx context.Context, kbID string) (fu
 	}, true
 }
 
-// Rebuild schedules a build of the graph in the background; a base that
-// switched its graph off is refused.
-func (s *wikiLearningGraphService) Rebuild(ctx context.Context, kbID string) error {
-	on, err := s.learningOn(ctx, kbID)
-	if err != nil {
-		return err
-	}
-	if !on {
-		return interfaces.ErrWikiLearningGraphOff
-	}
-	return s.schedule(ctx, s.tenantID(ctx, kbID), kbID, types.LanguageFromContextOrDefault(ctx))
-}
+// ── when a build is due ─────────────────────────────────────────────────────
 
 // wikiLearningWindow is the time in which the builds asked of one knowledge
 // base are one scheduled build.
@@ -1208,15 +1585,11 @@ func learningRecheckID(kbID string, now time.Time) string {
 	return learningWindowID("recheck:", kbID, now)
 }
 
-// EnqueueLearningGraph puts a build of a knowledge base's learning graph on the
-// wiki queue for the wiki pool to run. A build already waiting for the same id
-// is had rather than an error.
-func EnqueueLearningGraph(ctx context.Context, task interfaces.TaskEnqueuer,
-	tenantID uint64, kbID, language string,
-) error {
-	return enqueueLearningGraph(ctx, task, WikiLearningGraphPayload{
-		TenantID: tenantID, KnowledgeBaseID: kbID, Language: language,
-	}, learningTaskID(kbID, time.Now()), 0)
+// learningContinuationID is the id of the task that takes up a build the task
+// before it handed on — of its own, so that it is not taken for the task that
+// handed on, whose id the queue still holds.
+func learningContinuationID(kbID string, now time.Time) string {
+	return learningWindowID("continue:", kbID, now)
 }
 
 // enqueueLearningGraph puts one build on the wiki queue under the id it is
@@ -1260,40 +1633,13 @@ func (s *wikiLearningGraphService) schedule(ctx context.Context, tenantID uint64
 	}, learningTaskID(kbID, s.now()), 0)
 }
 
-// parallel is how many calls of each kind a build of a knowledge base makes at
-// once: the calls that read its pages, and the calls that label the relations
-// between them. Both are the wiki's own fan-out, read off the base's
-// configuration, so the settings that govern how its wiki is written govern
-// what is read of it.
-func (s *wikiLearningGraphService) parallel(ctx context.Context, kbID string) (pages, relations int) {
-	var config *types.WikiConfig
-	if s.kb != nil {
-		if base, err := s.kb.GetKnowledgeBaseByIDOnly(ctx, kbID); err == nil && base != nil {
-			config = base.WikiConfig
-		}
-	}
-	return config.IngestMapParallelOrDefault(types.DefaultWikiIngestParallel),
-		config.IngestReduceParallelOrDefault(types.DefaultWikiIngestParallel)
-}
-
-// FollowFinalize schedules a build for the wiki a finalize pass just brought to
-// order. A wiki that finished changing is a graph to bring up to date; one
-// whose graph is already current is asked nothing.
-func (s *wikiLearningGraphService) FollowFinalize(ctx context.Context, payload []byte) {
-	var finalize WikiLearningGraphPayload
-	if err := json.Unmarshal(payload, &finalize); err != nil || finalize.KnowledgeBaseID == "" {
-		return
-	}
-	if err := s.schedule(ctx, finalize.TenantID, finalize.KnowledgeBaseID, finalize.Language); err != nil {
-		logger.Warnf(ctx, "[Mastery] a build of the learning graph of knowledge base %s could not be "+
-			"scheduled: %v", finalize.KnowledgeBaseID, err)
-	}
-}
-
 // Handle is the task a scheduled build runs on: the graph is brought up to
-// date with the pages by the model the wiki is kept with, and a build that
-// fails is had again, for as long as the task may be retried. A build asked of
-// a base that switched its graph off since builds nothing.
+// date with the pages by the model the wiki is kept with, from what the tasks
+// before it answered. A build with more work than fits its task hands the rest
+// to the task that follows it, and one cut short by its deadline does the
+// same. A build that fails is had again, for as long as the task may be
+// retried, and goes on from what was answered. A build asked of a base that
+// switched its graph off since builds nothing.
 func (s *wikiLearningGraphService) Handle(ctx context.Context, t *asynq.Task) error {
 	var payload WikiLearningGraphPayload
 	if err := json.Unmarshal(t.Payload(), &payload); err != nil {
@@ -1313,6 +1659,9 @@ func (s *wikiLearningGraphService) Handle(ctx context.Context, t *asynq.Task) er
 		}
 		payload.TenantID = base.TenantID
 		if !base.UsesLearningGraph() {
+			// Nothing is built of a base that switched its graph off, and no
+			// note is left saying it is due.
+			_, _ = s.claimDue(ctx, payload.KnowledgeBaseID)
 			return nil
 		}
 	}
@@ -1322,17 +1671,144 @@ func (s *wikiLearningGraphService) Handle(ctx context.Context, t *asynq.Task) er
 	}
 	_, _, err = s.build(ctx, payload.KnowledgeBaseID, payload.TenantID, model,
 		wikiLearningLanguage(ctx, payload.Language))
-	if errors.Is(err, interfaces.ErrWikiLearningGraphBusy) {
+	switch {
+	case err == nil:
+		return nil
+	case errors.Is(err, errWikiLearningGraphMore):
+		// This task's share of the build is at its end: the rest is the next
+		// task's, and starts as soon as the queue takes it.
+		return s.continueBuild(ctx, payload, 0)
+	case errors.Is(err, interfaces.ErrWikiLearningGraphBusy):
 		// Another build has the base, and may have read its pages before
 		// whatever asked for this one: a build is left waiting for when it is
 		// done, and asks nothing if nothing changed since it read.
-		if err := enqueueLearningGraph(ctx, s.tasks, payload,
-			learningRecheckID(payload.KnowledgeBaseID, s.now()), wikiLearningRecheckDelay); err != nil {
-			return fmt.Errorf("wiki learning graph: schedule the build another kept waiting: %w", err)
-		}
-		return nil
+		return s.continueBuild(ctx, payload, wikiLearningRecheckDelay)
+	case ctx.Err() != nil:
+		// Cut short by the task's deadline: what it wrote stays, and the build
+		// goes on from there.
+		return s.continueBuild(ctx, payload, 0)
 	}
 	return err
+}
+
+// continueBuild puts the rest of a build on the wiki queue: at once, in the
+// task that follows the one whose share is at its end, or after delay when
+// another build holds the base. The task's own context may be spent by then,
+// so the queue is asked on one of its own.
+func (s *wikiLearningGraphService) continueBuild(ctx context.Context, payload WikiLearningGraphPayload,
+	delay time.Duration,
+) error {
+	writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
+	id := learningContinuationID(payload.KnowledgeBaseID, s.now())
+	if delay > 0 {
+		id = learningRecheckID(payload.KnowledgeBaseID, s.now())
+	}
+	if err := enqueueLearningGraph(writeCtx, s.tasks, payload, id, delay); err != nil {
+		return fmt.Errorf("wiki learning graph: schedule the rest of the build: %w", err)
+	}
+	return nil
+}
+
+// claimDue takes the notes that say a base's files changed since its graph was
+// last built, and says how many stood. The finalize pass that follows a
+// document's batch claims them, so that the build it asks for is the one that
+// answers for those documents: a note added while that build runs is left for
+// the pass that follows it.
+func (s *wikiLearningGraphService) claimDue(ctx context.Context, kbID string) (int, error) {
+	if s.pending == nil {
+		return 0, nil
+	}
+	claimed := 0
+	for {
+		rows, err := s.pending.PeekBatch(ctx, types.TypeWikiLearningGraph, wikiTaskScope, kbID, dueClaimAtOnce)
+		if err != nil {
+			return claimed, err
+		}
+		ids := make([]int64, 0, len(rows))
+		for _, row := range rows {
+			if row != nil {
+				ids = append(ids, row.ID)
+			}
+		}
+		if err := s.pending.DeleteByIDs(ctx, ids); err != nil {
+			return claimed, err
+		}
+		claimed += len(ids)
+		if len(rows) < dueClaimAtOnce {
+			return claimed, nil
+		}
+	}
+}
+
+// dueClaimAtOnce is how many notes that a base's graph is due are claimed at
+// once: one stands per document added or parsed again since the last build.
+const dueClaimAtOnce = 500
+
+// FollowFinalize schedules a build for the wiki a finalize pass just brought
+// to order, read off the pass's payload — when a document was added to the
+// base, or parsed again, since its graph was last built. The notes standing
+// when the pass reached here are claimed by it, so that the build it asks for
+// answers for those documents and no other: a document added while that build
+// runs leaves its own note, and the pass that follows it asks for another. The
+// graph is a snapshot of the base's files: a wiki that changed in no such way,
+// by a page edited or a document deleted, is asked nothing.
+func (s *wikiLearningGraphService) FollowFinalize(ctx context.Context, payload []byte) {
+	var finalize WikiLearningGraphPayload
+	if err := json.Unmarshal(payload, &finalize); err != nil || finalize.KnowledgeBaseID == "" {
+		return
+	}
+	if s.pending != nil {
+		due, err := s.claimDue(ctx, finalize.KnowledgeBaseID)
+		if err != nil {
+			logger.Warnf(ctx, "[Mastery] the notes that the learning graph of knowledge base %s is due could "+
+				"not be claimed, so it is not built after this finalize pass: %v", finalize.KnowledgeBaseID, err)
+			return
+		}
+		if due == 0 {
+			return
+		}
+	}
+	if err := s.schedule(ctx, finalize.TenantID, finalize.KnowledgeBaseID, finalize.Language); err != nil {
+		logger.Warnf(ctx, "[Mastery] a build of the learning graph of knowledge base %s could not be "+
+			"scheduled: %v", finalize.KnowledgeBaseID, err)
+	}
+}
+
+// markLearningGraphDue notes that a document is on its way into a base's wiki.
+// The base's learning graph is a snapshot of its files: it is built again once
+// the wiki settles after the document — and by nothing else. The note is a row
+// of the pending-ops queue, read by the finalize pass that follows the
+// document's batch and removed by the build it asks for.
+func markLearningGraphDue(ctx context.Context, pending interfaces.TaskPendingOpsRepository,
+	tenantID uint64, kbID string,
+) {
+	if pending == nil {
+		return
+	}
+	if err := pending.Enqueue(ctx, &types.TaskPendingOp{
+		TenantID: tenantID, TaskType: types.TypeWikiLearningGraph, Scope: wikiTaskScope, ScopeID: kbID,
+		Op: wikiLearningDueOp, DedupKey: wikiLearningDueKey, Payload: json.RawMessage(`{}`),
+	}); err != nil {
+		logger.Warnf(ctx, "wiki ingest: it could not be noted that the learning graph of KB %s is due: %v",
+			kbID, err)
+	}
+}
+
+// parallel is how many calls of each kind a build of a knowledge base makes at
+// once: the calls that read its pages, and the calls that label the relations
+// between them. Both are the wiki's own fan-out, read off the base's
+// configuration, so the settings that govern how its wiki is written govern
+// what is read of it.
+func (s *wikiLearningGraphService) parallel(ctx context.Context, kbID string) (pages, relations int) {
+	var config *types.WikiConfig
+	if s.kb != nil {
+		if base, err := s.kb.GetKnowledgeBaseByIDOnly(ctx, kbID); err == nil && base != nil {
+			config = base.WikiConfig
+		}
+	}
+	return config.IngestMapParallelOrDefault(types.DefaultWikiIngestParallel),
+		config.IngestReduceParallelOrDefault(types.DefaultWikiIngestParallel)
 }
 
 // wikiModel is the chat model a scheduled build asks of: the one the wiki is
@@ -1376,12 +1852,4 @@ func wikiLearningLanguage(ctx context.Context, named string) string {
 		return "zh-TW"
 	}
 	return named
-}
-
-// fingerprintOf is what a row was built from; empty for a graph never built.
-func fingerprintOf(row *types.WikiLearningGraph) string {
-	if row == nil {
-		return ""
-	}
-	return row.Fingerprint
 }

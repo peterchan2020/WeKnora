@@ -14,6 +14,7 @@ import (
 	"github.com/Tencent/WeKnora/internal/application/repository"
 	"github.com/Tencent/WeKnora/internal/application/service/retriever"
 	"github.com/Tencent/WeKnora/internal/logger"
+	"github.com/Tencent/WeKnora/internal/modelgov"
 	"github.com/Tencent/WeKnora/internal/models/api"
 	"github.com/Tencent/WeKnora/internal/models/embedding"
 	"github.com/Tencent/WeKnora/internal/models/imageprep"
@@ -81,6 +82,7 @@ func buildVLMOCRPrompt(sourceType string, _ types.VLMConfig) string {
 // It reads images from storage (via FileService for provider:// URLs),
 // performs OCR and VLM caption, and creates child chunks.
 type ImageMultimodalService struct {
+	governance     *modelgov.Service
 	chunkService   interfaces.ChunkService
 	modelService   interfaces.ModelService
 	kbService      interfaces.KnowledgeBaseService
@@ -115,6 +117,7 @@ type ImageMultimodalService struct {
 }
 
 func NewImageMultimodalService(
+	governance *modelgov.Service,
 	chunkService interfaces.ChunkService,
 	modelService interfaces.ModelService,
 	kbService interfaces.KnowledgeBaseService,
@@ -132,6 +135,7 @@ func NewImageMultimodalService(
 	docReader interfaces.DocumentReader,
 ) interfaces.TaskHandler {
 	return &ImageMultimodalService{
+		governance:      governance,
 		chunkService:    chunkService,
 		modelService:    modelService,
 		kbService:       kbService,
@@ -357,6 +361,9 @@ func (s *ImageMultimodalService) processImage(
 			if out["input_error"] != nil {
 				code = "MULTIMODAL_INVALID_IMAGE"
 			}
+			if errors.Is(handleErr, errVisionModelBlind) {
+				code = "MULTIMODAL_VLM_READS_NO_IMAGES"
+			}
 			if errors.Is(handleErr, context.Canceled) {
 				code = "MULTIMODAL_CANCELLED"
 			}
@@ -386,6 +393,24 @@ func (s *ImageMultimodalService) processImage(
 	if _, err := imageprep.Prepare(imgBytes, imageprep.Limits{}); err != nil {
 		out["input_error"] = err.Error()
 		handleErr = fmt.Errorf("%w: invalid source image: %v", asynq.SkipRetry, err)
+		return handleErr
+	}
+
+	// A model that takes no image answers a prompt about one all the same, in
+	// the same words for every picture, and nothing in the request fails. It is
+	// shown a picture of known content before this one is read; a model that
+	// does not read it is given no image at all, and writes nothing.
+	reads, probeErr := modelReadsImages(ctx, vlmModel)
+	if probeErr != nil {
+		handleErr = fmt.Errorf("check that model %s reads images: %w", vlmModel.GetModelName(), probeErr)
+		return handleErr
+	}
+	if !reads {
+		out[keyOutcome] = outcomeFailed
+		handleErr = fmt.Errorf("%w: model %s (%s) does not read images, so its descriptions would be invented. "+
+			"Choose a model that reads images as the vision model of this knowledge base, then parse the "+
+			"document again", errVisionModelBlind, vlmModel.GetModelName(), vlmModel.GetModelID())
+		handleErr = fmt.Errorf("%w: %w", asynq.SkipRetry, handleErr)
 		return handleErr
 	}
 
@@ -1090,6 +1115,13 @@ func (s *ImageMultimodalService) resolveVLM(ctx context.Context, kbID, knowledge
 
 	// Legacy: create VLM from inline config
 	model, err := vlm.NewVLMFromLegacyConfig(vlmCfg, s.ollamaService)
+	if err == nil {
+		ref := &types.Model{
+			ID: "legacy-vlm:" + kbID, Name: vlmCfg.ModelName, Type: types.ModelTypeVLLM,
+			Parameters: types.ModelParameters{BaseURL: vlmCfg.BaseURL},
+		}
+		model = s.governance.Vision(kb.TenantID, ref, model)
+	}
 	return model, vlmCfg, err
 }
 

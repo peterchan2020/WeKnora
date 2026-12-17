@@ -7,6 +7,7 @@ import (
 	"github.com/Tencent/WeKnora/internal/types"
 	"github.com/Tencent/WeKnora/internal/types/interfaces"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 type wikiLearningGraphRepository struct {
@@ -145,10 +146,51 @@ func (r *wikiLearningGraphRepository) SaveGraph(ctx context.Context, graph *type
 	return r.db.WithContext(ctx).Save(graph).Error
 }
 
+func (r *wikiLearningGraphRepository) ListLearningBatches(ctx context.Context, kbID string,
+) ([]*types.WikiLearningBatch, error) {
+	var batches []*types.WikiLearningBatch
+	err := r.db.WithContext(ctx).Where("knowledge_base_id = ?", kbID).Find(&batches).Error
+	return batches, err
+}
+
+// SaveLearningBatch upserts a relation call by its key, so that two workers of
+// one build never write the same row at once and a call made again replaces
+// what its last attempt said.
+func (r *wikiLearningGraphRepository) SaveLearningBatch(ctx context.Context, batch *types.WikiLearningBatch,
+) error {
+	if len(batch.Pages) == 0 {
+		batch.Pages = types.JSON("[]")
+	}
+	if len(batch.Candidates) == 0 {
+		batch.Candidates = types.JSON("[]")
+	}
+	if len(batch.Relations) == 0 {
+		batch.Relations = types.JSON("[]")
+	}
+	return r.db.WithContext(ctx).Clauses(clause.OnConflict{
+		Columns: []clause.Column{{Name: "knowledge_base_id"}, {Name: "batch_key"}},
+		DoUpdates: clause.AssignmentColumns([]string{"tenant_id", "pages", "candidates", "relations",
+			"answered", "calls", "updated_at"}),
+	}).Create(batch).Error
+}
+
+func (r *wikiLearningGraphRepository) DeleteLearningBatches(ctx context.Context, kbID string, keys []string,
+) error {
+	if len(keys) == 0 {
+		return nil
+	}
+	return r.db.WithContext(ctx).Where("knowledge_base_id = ? AND batch_key IN ?", kbID, keys).
+		Delete(&types.WikiLearningBatch{}).Error
+}
+
 func (r *wikiLearningGraphRepository) DeleteByKnowledgeBaseID(ctx context.Context, tenantID uint64,
 	kbID string,
 ) error {
 	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := tx.Where("knowledge_base_id = ?", kbID).
+			Delete(&types.WikiLearningBatch{}).Error; err != nil {
+			return err
+		}
 		if err := tx.Where("knowledge_base_id = ?", kbID).
 			Delete(&types.WikiPageRelation{}).Error; err != nil {
 			return err

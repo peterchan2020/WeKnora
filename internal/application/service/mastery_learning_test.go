@@ -11,7 +11,6 @@ import (
 	"fmt"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/Tencent/WeKnora/internal/mastery"
 	"github.com/Tencent/WeKnora/internal/models/chat"
@@ -83,19 +82,18 @@ type fakeMasteryLearning struct {
 	graph *mastery.LearningGraph
 	// current is whether the graph was built from the pages as they stand.
 	current bool
-	// fail refuses to read the graph; pending is what bringing it up to date
-	// ends in, and ensured what it hands back beside that — nil for a graph
-	// never built.
-	fail    error
-	pending error
-	ensured *mastery.LearningGraph
+	// fail refuses to read the graph; routed is the graph a route is cut from
+	// when it is not the one read — one built before the pages changed — and
+	// standing how it stands beyond that, "" for a graph that stands as built.
+	fail     error
+	routed   *mastery.LearningGraph
+	standing string
 	// found is what the wiki's search finds on a goal, best first.
 	found []string
-	// reads, ensures and searches count the calls; limit is what the last
-	// search was asked for, and waited how long the last bring-up could take.
-	reads, ensures, searches int
+	// reads, routings and searches count the calls; limit is what the last
+	// search was asked for.
+	reads, routings, searches int
 	limit                    int
-	waited                   time.Duration
 }
 
 func (f *fakeMasteryLearning) Graph(_ context.Context, kbID string) (*mastery.LearningGraph, bool, error) {
@@ -106,17 +104,21 @@ func (f *fakeMasteryLearning) Graph(_ context.Context, kbID string) (*mastery.Le
 	return f.graph, f.current, nil
 }
 
-func (f *fakeMasteryLearning) Ensure(_ context.Context, _ string, _ chat.Chat, wait time.Duration,
-) (*mastery.LearningGraph, error) {
-	f.ensures++
-	f.waited = wait
-	if f.pending != nil {
-		return f.ensured, fmt.Errorf("%w: the build is still running", f.pending)
+// RouteGraph is the graph a route is cut from, as the fixture stands: nothing
+// is built or waited for.
+func (f *fakeMasteryLearning) RouteGraph(_ context.Context, _ string) (*mastery.LearningGraph, string, error) {
+	f.routings++
+	if f.fail != nil {
+		return nil, "", f.fail
 	}
-	if f.ensured != nil {
-		return f.ensured, nil
+	standing := f.standing
+	if standing == "" && f.graph != nil && !f.current {
+		standing = types.MasteryLearningGraphStale
 	}
-	return f.graph, nil
+	if f.routed != nil {
+		return f.routed, standing, nil
+	}
+	return f.graph, standing, nil
 }
 
 func (f *fakeMasteryLearning) Candidates(_ context.Context, _, _ string, _ *mastery.LearningGraph,
@@ -246,7 +248,7 @@ func TestMasteryServiceDesignPathCutsARouteFromTheLearningGraph(t *testing.T) {
 	// Nothing else is read of the wiki: its pages are the material.
 	require.Empty(t, f.wiki.requests, "the wiki's skeleton is not read")
 	require.Empty(t, f.base.searches, "nothing is retrieved for a route from the pages")
-	require.Equal(t, 0, learning.ensures, "a graph built from the pages as they stand is not built again")
+	require.Equal(t, 1, learning.routings, "the graph is read for the route once, and built nowhere")
 
 	// The card: a draft named as the model named the route, its modules in
 	// learning order, each objective pointing at the page and the idea of it
@@ -336,9 +338,9 @@ func TestMasteryServiceDraftPathCutsFromTheLearningGraph(t *testing.T) {
 
 // A route is designed from the wiki's skeleton — as before there was a
 // learning graph — whenever one cannot be cut from the graph: another base or
-// a file is bound beside the one, the wiki holds no page to learn, the graph
-// cannot be read, or no graph was ever built in time. The card is told when a
-// graph is on its way.
+// a file is bound beside the one, the wiki holds no page to learn, or the graph
+// cannot be read. Nothing is waited for, and nothing is built; the card is told
+// of the graph only when a build is writing one there is nothing of yet.
 func TestMasteryServiceDesignPathFallsBackToTheSkeleton(t *testing.T) {
 	f := newBuildFixture(t)
 	learning := f.withLearning(algebraGraph())
@@ -360,11 +362,11 @@ func TestMasteryServiceDesignPathFallsBackToTheSkeleton(t *testing.T) {
 		return design
 	}
 
-	// No graph built from this wiki, and none coming: nothing is waited for.
+	// No graph built from this wiki, and none being written: the skeleton is
+	// read instead, at once, and the card is told nothing of a graph.
 	learning.graph = nil
 	f.model.replies = []string{designedRoute}
 	skeleton("s1", theBase())
-	require.Equal(t, 0, learning.ensures)
 	require.Len(t, f.wiki.requests, 1, "the wiki's skeleton is read instead")
 
 	// The graph cannot be read.
@@ -377,13 +379,13 @@ func TestMasteryServiceDesignPathFallsBackToTheSkeleton(t *testing.T) {
 	f.base.others = map[string]*types.KnowledgeBase{
 		"kb-2": {ID: "kb-2", TenantID: 7, Name: "Analysis notes"},
 	}
-	reads := learning.reads
+	routings := learning.routings
 	f.model.replies = []string{designedRoute}
 	skeleton("s3", &types.MasteryMaterials{KnowledgeBaseIDs: []string{"kb-1", "kb-2"}})
-	require.Equal(t, reads, learning.reads, "nothing is read of a learning graph")
-	f.base.others = nil
+	require.Equal(t, routings, learning.routings, "a route was cut from a learning graph")
 
 	// A file beside the base, and a document named on its own.
+	f.base.others = nil
 	f.model.replies = []string{designedRoute}
 	skeleton("s4", &types.MasteryMaterials{
 		KnowledgeBaseIDs: []string{"kb-1"},
@@ -392,13 +394,12 @@ func TestMasteryServiceDesignPathFallsBackToTheSkeleton(t *testing.T) {
 	f.library.named = []*types.Knowledge{{ID: "doc-1", Title: "Lecture 1", KnowledgeBaseID: "kb-1"}}
 	f.model.replies = []string{designedRoute}
 	skeleton("s5", &types.MasteryMaterials{KnowledgeIDs: []string{"doc-1"}})
-	require.Equal(t, reads, learning.reads)
+	require.Equal(t, routings, learning.routings)
 	f.library.named = nil
 
-	// No graph built yet, and none in the time a route may wait: designed from
-	// the skeleton, and the card says a graph is being built.
-	learning.current = false
-	learning.pending = interfaces.ErrWikiLearningGraphPending
+	// No page of the graph there to cut from yet, a build writing it: designed
+	// from the skeleton all the same, and the card says a graph is being built.
+	learning.graph, learning.standing = nil, types.MasteryLearningGraphPending
 	f.model.replies = []string{designedRoute}
 	pending, err := design("s6", theBase())
 	require.NoError(t, err)
@@ -406,17 +407,16 @@ func TestMasteryServiceDesignPathFallsBackToTheSkeleton(t *testing.T) {
 	require.Contains(t, f.model.requests[0].messages[0].Content, "curriculum architect")
 	require.Nil(t, pending.Learning)
 	require.Equal(t, types.MasteryLearningGraphPending, pending.LearningGraph)
-	require.Equal(t, masteryLearningWait, learning.waited)
 	require.Equal(t, 0, learning.searches, "no page is searched for a goal put to no graph")
 }
 
 // A graph built before the pages changed designs the route as it was built —
-// the route is not held up by the build — and the card says so.
+// the route is not held up by the build, nothing is asked of the pages again —
+// and the card says so.
 func TestMasteryServiceDesignPathCutsFromAGraphBehindThePages(t *testing.T) {
 	f := newBuildFixture(t)
 	learning := f.withLearning(algebraGraph())
 	learning.current, learning.found = false, []string{"algebra-4"}
-	learning.pending, learning.ensured = interfaces.ErrWikiLearningGraphPending, algebraGraph()
 	f.model.replies = []string{chosenTargets, algebraNaming}
 
 	design, err := f.service.DesignPath(context.Background(), 7, "learner", "s1", types.MasteryDesignRequest{
@@ -425,6 +425,7 @@ func TestMasteryServiceDesignPathCutsFromAGraphBehindThePages(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, f.model.requests, 2, "asked which pages, and what they are called")
 	require.Equal(t, 1, learning.searches)
+	require.Equal(t, 1, learning.routings, "the graph was read for the route once, and waited for nowhere")
 	require.Equal(t, eigenvaluesRoute(), design.Modules)
 	require.Equal(t, eigenwaysRoute(), design.Learning)
 	require.Equal(t, types.MasteryLearningGraphStale, design.LearningGraph)

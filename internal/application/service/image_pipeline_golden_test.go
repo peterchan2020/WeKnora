@@ -15,6 +15,11 @@ import (
 type stubVLM struct{ prompts []string }
 
 func (s *stubVLM) Predict(_ context.Context, _ [][]byte, prompt string) (string, error) {
+	// A stub reads images, so it reads the probe image shown before the first
+	// of them; a test counts the pipeline's calls, not the probe's.
+	if reply, probed := answersVisionProbe(prompt); probed {
+		return reply, nil
+	}
 	s.prompts = append(s.prompts, prompt)
 	if strings.Contains(prompt, "Observe the following") {
 		return "contain.text: block\ncontain.data_visual: true\nDESCRIPTION: a stubbed image\n", nil

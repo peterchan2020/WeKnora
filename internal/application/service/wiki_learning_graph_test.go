@@ -1,8 +1,8 @@
 package service
 
 // The learning graph of a wiki built and read without a real model, a real
-// base or a real queue: what a build writes, what it writes again, and what a
-// route waiting for it is told.
+// base or a real queue: what a build writes, what it writes again, what a
+// route is handed meanwhile, and when a build is asked for at all.
 
 import (
 	"context"
@@ -41,12 +41,14 @@ func learningWiki() []learningPageFixture {
 }
 
 // fakeLearningRepo is the graph's storage in memory: the pages with their
-// metadata, the chunk positions, the relations and the row of the last build.
+// metadata, the chunk positions, the relations, the relation calls a build
+// kept and the row of the last build.
 type fakeLearningRepo struct {
 	mu        sync.Mutex
 	pages     map[string]*types.WikiPage
 	positions map[string]types.ChunkPosition
 	relations []*types.WikiPageRelation
+	batches   map[string]*types.WikiLearningBatch
 	row       *types.WikiLearningGraph
 }
 
@@ -59,6 +61,7 @@ func newFakeLearningRepo(fixtures []learningPageFixture) *fakeLearningRepo {
 			"c3": {ID: "c3", KnowledgeID: "doc-1", ChunkIndex: 3},
 			"c0": {ID: "c0", KnowledgeID: "doc-1", ChunkIndex: 0},
 		},
+		batches: map[string]*types.WikiLearningBatch{},
 	}
 	for _, fixture := range fixtures {
 		repo.pages[fixture.slug] = &types.WikiPage{
@@ -146,6 +149,36 @@ func (r *fakeLearningRepo) SaveGraph(_ context.Context, graph *types.WikiLearnin
 	return nil
 }
 
+func (r *fakeLearningRepo) ListLearningBatches(_ context.Context, _ string,
+) ([]*types.WikiLearningBatch, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	batches := []*types.WikiLearningBatch{}
+	for _, batch := range r.batches {
+		copied := *batch
+		batches = append(batches, &copied)
+	}
+	sort.Slice(batches, func(i, j int) bool { return batches[i].Key < batches[j].Key })
+	return batches, nil
+}
+
+func (r *fakeLearningRepo) SaveLearningBatch(_ context.Context, batch *types.WikiLearningBatch) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	copied := *batch
+	r.batches[batch.Key] = &copied
+	return nil
+}
+
+func (r *fakeLearningRepo) DeleteLearningBatches(_ context.Context, _ string, keys []string) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, key := range keys {
+		delete(r.batches, key)
+	}
+	return nil
+}
+
 func (r *fakeLearningRepo) DeleteByKnowledgeBaseID(context.Context, uint64, string) error { return nil }
 
 // learning is what a page keeps it teaches.
@@ -153,6 +186,110 @@ func (r *fakeLearningRepo) learning(slug string) (types.WikiPageLearning, bool) 
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return readPageLearning(r.pages[slug].PageMetadata)
+}
+
+// keptCalls is how many relation calls the repo keeps, and how many of them
+// are answered.
+func (r *fakeLearningRepo) keptCalls() (kept, answered int) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, batch := range r.batches {
+		kept++
+		if batch.Answered {
+			answered++
+		}
+	}
+	return kept, answered
+}
+
+// progress is how far the row of the graph says a build has got.
+func (r *fakeLearningRepo) progress() *types.WikiLearningGraphProgress {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	stats := storedStats(r.row)
+	if stats == nil {
+		return nil
+	}
+	return stats.Progress
+}
+
+// fakeLearningPending is the queue of pending ops as a build's notes use it:
+// what was put there stands until a build claims it.
+type fakeLearningPending struct {
+	interfaces.TaskPendingOpsRepository
+	mu   sync.Mutex
+	rows []*types.TaskPendingOp
+	next int64
+}
+
+func (f *fakeLearningPending) Enqueue(_ context.Context, op *types.TaskPendingOp) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.next++
+	copied := *op
+	copied.ID, copied.Payload = f.next, json.RawMessage(`{}`)
+	f.rows = append(f.rows, &copied)
+	return nil
+}
+
+func (f *fakeLearningPending) PeekBatch(_ context.Context, taskType, scope, scopeID string, limit int,
+) ([]*types.TaskPendingOp, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	found := []*types.TaskPendingOp{}
+	for _, row := range f.rows {
+		if len(found) == limit {
+			break
+		}
+		if row.TaskType == taskType && row.Scope == scope && row.ScopeID == scopeID {
+			copied := *row
+			found = append(found, &copied)
+		}
+	}
+	return found, nil
+}
+
+func (f *fakeLearningPending) PendingCount(_ context.Context, taskType, scope, scopeID string) (int64, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	rows, _ := f.peek(taskType, scope, scopeID)
+	return int64(len(rows)), nil
+}
+
+func (f *fakeLearningPending) DeleteByIDs(_ context.Context, ids []int64) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	gone := map[int64]bool{}
+	for _, id := range ids {
+		gone[id] = true
+	}
+	kept := []*types.TaskPendingOp{}
+	for _, row := range f.rows {
+		if !gone[row.ID] {
+			kept = append(kept, row)
+		}
+	}
+	f.rows = kept
+	return nil
+}
+
+// peek is the queue's rows for a tuple; the caller holds the lock.
+func (f *fakeLearningPending) peek(taskType, scope, scopeID string) ([]*types.TaskPendingOp, error) {
+	found := []*types.TaskPendingOp{}
+	for _, row := range f.rows {
+		if row.TaskType == taskType && row.Scope == scope && row.ScopeID == scopeID {
+			found = append(found, row)
+		}
+	}
+	return found, nil
+}
+
+// notes is how many notes stand that a base's graph is due.
+func (f *fakeLearningPending) notes(kbID string) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	rows, _ := f.peek(types.TypeWikiLearningGraph, wikiTaskScope, kbID)
+	return len(rows)
 }
 
 type fakeLearningKnowledge struct {
@@ -333,9 +470,10 @@ func learningRelationsJSON(prompt string) string {
 }
 
 func newLearningService(repo *fakeLearningRepo, model chat.Chat, enqueuer *fakeLearningEnqueuer,
+	pending *fakeLearningPending,
 ) *wikiLearningGraphService {
 	service := NewWikiLearningGraphService(repo, fakeLearningPages{}, nil, fakeLearningKnowledge{},
-		nil, enqueuer, nil).(*wikiLearningGraphService)
+		nil, enqueuer, pending, nil).(*wikiLearningGraphService)
 	ids := 0
 	service.newID = func() string {
 		ids++
@@ -346,18 +484,24 @@ func newLearningService(repo *fakeLearningRepo, model chat.Chat, enqueuer *fakeL
 
 // A build reads onto every page worth learning from what it teaches, has the
 // relations between those pages named, and says what the graph was built from
-// — and a route then reads all of it without a model.
+// — and a route then reads all of it without a model, and without a build
+// being asked for.
 func TestWikiLearningGraphIsBuiltOnceAndRead(t *testing.T) {
 	repo := newFakeLearningRepo(learningWiki())
 	model := &fakeLearningChat{}
-	service := newLearningService(repo, model, &fakeLearningEnqueuer{})
+	enqueuer := &fakeLearningEnqueuer{}
+	service := newFollowingLearningService(repo, model, fakeLearningKB{}, enqueuer)
+	ctx := context.Background()
 
-	if graph, current, err := service.Graph(context.Background(), "kb-1"); err != nil || graph == nil || current {
+	if graph, current, err := service.Graph(ctx, "kb-1"); err != nil || graph == nil || current {
 		t.Fatalf("before any build: graph %v current %v err %v", graph, current, err)
 	}
-	graph, err := service.Ensure(context.Background(), "kb-1", model, time.Minute)
-	if err != nil {
-		t.Fatalf("Ensure: %v", err)
+	if err := service.Handle(ctx, scheduledLearningBuild(t, 7, "kb-1")); err != nil {
+		t.Fatalf("the scheduled build: %v", err)
+	}
+	graph, current, err := service.Graph(ctx, "kb-1")
+	if err != nil || graph == nil || !current {
+		t.Fatalf("after the build: graph %v current %v err %v", graph, current, err)
 	}
 	teachable := []string{}
 	for _, page := range graph.Teachable() {
@@ -397,22 +541,24 @@ func TestWikiLearningGraphIsBuiltOnceAndRead(t *testing.T) {
 	if repo.row == nil || repo.row.Status != types.WikiLearningGraphReady || repo.row.Fingerprint != graph.Fingerprint {
 		t.Errorf("the row of the graph: %+v", repo.row)
 	}
-	if _, current, _ := service.Graph(context.Background(), "kb-1"); !current {
-		t.Errorf("the graph built from the pages as they stand reads as stale")
-	}
 
-	// Reading it again asks nothing.
+	// Reading it again asks nothing, and no build is asked for: a route takes
+	// the graph as it is.
 	asked := model.askedAbout("")
-	if _, err := service.Ensure(context.Background(), "kb-1", model, time.Minute); err != nil {
-		t.Fatalf("Ensure again: %v", err)
+	route, standing, err := service.RouteGraph(ctx, "kb-1")
+	if err != nil || route == nil || standing != "" {
+		t.Fatalf("RouteGraph once current: standing %q err %v", standing, err)
 	}
 	if askedAgain := model.askedAbout(""); askedAgain != asked {
 		t.Errorf("a current graph was asked %d more questions", askedAgain-asked)
 	}
+	if len(enqueuer.tasks) != 0 {
+		t.Errorf("a route asked for %d builds of a current graph", len(enqueuer.tasks))
+	}
 
 	// The API reads the graph by layer: the material's order, as the relations
 	// hold it. Transformer stands first in the material, so it needs nothing.
-	shown, err := service.Describe(context.Background(), "kb-1")
+	shown, err := service.Describe(ctx, "kb-1")
 	if err != nil || shown.State != "ready" || len(shown.Pages) != 4 || len(shown.Relations) != 6 {
 		t.Fatalf("Describe: %+v %v", shown, err)
 	}
@@ -435,38 +581,74 @@ func TestWikiLearningGraphIsBuiltOnceAndRead(t *testing.T) {
 		shown.Stats.Ideas != 6 || shown.Stats.Teachable != 4 {
 		t.Errorf("stats %+v", shown.Stats)
 	}
+	if shown.Stats.Progress != nil || shown.UpdatedAt == nil {
+		t.Errorf("a built graph reads as still being built: %+v", shown)
+	}
+
+	// What a page watching a build reads is how the graph stands, and none of
+	// its pages: the same the full reading says of it.
+	how, err := service.Status(ctx, "kb-1")
+	if err != nil || how.State != "ready" || how.KnowledgeBaseID != "kb-1" ||
+		how.BuiltAt == nil || shown.BuiltAt == nil || !how.BuiltAt.Equal(*shown.BuiltAt) {
+		t.Fatalf("Status: %+v %v", how, err)
+	}
+	if how.Stats == nil || *how.Stats != *shown.Stats || how.UpdatedAt == nil {
+		t.Errorf("the status says of the graph something else than its reading: %+v", how)
+	}
+}
+
+// The status of a graph is read without the graph: a base that switched its
+// graph off reads as disabled, one whose wiki holds nothing to learn as none,
+// and one that holds pages and built no graph yet as stale.
+func TestWikiLearningGraphStatusOfABaseWithoutAGraph(t *testing.T) {
+	off := false
+	service := newFollowingLearningService(newFakeLearningRepo(learningWiki()), &fakeLearningChat{},
+		fakeLearningKB{config: &types.WikiConfig{LearningGraph: &off}}, &fakeLearningEnqueuer{})
+	status, err := service.Status(context.Background(), "kb-1")
+	if err != nil || status.State != "disabled" || status.Stats != nil || status.BuiltAt != nil {
+		t.Fatalf("a base that switched its graph off: %+v %v", status, err)
+	}
+	service = newFollowingLearningService(newFakeLearningRepo(nil), &fakeLearningChat{}, fakeLearningKB{}, &fakeLearningEnqueuer{})
+	if status, err = service.Status(context.Background(), "kb-1"); err != nil || status.State != "none" {
+		t.Fatalf("a base whose wiki holds nothing to learn: %+v %v", status, err)
+	}
+	service = newFollowingLearningService(newFakeLearningRepo(learningWiki()), &fakeLearningChat{}, fakeLearningKB{}, &fakeLearningEnqueuer{})
+	if status, err = service.Status(context.Background(), "kb-1"); err != nil || status.State != "stale" ||
+		status.BuiltAt != nil || status.Stats != nil {
+		t.Fatalf("a base that built no graph: %+v %v", status, err)
+	}
 }
 
 // A graph built before is what a route is cut from while the pages changed
-// under it — returned at once, beside the error that says it is not up to
-// date — and a build is scheduled behind it. That build reads only what
-// changed: a page rewritten is annotated again, and the pages are asked about
-// one another once more, as their order may have moved; a page untouched is
-// not read.
+// under it — handed over at once, with nothing asked and no build scheduled: a
+// graph is built when the base's files change, and at no other time. The build
+// asked for then reads only what changed: a page rewritten is annotated again,
+// and the pages are asked about one another once more, as their order may have
+// moved; a page untouched is not read.
 func TestWikiLearningGraphBuildsWhatChanged(t *testing.T) {
 	repo := newFakeLearningRepo(learningWiki())
 	model := &fakeLearningChat{}
 	enqueuer := &fakeLearningEnqueuer{}
-	service := NewWikiLearningGraphService(repo, fakeLearningPages{}, nil, fakeLearningKnowledge{},
-		fakeLearningModels{chat: model}, enqueuer, nil).(*wikiLearningGraphService)
-	if _, err := service.Ensure(context.Background(), "kb-1", model, time.Minute); err != nil {
-		t.Fatalf("Ensure: %v", err)
+	service := newFollowingLearningService(repo, model, fakeLearningKB{}, enqueuer)
+	ctx := context.Background()
+	if err := service.Handle(ctx, scheduledLearningBuild(t, 7, "kb-1")); err != nil {
+		t.Fatalf("the first build: %v", err)
 	}
 	built := repo.row.Fingerprint
 	repo.mu.Lock()
 	repo.pages["concept/rag"].Version = 2
 	repo.pages["concept/rag"].Content = "RAG 是……（重写）"
 	repo.mu.Unlock()
-	if _, current, _ := service.Graph(context.Background(), "kb-1"); current {
+	if _, current, _ := service.Graph(ctx, "kb-1"); current {
 		t.Fatalf("a page rewritten did not make the graph stale")
 	}
 
 	// The route has the graph as it was built, without a question asked, and
 	// what it holds is what was read before the page changed.
 	asked := model.askedAbout("")
-	graph, err := service.Ensure(context.Background(), "kb-1", model, time.Minute)
-	if !errors.Is(err, interfaces.ErrWikiLearningGraphPending) || graph == nil {
-		t.Fatalf("Ensure on a stale graph: %v %v", graph, err)
+	graph, standing, err := service.RouteGraph(ctx, "kb-1")
+	if err != nil || graph == nil || standing != types.MasteryLearningGraphStale {
+		t.Fatalf("RouteGraph on a stale graph: standing %q err %v", standing, err)
 	}
 	if askedAgain := model.askedAbout(""); askedAgain != asked {
 		t.Errorf("a route given a stale graph waited on %d questions", askedAgain-asked)
@@ -477,21 +659,21 @@ func TestWikiLearningGraphBuildsWhatChanged(t *testing.T) {
 	if learning, _ := repo.learning("concept/rag"); learning.Version != 1 {
 		t.Errorf("a stale graph was annotated while it was handed over: %+v", learning)
 	}
-	if len(enqueuer.tasks) != 1 || enqueuer.tasks[0].Type() != types.TypeWikiLearningGraph {
-		t.Fatalf("%d builds scheduled for the changed pages, want 1", len(enqueuer.tasks))
+	if len(enqueuer.tasks) != 0 {
+		t.Fatalf("%d builds scheduled by a route, want none: a graph is built when the files change",
+			len(enqueuer.tasks))
 	}
 
-	// A build already in flight brings the graph up to date: none other is
-	// scheduled beside it.
+	// A build in flight is no reason to hand a route nothing.
 	ready := *repo.row
 	repo.mu.Lock()
 	repo.row.Status = types.WikiLearningGraphBuilding
 	repo.mu.Unlock()
-	if graph, err = service.Ensure(context.Background(), "kb-1", model, time.Minute); graph == nil ||
-		!errors.Is(err, interfaces.ErrWikiLearningGraphPending) {
-		t.Fatalf("Ensure while a build runs: %v %v", graph, err)
+	if graph, standing, err = service.RouteGraph(ctx, "kb-1"); graph == nil ||
+		standing != types.MasteryLearningGraphStale {
+		t.Fatalf("RouteGraph while a build runs: standing %q err %v", standing, err)
 	}
-	if len(enqueuer.tasks) != 1 {
+	if len(enqueuer.tasks) != 0 {
 		t.Errorf("%d builds scheduled while one runs", len(enqueuer.tasks))
 	}
 	repo.mu.Lock()
@@ -499,8 +681,7 @@ func TestWikiLearningGraphBuildsWhatChanged(t *testing.T) {
 	repo.mu.Unlock()
 
 	// The scheduled build reads the rewritten page and nothing else.
-	payload, _ := json.Marshal(WikiLearningGraphPayload{TenantID: 7, KnowledgeBaseID: "kb-1"})
-	if err := service.Handle(context.Background(), asynq.NewTask(types.TypeWikiLearningGraph, payload)); err != nil {
+	if err := service.Handle(ctx, scheduledLearningBuild(t, 7, "kb-1")); err != nil {
 		t.Fatalf("the scheduled build: %v", err)
 	}
 	if learning, _ := repo.learning("concept/rag"); learning.Version != 2 {
@@ -513,70 +694,85 @@ func TestWikiLearningGraphBuildsWhatChanged(t *testing.T) {
 	if annotated := model.askedAbout("<page>"); annotated != 5 {
 		t.Errorf("%d pages were annotated over two builds, want 5", annotated)
 	}
-	if _, current, _ := service.Graph(context.Background(), "kb-1"); !current {
+	if _, current, _ := service.Graph(ctx, "kb-1"); !current {
 		t.Errorf("the graph built again reads as stale")
 	}
 	// Up to date, it is handed over as that, and nothing more is scheduled.
-	if graph, err = service.Ensure(context.Background(), "kb-1", model, time.Minute); err != nil || graph == nil {
-		t.Fatalf("Ensure once current: %v %v", graph, err)
+	if graph, standing, err = service.RouteGraph(ctx, "kb-1"); err != nil || graph == nil || standing != "" {
+		t.Fatalf("RouteGraph once current: standing %q err %v", standing, err)
 	}
-	if len(enqueuer.tasks) != 1 {
+	if len(enqueuer.tasks) != 0 {
 		t.Errorf("%d builds scheduled for a current graph", len(enqueuer.tasks))
 	}
 }
 
-// A model that does not answer is a build that did not take: the row says so,
-// and a route is told the graph could not be built rather than cut from one
-// that was never made.
+// A route designed before the first build of a graph is cut from what the
+// pages say already, and told the graph is not built yet — with nothing asked
+// and no build scheduled: the build follows the base's files, not the route.
+func TestWikiLearningGraphRouteBeforeTheFirstBuild(t *testing.T) {
+	repo := newFakeLearningRepo(learningWiki())
+	model := &fakeLearningChat{}
+	enqueuer := &fakeLearningEnqueuer{}
+	service := newFollowingLearningService(repo, model, fakeLearningKB{}, enqueuer)
+	graph, standing, err := service.RouteGraph(context.Background(), "kb-1")
+	if err != nil || graph == nil || standing != types.MasteryLearningGraphPending {
+		t.Fatalf("RouteGraph before any build: graph %v standing %q err %v", graph, standing, err)
+	}
+	// The concepts are something to learn before anything has been read of
+	// them; whether an entity is, is what the first build finds out.
+	if len(graph.Teachable()) != 3 {
+		t.Errorf("%d pages can be learned before any build, want the three concepts", len(graph.Teachable()))
+	}
+	if repo.row != nil || model.askedAbout("") != 0 || len(enqueuer.tasks) != 0 {
+		t.Errorf("a route built a graph: row %v, %d questions, %d builds scheduled", repo.row,
+			model.askedAbout(""), len(enqueuer.tasks))
+	}
+}
+
+// A model that does not answer is a build that did not take: the task fails,
+// and the row says why. Nothing else asks for it again — the graph is built
+// when the base's files next change, and then it is built from what the pages
+// say.
 func TestWikiLearningGraphFailsWhenTheModelDoesNotAnswer(t *testing.T) {
 	repo := newFakeLearningRepo(learningWiki())
 	model := &fakeLearningChat{fail: errors.New("the provider is down")}
-	service := newLearningService(repo, model, &fakeLearningEnqueuer{})
-	_, err := service.Ensure(context.Background(), "kb-1", model, time.Minute)
+	enqueuer := &fakeLearningEnqueuer{}
+	pending := &fakeLearningPending{}
+	service := newLearningService(repo, model, enqueuer, pending)
+	service.models = fakeLearningModels{chat: model}
+	ctx := context.Background()
+	payload, _ := json.Marshal(WikiLearningGraphPayload{TenantID: 7, KnowledgeBaseID: "kb-1"})
+	// ask is what a change to the base's files leads to: a note that its graph
+	// is due, the pass that follows the document claiming the note and asking
+	// for a build, and the build itself.
+	ask := func() error {
+		markLearningGraphDue(ctx, pending, 7, "kb-1")
+		service.FollowFinalize(ctx, payload)
+		scheduled := asynq.NewTask(types.TypeWikiLearningGraph, enqueuer.tasks[len(enqueuer.tasks)-1].Payload())
+		return service.Handle(ctx, scheduled)
+	}
+	err := ask()
 	if err == nil || !strings.Contains(err.Error(), "did not answer") {
-		t.Fatalf("Ensure with a model that does not answer: %v", err)
+		t.Fatalf("a build with a model that does not answer: %v", err)
 	}
 	if repo.row == nil || repo.row.Status != types.WikiLearningGraphFailed || repo.row.Error == "" {
 		t.Errorf("the row does not say the build failed: %+v", repo.row)
 	}
-	shown, err := service.Describe(context.Background(), "kb-1")
-	if err != nil || shown.State != "failed" {
+	shown, err := service.Describe(ctx, "kb-1")
+	if err != nil || shown.State != "failed" || shown.Error == "" {
 		t.Errorf("Describe: %+v %v", shown, err)
 	}
-	// Once the model answers, the graph is built from what the pages say.
+	// The note the pass claimed is gone: nothing stands to ask for the build
+	// again before the base's files change.
+	if notes := pending.notes("kb-1"); notes != 0 {
+		t.Errorf("%d notes stand that the graph is due, want none", notes)
+	}
 	model.fail = nil
-	if _, err := service.Ensure(context.Background(), "kb-1", model, time.Minute); err != nil {
-		t.Fatalf("Ensure once the model answers: %v", err)
+	if err := ask(); err != nil {
+		t.Fatalf("the build once the model answers: %v", err)
 	}
-	if _, current, _ := service.Graph(context.Background(), "kb-1"); !current {
+	if _, current, _ := service.Graph(ctx, "kb-1"); !current {
 		t.Errorf("the graph built after the failure reads as stale")
-	}
-}
-
-// A route that cannot wait for the build is told the graph is pending, with no
-// graph to cut from — the build is scheduled to go on in the background, and
-// what it wrote so far stays with the pages.
-func TestWikiLearningGraphEnsureSchedulesWhatItCannotWaitFor(t *testing.T) {
-	repo := newFakeLearningRepo(learningWiki())
-	model := &fakeLearningChat{delay: 30 * time.Millisecond}
-	enqueuer := &fakeLearningEnqueuer{}
-	service := newLearningService(repo, model, enqueuer)
-	graph, err := service.Ensure(context.Background(), "kb-1", model, time.Nanosecond)
-	if graph != nil || !errors.Is(err, interfaces.ErrWikiLearningGraphPending) {
-		t.Fatalf("Ensure: %v %v, want no graph and the graph pending", graph, err)
-	}
-	// The build is declared for the wiki pool, where the wiki's own model calls
-	// run.
-	if queue, declared := types.QueueForTaskType(types.TypeWikiLearningGraph); !declared ||
-		queue != types.QueueWiki {
-		t.Errorf("a learning graph build is declared for queue %q", queue)
-	}
-	if len(enqueuer.tasks) != 1 || enqueuer.tasks[0].Type() != types.TypeWikiLearningGraph {
-		t.Fatalf("scheduled %d builds of another type", len(enqueuer.tasks))
-	}
-	// A build cut short does not read as one in flight.
-	if repo.row != nil && repo.row.Status == types.WikiLearningGraphBuilding {
-		t.Errorf("a build nobody is running reads as in flight: %+v", repo.row)
 	}
 }
 
@@ -587,52 +783,60 @@ func TestWikiLearningGraphEnsureSchedulesWhatItCannotWaitFor(t *testing.T) {
 // an id is had rather than an error, and a queue that cannot take one is.
 func TestWikiLearningGraphScheduleIsOnceAWindow(t *testing.T) {
 	enqueuer := &fakeLearningEnqueuer{}
-	service := newLearningService(newFakeLearningRepo(learningWiki()), &fakeLearningChat{}, enqueuer)
+	pending := &fakeLearningPending{}
+	service := newLearningService(newFakeLearningRepo(learningWiki()), &fakeLearningChat{}, enqueuer, pending)
 	clock := time.Date(2026, 12, 10, 9, 30, 20, 0, time.UTC)
 	service.now = func() time.Time { return clock }
 	ctx := context.Background()
+	follow := func(kbID string) {
+		markLearningGraphDue(ctx, pending, 7, kbID)
+		service.FollowFinalize(ctx, []byte(`{"tenant_id":7,"knowledge_base_id":"`+kbID+`"}`))
+	}
 	for range 2 {
-		if err := service.Rebuild(ctx, "kb-1"); err != nil {
-			t.Fatalf("Rebuild: %v", err)
-		}
+		follow("kb-1")
 	}
 	first, second := enqueuer.idOf(t, 0), enqueuer.idOf(t, 1)
 	if first != second {
 		t.Fatalf("two builds of one base in a window were scheduled as %q and %q", first, second)
 	}
 	clock = clock.Add(wikiLearningWindow)
-	if err := service.Rebuild(ctx, "kb-1"); err != nil {
-		t.Fatalf("Rebuild in the next window: %v", err)
-	}
+	follow("kb-1")
 	if later := enqueuer.idOf(t, 2); later == first {
 		t.Fatalf("the next window's build has the id of one the queue may have put away: %q", later)
 	}
-	if err := service.Rebuild(ctx, "kb-2"); err != nil {
-		t.Fatalf("Rebuild of another base: %v", err)
-	}
+	follow("kb-2")
 	if other := enqueuer.idOf(t, 3); other == enqueuer.idOf(t, 2) {
 		t.Fatalf("two bases share a build: %q", other)
 	}
 	enqueuer.err = asynq.ErrTaskIDConflict
-	if err := service.Rebuild(ctx, "kb-1"); err != nil {
-		t.Fatalf("Rebuild while a build of the window is waiting: %v", err)
-	}
+	follow("kb-1")
 	enqueuer.err = errors.New("the queue is down")
-	if err := service.Rebuild(ctx, "kb-1"); err == nil {
+	if err := enqueueLearningGraph(ctx, enqueuer, WikiLearningGraphPayload{TenantID: 7, KnowledgeBaseID: "kb-1"},
+		learningTaskID("kb-1", clock), 0); err == nil {
 		t.Fatalf("a queue that cannot take the build was not an error")
 	}
 }
 
-// A wiki that finished converging is a graph to bring up to date, scheduled
-// once per base; a finalize of no base schedules nothing.
+// A wiki that finished settling is a graph to build only when a document was
+// added to the base or parsed again since the graph was last built; a wiki
+// that changed in no such way schedules nothing, and a finalize of no base
+// schedules nothing.
 func TestWikiLearningGraphFollowsFinalize(t *testing.T) {
 	enqueuer := &fakeLearningEnqueuer{}
-	service := newLearningService(newFakeLearningRepo(learningWiki()), &fakeLearningChat{}, enqueuer)
+	pending := &fakeLearningPending{}
+	service := newLearningService(newFakeLearningRepo(learningWiki()), &fakeLearningChat{}, enqueuer, pending)
 	payload, _ := json.Marshal(WikiLearningGraphPayload{
 		TenantID: 7, KnowledgeBaseID: "kb-1", Language: "Chinese (Simplified)",
 	})
-	service.FollowFinalize(context.Background(), payload)
-	service.FollowFinalize(context.Background(), []byte(`{"language":"English"}`))
+	ctx := context.Background()
+	service.FollowFinalize(ctx, payload)
+	service.FollowFinalize(ctx, []byte(`{"language":"English"}`))
+	if len(enqueuer.tasks) != 0 {
+		t.Fatalf("%d builds scheduled for a wiki no file changed, want none", len(enqueuer.tasks))
+	}
+	markLearningGraphDue(ctx, pending, 7, "kb-1")
+	service.FollowFinalize(ctx, payload)
+	service.FollowFinalize(ctx, []byte(`{"language":"English"}`))
 	if len(enqueuer.tasks) != 1 {
 		t.Fatalf("%d builds scheduled, want 1", len(enqueuer.tasks))
 	}
@@ -655,7 +859,7 @@ func TestWikiLearningGraphHandleBuilds(t *testing.T) {
 	model := &fakeLearningChat{}
 	service := NewWikiLearningGraphService(repo, fakeLearningPages{found: []*types.WikiPage{
 		{Slug: "entity/acme"}, {Slug: "concept/rag"}, {Slug: "concept/unheard-of"},
-	}}, nil, fakeLearningKnowledge{}, fakeLearningModels{chat: model}, &fakeLearningEnqueuer{}, nil)
+	}}, nil, fakeLearningKnowledge{}, fakeLearningModels{chat: model}, &fakeLearningEnqueuer{}, nil, nil)
 	payload, _ := json.Marshal(WikiLearningGraphPayload{TenantID: 7, KnowledgeBaseID: "kb-1"})
 	if err := service.Handle(context.Background(), asynq.NewTask(types.TypeWikiLearningGraph, payload)); err != nil {
 		t.Fatalf("Handle: %v", err)
@@ -673,10 +877,14 @@ func TestWikiLearningGraphHandleBuilds(t *testing.T) {
 	}
 }
 
-// fakeLearningModels is the model service: one chat model, the workspace's.
+// fakeLearningModels is the model service: one chat model, the workspace's,
+// declaring the output limit it is told to.
 type fakeLearningModels struct {
 	interfaces.ModelService
 	chat chat.Chat
+	// declared is the output limit the model declares; zero leaves it
+	// undeclared.
+	declared int
 }
 
 func (f fakeLearningModels) ListModels(context.Context) ([]*types.Model, error) {
@@ -686,4 +894,9 @@ func (f fakeLearningModels) ListModels(context.Context) ([]*types.Model, error) 
 
 func (f fakeLearningModels) GetChatModel(context.Context, string) (chat.Chat, error) {
 	return f.chat, nil
+}
+
+func (f fakeLearningModels) GetModelByID(context.Context, string) (*types.Model, error) {
+	return &types.Model{ID: "model-learning", Name: "the model that reads pages",
+		Source: types.ModelSourceLocal, Parameters: types.ModelParameters{MaxOutputTokens: f.declared}}, nil
 }

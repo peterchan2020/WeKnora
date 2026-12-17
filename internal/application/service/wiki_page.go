@@ -52,9 +52,6 @@ type wikiPageService struct {
 	kbShareService  interfaces.KBShareService
 	taskPendingRepo interfaces.TaskPendingOpsRepository
 	redisClient     *redis.Client
-	// task is where a page changed by hand asks for a build of its knowledge
-	// base's learning graph.
-	task interfaces.TaskEnqueuer
 }
 
 const maxWikiSearchKnowledgeBases = 32
@@ -67,7 +64,6 @@ func NewWikiPageService(
 	taskPendingRepo interfaces.TaskPendingOpsRepository,
 	redisClient *redis.Client,
 	kbShareService interfaces.KBShareService,
-	task interfaces.TaskEnqueuer,
 ) interfaces.WikiPageService {
 	return &wikiPageService{
 		repo:            repo,
@@ -76,7 +72,6 @@ func NewWikiPageService(
 		kbShareService:  kbShareService,
 		taskPendingRepo: taskPendingRepo,
 		redisClient:     redisClient,
-		task:            task,
 	}
 }
 
@@ -95,7 +90,6 @@ func (s *wikiPageService) CreatePage(ctx context.Context, page *types.WikiPage) 
 		// Update inbound links on target pages
 		s.updateInLinks(ctx, page.TenantID, page.KnowledgeBaseID, page.Slug, page.OutLinks)
 	}
-	s.followPageChange(ctx, page)
 
 	return page, nil
 }
@@ -343,7 +337,6 @@ func (s *wikiPageService) UpdatePage(ctx context.Context, page *types.WikiPage) 
 		// Bound per-page history; best-effort — a failed prune only means
 		// slightly more storage until the next content change.
 		s.pruneRevisions(types.WithoutWikiPageProgressCommit(ctx), existing.ID, existing.Version)
-		s.followPageChange(ctx, existing)
 	} else {
 		// No user-visible change — persist bookkeeping fields but preserve
 		// the version so downstream consumers can rely on it.
@@ -596,31 +589,8 @@ func (s *wikiPageService) DeletePage(ctx context.Context, kbID string, slug stri
 
 	// Delete synced chunk
 	s.deleteChunkForPage(ctx, page)
-	s.followPageChange(ctx, page)
 
 	return nil
-}
-
-// followPageChange asks for a build of the learning graph of the knowledge base
-// a page was changed in by hand. The pipeline's own writes are not followed
-// here: a wiki it is writing is brought up to date by the finalize pass that
-// follows its last batch, and a base with no graph to build is asked nothing.
-func (s *wikiPageService) followPageChange(ctx context.Context, page *types.WikiPage) {
-	if s.task == nil || page == nil || page.KnowledgeBaseID == "" ||
-		types.WikiEditSourceFromContext(ctx) == types.WikiEditSourcePipeline {
-		return
-	}
-	if s.kbService != nil {
-		base, err := s.kbService.GetKnowledgeBaseByIDOnly(ctx, page.KnowledgeBaseID)
-		if err != nil || !base.UsesLearningGraph() {
-			return
-		}
-	}
-	if err := EnqueueLearningGraph(ctx, s.task, page.TenantID, page.KnowledgeBaseID,
-		types.LanguageFromContextOrDefault(ctx)); err != nil {
-		logger.Warnf(ctx, "[Mastery] a build of the learning graph of knowledge base %s could not be "+
-			"scheduled after wiki page %s changed: %v", page.KnowledgeBaseID, page.Slug, err)
-	}
 }
 
 // GetIndex returns the index page for a knowledge base

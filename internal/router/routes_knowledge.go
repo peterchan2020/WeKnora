@@ -388,10 +388,12 @@ func RegisterWikiPageRoutes(r *gin.RouterGroup, wikiHandler *handler.WikiPageHan
 		wikiRead.GET("/graph", g.Viewer(), g.KBAccessRead("kb_id"), wikiHandler.GetGraph)
 		wikiRead.GET("/stats", g.Viewer(), g.KBAccessRead("kb_id"), wikiHandler.GetStats)
 
-		// The learning graph a mastery route is cut from
-		wikiRead.GET("/learning-graph", g.Viewer(), g.KBAccessRead("kb_id"), wikiHandler.GetLearningGraph)
-		wiki.POST("/learning-graph/rebuild", g.OwnedWikiKBOrAdmin(), g.KBAccessWrite("kb_id"),
-			wikiHandler.RebuildLearningGraph)
+	// The learning graph a mastery route is cut from. It is read here and built
+	// nowhere by hand: a build follows a document added to the base or parsed
+	// again, once the wiki settles after it. Its status, without the graph's
+	// pages, is what a page watching a build reads again and again.
+	wikiRead.GET("/learning-graph/status", g.Viewer(), g.KBAccessRead("kb_id"), wikiHandler.GetLearningGraphStatus)
+	wikiRead.GET("/learning-graph", g.Viewer(), g.KBAccessRead("kb_id"), wikiHandler.GetLearningGraph)
 
 		// Search and maintenance
 		wikiRead.GET("/search", g.Viewer(), g.KBAccessRead("kb_id"), wikiHandler.SearchPages)

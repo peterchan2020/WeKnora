@@ -41,7 +41,9 @@ import (
 var ErrWikiIngestConcurrent = errors.New("concurrent wiki task active")
 
 const (
-	// maxContentForWiki limits the document content sent to LLM for wiki generation
+	// maxContentForWiki bounds the rune budget per whole-document LLM call.
+	// Documents exceeding this window are partitioned into ordered segments
+	// and processed via Map-Reduce (extract + summarize) rather than truncated.
 	maxContentForWiki = 32768
 
 	// --- Phase 3: concurrent per-KB batches (standard/Redis mode) ---------
@@ -599,6 +601,9 @@ func EnqueueWikiIngest(
 		logger.Infof(ctx, "wiki ingest: skip enqueue for deleted KB %s", kbID)
 		return false, nil
 	}
+	// A document is on its way into the wiki: the base's learning graph is a
+	// snapshot of its files, and is built again once the wiki settles after it.
+	markLearningGraphDue(ctx, pendingRepo, tenantID, kbID)
 	if err := enqueueWikiIngestTrigger(ctx, task, tenantID, kbID); err != nil {
 		return true, err
 	}
@@ -3120,6 +3125,10 @@ func wikiPromptPurpose(promptTpl string) string {
 		return "wiki_candidate_slug"
 	case agent.WikiSummaryPrompt:
 		return "wiki_summary"
+	case agent.WikiSummarySegmentPrompt:
+		return "wiki_summary_segment"
+	case agent.WikiSummaryMergePrompt:
+		return "wiki_summary_merge"
 	case agent.WikiKnowledgeExtractPrompt:
 		return "wiki_knowledge_extract"
 	case agent.WikiTaxonomyPlanPrompt:

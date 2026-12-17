@@ -64,7 +64,7 @@ func storedWiki(t *testing.T) *gorm.DB {
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, sqlDB.Close()) })
 	require.NoError(t, db.AutoMigrate(&types.WikiPage{}, &types.WikiPageRelation{},
-		&types.WikiLearningGraph{}, &types.Chunk{}))
+		&types.WikiLearningGraph{}, &types.WikiLearningBatch{}, &types.TaskPendingOp{}, &types.Chunk{}))
 	pages, chunks := []*types.WikiPage{}, []*types.Chunk{}
 	for index, page := range storeWiki() {
 		pages = append(pages, &types.WikiPage{
@@ -249,11 +249,12 @@ func (f *storeModels) GetModelByID(context.Context, string) (*types.Model, error
 // storedGraphs is the learning graph service over the wiki's database, with
 // the wiki's search finding the eigenvalues page first.
 func storedGraphs(db *gorm.DB, model chat.Chat, enqueuer *fakeLearningEnqueuer,
+	pending interfaces.TaskPendingOpsRepository,
 ) *wikiLearningGraphService {
 	service := NewWikiLearningGraphService(repository.NewWikiLearningGraphRepository(db),
 		fakeLearningPages{found: []*types.WikiPage{
 			{Slug: "algebra-4"}, {Slug: "algebra-3"}, {Slug: "unheard-of"},
-		}}, nil, fakeLearningKnowledge{}, &storeModels{chat: model}, enqueuer, nil).(*wikiLearningGraphService)
+		}}, nil, fakeLearningKnowledge{}, &storeModels{chat: model}, enqueuer, pending, nil).(*wikiLearningGraphService)
 	ids := 0
 	service.newID = func() string {
 		ids++
@@ -318,20 +319,22 @@ func routeOfPath(pathID string, route []types.MasteryModuleView) []types.Mastery
 }
 
 // From the wiki's pages to what the tutor is shown of the first step, through
-// the database. The first route on a knowledge base builds its graph there —
-// what each page teaches is written onto the page, beside what its metadata
+// the database. A document added to the knowledge base builds its graph there
+// — what each page teaches is written onto the page, beside what its metadata
 // said before; the relations are kept as the build's own; the row of the graph
 // says what it was built from — and the route is cut from it. A page rewritten
 // makes the graph stale: the next route is cut from the graph as it was built,
-// asked nothing of the pages, with a build scheduled behind it that reads the
-// rewritten page and nothing else. The route after that is cut from the graph
-// as it stands.
+// asked nothing of the pages and building nothing, for a graph follows the
+// base's files and not its routes. The build that follows the next change to
+// the files reads the rewritten page and nothing else, and the route after
+// that is cut from the graph as it stands.
 func TestMasteryServiceCutsARouteFromAGraphKeptInADatabase(t *testing.T) {
 	f := newBuildFixture(t)
 	db := storedWiki(t)
 	model := &storeChat{}
 	enqueuer := &fakeLearningEnqueuer{}
-	f.service.learning = storedGraphs(db, model, enqueuer)
+	pending := repository.NewTaskPendingOpsRepository(db)
+	f.service.learning = storedGraphs(db, model, enqueuer, pending)
 	f.service.models = &storeModels{chat: model}
 	ctx := context.WithValue(englishContext(), types.TenantIDContextKey, uint64(7))
 	design := func(session string) *types.MasteryPathDesign {
@@ -342,17 +345,36 @@ func TestMasteryServiceCutsARouteFromAGraphKeptInADatabase(t *testing.T) {
 		require.NoError(t, err)
 		return design
 	}
+	// changeFiles is a document added to the knowledge base, or parsed again:
+	// a note that its graph is due, the pass that follows the document
+	// claiming the note and asking for a build, and the build itself.
+	changeFiles := func() {
+		t.Helper()
+		markLearningGraphDue(ctx, pending, 7, "kb-1")
+		f.service.learning.FollowFinalize(ctx,
+			[]byte(`{"tenant_id":7,"knowledge_base_id":"kb-1","language":"en-US"}`))
+		require.NotEmpty(t, enqueuer.tasks)
+		require.NoError(t, f.service.learning.Handle(ctx,
+			asynq.NewTask(types.TypeWikiLearningGraph, enqueuer.tasks[len(enqueuer.tasks)-1].Payload())))
+	}
 
-	first := design("s1")
+	changeFiles()
 
 	// What building the graph asked: each of the eight pages what it teaches,
-	// the pages of one another once, and the route's two questions — nothing
-	// else.
+	// and the pages of one another once — nothing else.
 	require.Equal(t, 8, model.askedAbout("<page>"), "every page is read once")
 	require.Equal(t, 1, model.askedAbout(`{"relations":[`), "the pages are asked about one another once")
+	require.Equal(t, 9, model.calls(), "and nothing else")
+	require.Len(t, enqueuer.tasks, 1)
+	require.JSONEq(t, `{"tenant_id":7,"knowledge_base_id":"kb-1","language":"en-US"}`,
+		string(enqueuer.tasks[0].Payload()))
+
+	// The route is cut from it, with its two questions and no build of its own.
+	first := design("s1")
 	require.Equal(t, 1, model.askedAbout("A learner wants to start a mastery route."))
 	require.Equal(t, 1, model.askedAbout("<route>"))
-	require.Equal(t, 11, model.calls(), "and nothing else")
+	require.Equal(t, 11, model.calls(), "the route's two questions, and nothing else")
+	require.Len(t, enqueuer.tasks, 1, "a route built a graph")
 
 	// What the build wrote is what the database holds: a page keeps what it
 	// teaches beside what its metadata said before, and is the page it was.
@@ -406,7 +428,7 @@ func TestMasteryServiceCutsARouteFromAGraphKeptInADatabase(t *testing.T) {
 	require.Equal(t, "From vectors to eigenvalues", first.MasteryPathView.Name)
 	require.Equal(t, eigenvaluesRoute(), first.MasteryPathView.Modules)
 	require.Equal(t, eigenwaysRoute(), first.Learning)
-	require.Empty(t, first.LearningGraph, "the graph was built for this route")
+	require.Empty(t, first.LearningGraph, "the graph is up to date with the pages")
 	_, err = f.service.ConfirmPath(ctx, 7, "learner", "s1")
 	require.NoError(t, err)
 	outcome, err := f.service.Status(ctx, 7, first.ID, mastery.StatusOptions{SessionID: "s1"})
@@ -469,15 +491,12 @@ func TestMasteryServiceCutsARouteFromAGraphKeptInADatabase(t *testing.T) {
 	require.Equal(t, routeOfPath("path-2", eigenvaluesRoute()), stale.MasteryPathView.Modules,
 		"the route is cut from the graph as it was built")
 	require.Equal(t, asked+2, model.calls(), "a stale graph is handed over with only the route's two questions")
-	require.Len(t, enqueuer.tasks, 1, "one build is scheduled behind the route")
-	require.Equal(t, types.TypeWikiLearningGraph, enqueuer.tasks[0].Type())
-	require.JSONEq(t, `{"tenant_id":7,"knowledge_base_id":"kb-1","language":"en-US"}`,
-		string(enqueuer.tasks[0].Payload()))
+	require.Len(t, enqueuer.tasks, 1, "nothing is built for a route: the graph follows the base's files")
 
-	// The scheduled build reads the rewritten page and nothing else; the
-	// relations are the new build's own, in the place of the old.
-	require.NoError(t, f.service.learning.Handle(ctx,
-		asynq.NewTask(types.TypeWikiLearningGraph, enqueuer.tasks[0].Payload())))
+	// The files change again: the build that follows reads the rewritten page
+	// and nothing else; the relations are the new build's own, in the place of
+	// the old.
+	changeFiles()
 	require.Equal(t, asked+4, model.calls(), "the page, and the pages of one another once")
 	require.Equal(t, 9, model.askedAbout("<page>"))
 	learning, _ = storedLearning(t, db, "algebra-4")
@@ -506,7 +525,7 @@ func TestMasteryServiceCutsARouteFromAGraphKeptInADatabase(t *testing.T) {
 		require.NotContains(t, ids, id, "a relation of the old build is not kept")
 	}
 	if _, current, err := f.service.learning.Graph(ctx, "kb-1"); err != nil || !current {
-		t.Fatalf("Graph after the scheduled build: current=%v %v", current, err)
+		t.Fatalf("Graph after the build that followed: current=%v %v", current, err)
 	}
 
 	// The route after that is cut from the graph as it stands, with nothing
@@ -514,7 +533,7 @@ func TestMasteryServiceCutsARouteFromAGraphKeptInADatabase(t *testing.T) {
 	fresh := design("s3")
 	require.Empty(t, fresh.LearningGraph)
 	require.Equal(t, asked+6, model.calls())
-	require.Len(t, enqueuer.tasks, 1, "nothing more is scheduled")
+	require.Len(t, enqueuer.tasks, 2, "nothing more is scheduled")
 	modules := fresh.MasteryPathView.Modules
 	require.Equal(t, routeOfPath("path-3", eigenvaluesRoute())[:3], modules[:3])
 	last := modules[3].KnowledgePoints

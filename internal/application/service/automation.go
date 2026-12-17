@@ -5,12 +5,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/Tencent/WeKnora/internal/agent/hitl"
 	"github.com/Tencent/WeKnora/internal/agent/policy"
+	"github.com/Tencent/WeKnora/internal/agent/tools"
 	"github.com/Tencent/WeKnora/internal/automation"
 	apperrors "github.com/Tencent/WeKnora/internal/errors"
 	"github.com/Tencent/WeKnora/internal/event"
@@ -78,6 +80,9 @@ type AutomationService struct {
 	broker   *hitl.Broker
 	runs     *SuspendedRunService
 	streams  interfaces.StreamManager
+	// paths opens the conversations that mastery reviews are posed in. Nil
+	// where mastery is off.
+	paths masteryPaths
 	// Events publishes a run to its message's event stream; see
 	// AgentCollaboration.ChildEvents.
 	Events func(context.Context, *types.Session, *types.Message, *event.EventBus) func(context.Context) error
@@ -336,7 +341,7 @@ func (s *AutomationService) validate(ctx context.Context, a *types.Automation) (
 	if a.Instruction == "" || len([]rune(a.Instruction)) > maxAutomationInstructionRune {
 		return nil, badAutomation("instruction is required, at most %d characters", maxAutomationInstructionRune)
 	}
-	if _, err := s.runnableAssistant(ctx); err != nil {
+	if _, err := s.executorOf(ctx, a); err != nil {
 		return nil, apperrors.NewBadRequestError(err.Error())
 	}
 	if err := s.validateModel(ctx, a.ModelID, a.TenantID); err != nil {
@@ -403,6 +408,35 @@ func (s *AutomationService) runnableAssistant(ctx context.Context) (*types.Custo
 	return assistant, nil
 }
 
+// masteryPaths is what automations need of the mastery paths: the
+// conversation a path's reviews are posed in.
+type masteryPaths interface {
+	// StartSession opens a conversation on the path: an ordinary chat of the
+	// learner's, on the path's tutor and material, bound to the path.
+	StartSession(ctx context.Context, tenantID uint64, userID, pathID string) (*types.Session, error)
+}
+
+// executorOf is the agent that runs a: the built-in mastery tutor for a path's
+// reviews — the one agent that poses mastery questions — and the workspace
+// assistant, the sole executor of everything else.
+func (s *AutomationService) executorOf(ctx context.Context, a *types.Automation) (*types.CustomAgent, error) {
+	if a.MasteryPathID != "" {
+		return s.runnableTutor(ctx)
+	}
+	return s.runnableAssistant(ctx)
+}
+
+// runnableTutor loads the built-in mastery tutor, which must be able to pose
+// the questions a review is made of.
+func (s *AutomationService) runnableTutor(ctx context.Context) (*types.CustomAgent, error) {
+	tutor, err := s.agents.GetAgentByID(ctx, types.BuiltinMasteryTutorID)
+	if err != nil || tutor == nil || !tutor.IsAgentMode() ||
+		!slices.Contains(tools.EffectiveAllowedTools(tutor.Config.AllowedTools), tools.ToolMasteryQuiz) {
+		return nil, errors.New("the mastery tutor is unavailable in this workspace")
+	}
+	return tutor, nil
+}
+
 func (s *AutomationService) validateModel(ctx context.Context, id string, tenantID uint64) error {
 	if id == "" {
 		return nil
@@ -425,6 +459,14 @@ func (s *AutomationService) Create(ctx context.Context, p *types.AutomationPatch
 	if err != nil {
 		return nil, err
 	}
+	return s.create(ctx, tenantID, userID, "", p)
+}
+
+// create adds an automation owned by a user: the one that runs a mastery
+// path's reviews (masteryPathID), or any other.
+func (s *AutomationService) create(
+	ctx context.Context, tenantID uint64, userID, masteryPathID string, p *types.AutomationPatch,
+) (*types.Automation, error) {
 	var count int64
 	if err := s.db.WithContext(ctx).Model(&types.Automation{}).
 		Where("tenant_id = ?", tenantID).Count(&count).Error; err != nil {
@@ -434,7 +476,9 @@ func (s *AutomationService) Create(ctx context.Context, p *types.AutomationPatch
 		return nil, apperrors.NewBadRequestError(
 			fmt.Sprintf("a workspace can have at most %d automations", s.cfg.MaxPerTenant))
 	}
-	a := &types.Automation{TenantID: tenantID, OwnerUserID: userID, Enabled: true}
+	a := &types.Automation{
+		TenantID: tenantID, OwnerUserID: userID, Enabled: true, MasteryPathID: masteryPathID,
+	}
 	applyAutomationPatch(a, p)
 	if p.Enabled != nil {
 		a.Enabled = *p.Enabled
@@ -482,6 +526,13 @@ func (s *AutomationService) Update(
 	if err != nil {
 		return nil, err
 	}
+	return s.update(ctx, a, p)
+}
+
+// update changes the fields p carries on an automation already read.
+func (s *AutomationService) update(
+	ctx context.Context, a *types.Automation, p *types.AutomationPatch,
+) (*types.Automation, error) {
 	before := a.Trigger
 	applyAutomationPatch(a, p)
 	enable := p.Enabled != nil && *p.Enabled && !a.Enabled
@@ -507,6 +558,103 @@ func (s *AutomationService) Update(
 		return nil, err
 	}
 	return a, nil
+}
+
+// SyncMasteryReview makes the automation that runs a mastery path's
+// spaced-repetition reviews stand as the path's next review asks: p is what
+// the run is to be — its name, its instruction and when it fires — and nil
+// says the path has no review to run, which stops the automation. It is
+// created on first use and moved when the next review falls due at another
+// time; nothing is written while it already stands as asked. The automation
+// belongs to the path's owner, who never asked for it by hand, so it is not
+// read through the caller's own automations.
+func (s *AutomationService) SyncMasteryReview(
+	ctx context.Context, tenantID uint64, userID, pathID string, p *types.AutomationPatch,
+) (*types.Automation, error) {
+	a, err := s.masteryReview(ctx, tenantID, userID, pathID)
+	if err != nil {
+		return nil, err
+	}
+	if p == nil {
+		if a == nil || !a.Enabled {
+			return a, nil
+		}
+		a.Enabled, a.NextRunAt, a.PausedReason = false, nil, masteryReviewPaused
+		return a, s.save(ctx, a)
+	}
+	if a == nil {
+		return s.create(ctx, tenantID, userID, pathID, p)
+	}
+	if a.Enabled && a.NextRunAt != nil && automationStandsAs(a, p) {
+		return a, nil
+	}
+	patch := *p
+	enabled := true
+	patch.Enabled = &enabled
+	return s.update(ctx, a, &patch)
+}
+
+// masteryReviewPaused is why a path's review automation was stopped: the path
+// has no review to run.
+const masteryReviewPaused = "no review is scheduled for this path"
+
+// masteryReview is the automation that runs a path's reviews, nil for none.
+func (s *AutomationService) masteryReview(
+	ctx context.Context, tenantID uint64, userID, pathID string,
+) (*types.Automation, error) {
+	var a types.Automation
+	err := s.db.WithContext(ctx).
+		Where("tenant_id = ? AND owner_user_id = ? AND mastery_path_id = ?", tenantID, userID, pathID).
+		First(&a).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &a, nil
+}
+
+// automationStandsAs reports whether a already is what p asks it to be.
+func automationStandsAs(a *types.Automation, p *types.AutomationPatch) bool {
+	next := *a
+	applyAutomationPatch(&next, p)
+	if p.Trigger != nil {
+		sched, err := automation.Parse(*p.Trigger)
+		if err != nil {
+			return false
+		}
+		next.Trigger = sched.Trigger()
+	}
+	return next.Name == a.Name && next.Description == a.Description && next.Instruction == a.Instruction &&
+		next.Trigger == a.Trigger && next.SessionMode == a.SessionMode && next.NotifyOnSuccess == a.NotifyOnSuccess
+}
+
+// MasteryReviewOfSession is the review automation whose run, or persistent
+// conversation, is sessionID; nil for a session of no such automation. The
+// mastery service reads it to bind a review's conversation to the path the
+// automation reviews.
+func (s *AutomationService) MasteryReviewOfSession(
+	ctx context.Context, tenantID uint64, sessionID string,
+) (*types.Automation, error) {
+	sessionID = strings.TrimSpace(sessionID)
+	if sessionID == "" {
+		return nil, nil
+	}
+	runs := s.db.WithContext(ctx).Model(&types.AutomationRun{}).
+		Select("automation_id").Where("session_id = ?", sessionID)
+	var a types.Automation
+	err := s.db.WithContext(ctx).
+		Where("tenant_id = ? AND mastery_path_id <> '' AND (persistent_session_id = ? OR id IN (?))",
+			tenantID, sessionID, runs).
+		First(&a).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &a, nil
 }
 
 // Pause stops scheduling; runs already going continue.
@@ -766,7 +914,7 @@ type AutomationGrantCandidate struct {
 
 // binding is what a's standing grants are given under right now.
 func (s *AutomationService) binding(ctx context.Context, a *types.Automation) (string, error) {
-	agent, err := s.runnableAssistant(ctx)
+	agent, err := s.executorOf(ctx, a)
 	if err != nil {
 		return "", err
 	}

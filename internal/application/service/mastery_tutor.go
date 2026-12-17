@@ -167,6 +167,11 @@ func (s *masteryService) OpenTurn(ctx context.Context, tenantID uint64, sessionI
 	if err != nil {
 		return nil, err
 	}
+	if binding == nil {
+		// A review automation's run opens a conversation of its own, which is
+		// on no path until it is bound to the one the automation reviews.
+		binding = s.reviewBinding(ctx, tenantID, sessionID)
+	}
 	opening := &types.MasteryTurnOpening{}
 	if binding != nil {
 		// Where the route stood before anything in this turn touched it. The
@@ -347,6 +352,9 @@ func (s *masteryService) CloseTurn(ctx context.Context, tenantID uint64, session
 	if err != nil {
 		return nil, err
 	}
+	// The turn is over: whatever reviews the path's spaced repetition has
+	// scheduled by now are what its automation is made to stand as.
+	s.syncReviews(ctx, tenantID, binding)
 	payload, _ := outcome.Metadata["mastery_status"].(map[string]any)
 	if !outcome.Success || routeIsWhole(payload) == openedWhole {
 		return nil, nil

@@ -47,6 +47,9 @@ type masteryService struct {
 	// learning is the learning graph of a knowledge base's wiki: the route a
 	// wiki teaches is cut from it, page by page.
 	learning interfaces.WikiLearningGraphService
+	// reviews are the automations that run the reviews a path's spaced
+	// repetition schedules; nil where none are attached (see mastery_review.go).
+	reviews masteryReviewAutomations
 	// now is the engine's clock, in seconds; a test pins it.
 	now   func() float64
 	wall  func() time.Time
@@ -231,12 +234,18 @@ func (s *masteryService) ActivatePath(ctx context.Context, tenantID uint64, user
 		})
 }
 
-// ArchivePath stops a path posing questions. Its progress stays, so coming
-// back to it later picks up where it left off.
+// ArchivePath stops a path posing questions — and its reviews, which are
+// questions put by its automation. Its progress stays, so coming back to it
+// later picks up where it left off.
 func (s *masteryService) ArchivePath(ctx context.Context, tenantID uint64, userID, pathID string,
 ) (*types.MasteryPath, error) {
-	return s.setPathStatus(ctx, tenantID, userID, pathID, types.MasteryPathArchived,
+	path, err := s.setPathStatus(ctx, tenantID, userID, pathID, types.MasteryPathArchived,
 		func(interfaces.MasteryPathTx) error { return nil })
+	if err != nil {
+		return nil, err
+	}
+	s.stopReviews(ctx, tenantID, userID, path.ID)
+	return path, nil
 }
 
 // StartSession opens a chat session on an active path and binds it to the

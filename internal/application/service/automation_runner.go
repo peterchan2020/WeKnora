@@ -232,7 +232,7 @@ func (s *AutomationService) runOnce(ctx context.Context, run *types.AutomationRu
 		return failed(err.Error())
 	}
 	ctx = types.WithModelActivity(ctx, types.ModelActivity{Source: "automation", AutomationID: a.ID, TaskID: run.ID})
-	agentConfig, err := s.runnableAssistant(ctx)
+	agentConfig, err := s.executorOf(ctx, a)
 	if err != nil {
 		return runOutcome{status: types.AutomationRunFailed, reason: err.Error(), pause: err.Error()}
 	}
@@ -303,12 +303,18 @@ func (s *AutomationService) runOnce(ctx context.Context, run *types.AutomationRu
 		agentConfig = &configured
 	}
 	loc := scheduleLocation(a.Trigger)
+	note := automation.RunNote(a.Name, run.ScheduledAt, loc)
+	if a.MasteryPathID != "" {
+		// A review is a question left for the learner, not a task finished
+		// unattended.
+		note = automation.ReviewRunNote(a.Name, run.ScheduledAt, loc)
+	}
 	req := &types.QARequest{
 		Session: session, Query: query, AssistantMessageID: answer.ID, UserMessageID: userMsg.ID,
 		CustomAgent: agentConfig, WebSearchEnabled: agentConfig.Config.WebSearchEnabled,
 		SummaryModelID:  modelID,
 		AssistantAccess: a.AccessLevel, Mode: types.RunModeDeferred, Suspendable: true, Resume: resume,
-		RunNote: automation.RunNote(a.Name, run.ScheduledAt, loc),
+		RunNote: note,
 	}
 	out := s.agentQA(ctx, req, session, answer)
 	if resume != nil && out.status != types.AutomationRunAwaitingApproval {
@@ -355,6 +361,33 @@ func (s *AutomationService) runSession(
 			return session, nil
 		}
 	}
+	session, err := s.openSession(ctx, a, run)
+	if err != nil {
+		return nil, err
+	}
+	if a.SessionMode == types.AutomationSessionPersistent {
+		res := s.db.WithContext(ctx).Model(&types.Automation{}).
+			Where("id = ? AND persistent_session_id = ?", a.ID, a.PersistentSessionID).
+			Update("persistent_session_id", session.ID)
+		if res.Error != nil {
+			return nil, res.Error
+		}
+		if res.RowsAffected == 0 {
+			return nil, errors.New("the automation's conversation changed meanwhile")
+		}
+	}
+	return s.sessions.GetSession(ctx, session.ID)
+}
+
+// openSession is the conversation a run opens where the automation has none of
+// its own yet: one of the automation's, or for a path's reviews the tutor's
+// on the path.
+func (s *AutomationService) openSession(
+	ctx context.Context, a *types.Automation, run *types.AutomationRun,
+) (*types.Session, error) {
+	if a.MasteryPathID != "" {
+		return s.reviewSession(ctx, a)
+	}
 	title := a.Name
 	if a.SessionMode == types.AutomationSessionPerRun {
 		title += " · " + run.ScheduledAt.In(scheduleLocation(a.Trigger)).Format("2006-01-02 15:04")
@@ -371,18 +404,29 @@ func (s *AutomationService) runSession(
 		Clauses(clause.OnConflict{DoNothing: true}).Create(session).Error; err != nil {
 		return nil, err
 	}
-	if a.SessionMode == types.AutomationSessionPersistent {
-		res := s.db.WithContext(ctx).Model(&types.Automation{}).
-			Where("id = ? AND persistent_session_id = ?", a.ID, a.PersistentSessionID).
-			Update("persistent_session_id", session.ID)
-		if res.Error != nil {
-			return nil, res.Error
-		}
-		if res.RowsAffected == 0 {
-			return nil, errors.New("the automation's conversation changed meanwhile")
-		}
-	}
 	return s.sessions.GetSession(ctx, session.ID)
+}
+
+// reviewSession opens the conversation a path's reviews are posed in: the
+// tutor's conversation on the path, an ordinary chat of the learner's, which
+// takes their answers where a conversation of an automation's takes none.
+// It is titled for the reviews, to tell it apart in the chat list from the
+// conversations the learner opened on the path themselves.
+func (s *AutomationService) reviewSession(ctx context.Context, a *types.Automation) (*types.Session, error) {
+	if s.paths == nil {
+		return nil, errors.New("the mastery service is unavailable")
+	}
+	session, err := s.paths.StartSession(ctx, a.TenantID, a.OwnerUserID, a.MasteryPathID)
+	if err != nil {
+		return nil, err
+	}
+	title := clipRunes(a.Name, 200)
+	if err := s.db.WithContext(ctx).Model(&types.Session{}).Where("id = ?", session.ID).
+		Update("title", title).Error; err != nil {
+		return nil, err
+	}
+	session.Title = title
+	return session, nil
 }
 
 func (s *AutomationService) startMessages(

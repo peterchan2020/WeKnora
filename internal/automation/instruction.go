@@ -66,3 +66,18 @@ func RunNote(name string, scheduledAt time.Time, loc *time.Location) string {
 		"make reasonable assumptions, state them, and finish the task. Actions that need " +
 		"approval will wait for the owner."
 }
+
+// ReviewRunNote tells the mastery tutor how its turn started: it is the
+// scheduled review of a path, which the learner reads when they come to the
+// conversation. It is not RunNote, whose "no user is watching — finish the
+// task" a tutor reads as a reason to sum the review up and end the turn: a
+// review is made of the question it leaves open, and the learner's answer
+// finishes it.
+func ReviewRunNote(name string, scheduledAt time.Time, loc *time.Location) string {
+	at := scheduledAt
+	return "This turn is the scheduled review of the automation \"" + name + "\", fired for " +
+		formatTime(&at, loc) + ". The learner is not in the conversation yet: they will read " +
+		"it when they come, and answer there. Do not ask them anything in the text, and do " +
+		"not wait for an answer in this turn — the question you pose with mastery_quiz ends " +
+		"it, and nothing here needs their approval."
+}

@@ -12,6 +12,7 @@ import (
 
 	"github.com/Tencent/WeKnora/internal/agent"
 	"github.com/Tencent/WeKnora/internal/agent/hitl"
+	"github.com/Tencent/WeKnora/internal/agent/tools"
 	"github.com/Tencent/WeKnora/internal/application/repository"
 	apperrors "github.com/Tencent/WeKnora/internal/errors"
 	"github.com/Tencent/WeKnora/internal/event"
@@ -106,13 +107,21 @@ func complete(ctx context.Context, bus *event.EventBus, data event.AgentComplete
 type automationAgents struct {
 	interfaces.CustomAgentService
 	agent *types.CustomAgent
+	// tutor is the mastery tutor; nil where the workspace has none that can
+	// pose questions.
+	tutor *types.CustomAgent
 }
 
 func (f *automationAgents) GetAgentByID(_ context.Context, id string) (*types.CustomAgent, error) {
-	if id != types.BuiltinWeKnoraAssistantID {
-		return nil, errors.New("automations must load the WeKnora assistant")
+	switch id {
+	case types.BuiltinWeKnoraAssistantID:
+		return f.agent, nil
+	case types.BuiltinMasteryTutorID:
+		if f.tutor != nil {
+			return f.tutor, nil
+		}
 	}
-	return f.agent, nil
+	return nil, errors.New("automations load the WeKnora assistant and the mastery tutor")
 }
 
 type automationFixture struct {
@@ -145,10 +154,16 @@ func newAutomationFixture(t *testing.T) *automationFixture {
 		messages: &automationMessages{rows: map[string]*types.Message{}},
 		users:    &collaborationUsers{active: true},
 		members:  &collaborationMembers{active: true},
-		agents: &automationAgents{agent: &types.CustomAgent{
-			ID: types.BuiltinWeKnoraAssistantID, IsBuiltin: true,
-			Config: types.CustomAgentConfig{AgentMode: types.AgentModeSmartReasoning, AllowedTools: []string{"x"}},
-		}},
+		agents: &automationAgents{
+			agent: &types.CustomAgent{
+				ID: types.BuiltinWeKnoraAssistantID, IsBuiltin: true,
+				Config: types.CustomAgentConfig{AgentMode: types.AgentModeSmartReasoning, AllowedTools: []string{"x"}},
+			},
+			tutor: &types.CustomAgent{
+				ID: types.BuiltinMasteryTutorID, IsBuiltin: true,
+				Config: types.CustomAgentConfig{AgentMode: types.AgentModeSmartReasoning, AllowedTools: []string{tools.ToolMasteryQuiz}},
+			},
+		},
 		broker: hitl.NewBroker(nil, nil),
 		now:    time.Date(2026, 10, 19, 1, 0, 0, 0, time.UTC),
 	}

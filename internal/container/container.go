@@ -766,6 +766,7 @@ func BuildContainer(container *dig.Container) *dig.Container {
 		sessions *session.Handler, mcp *handler.MCPServiceHandler,
 		broker *hitl.Broker, runs *service.SuspendedRunService, rewind *service.SessionRewindService,
 		collaboration *service.AgentCollaboration, automations *service.AutomationService,
+		mastery interfaces.MasteryService,
 		sessionService interfaces.SessionService,
 		messages *handler.MessageHandler, gate *approval.Gate, streams interfaces.StreamManager,
 		cleaner interfaces.ResourceCleaner,
@@ -773,6 +774,8 @@ func BuildContainer(container *dig.Container) *dig.Container {
 		rewind.SetSuspendedRuns(runs)
 		sessions.SetSuspendedRuns(broker, runs)
 		sessions.SetCollaborationStopper(collaboration.Stop)
+		// The reviews a mastery path schedules are run by an automation.
+		service.AttachMasteryReviewAutomations(mastery, automations)
 		// Automation runs resume under their automation, delegated ones
 		// through the collaboration scheduler; neither as an ordinary chat.
 		sessions.SetDelegatedPromptRouter(func(ctx context.Context, p *types.AgentPrompt) bool {

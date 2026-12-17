@@ -2073,7 +2073,7 @@ func (h *InitializationHandler) resolveTestWeKnoraCloudCreds(
 
 // CheckRemoteModel godoc
 // @Summary      检查远程模型
-// @Description  检查远程 API 模型连接。modelType=VLLM 时发送合成图片，收到完整的非空回复才标记为可用。省略 modelType 时检查聊天模型。
+// @Description  检查远程 API 模型连接。modelType=VLLM 时发送一张内容已知的合成图片，模型读出图中文字才标记为可用。省略 modelType 时检查聊天模型。
 // @Tags         初始化
 // @Accept       json
 // @Produce      json

@@ -478,6 +478,11 @@ const (
 type inlineLifecycleVLM struct{ captionCalls, ocrCalls int }
 
 func (m *inlineLifecycleVLM) Predict(_ context.Context, _ [][]byte, prompt string) (string, error) {
+	// The model reads images, so it reads the probe image the pipeline asks of
+	// it first; that is not one of the caption or OCR calls counted here.
+	if reply, probed := answersVisionProbe(prompt); probed {
+		return reply, nil
+	}
 	if strings.Contains(prompt, "OCR assistant") {
 		m.ocrCalls++
 		return inlineLifecycleOCRText, nil

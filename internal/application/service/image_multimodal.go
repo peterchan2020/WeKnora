@@ -388,6 +388,9 @@ func (s *ImageMultimodalService) processImage(
 			if out["input_error"] != nil {
 				code = "MULTIMODAL_INVALID_IMAGE"
 			}
+			if errors.Is(handleErr, vlm.ErrReadsNoImages) {
+				code = "MULTIMODAL_VLM_READS_NO_IMAGES"
+			}
 			if errors.Is(handleErr, context.Canceled) {
 				code = "MULTIMODAL_CANCELLED"
 			}
@@ -417,6 +420,25 @@ func (s *ImageMultimodalService) processImage(
 	if _, err := imageprep.Prepare(imgBytes, imageprep.Limits{}); err != nil {
 		out["input_error"] = err.Error()
 		handleErr = fmt.Errorf("%w: invalid source image: %v", asynq.SkipRetry, err)
+		return handleErr
+	}
+
+	// A model that takes no image answers a prompt about one all the same, in
+	// the same words for every picture, and nothing in the request fails. It
+	// is shown a picture of known content before it is shown this one; a
+	// model that does not read it is given no image at all, and writes
+	// nothing.
+	reads, probeErr := vlm.ReadsImages(ctx, vlmModel)
+	if probeErr != nil {
+		handleErr = fmt.Errorf("check that model %s reads images: %w", vlmModel.GetModelName(), probeErr)
+		return handleErr
+	}
+	if !reads {
+		out[keyOutcome] = outcomeFailed
+		handleErr = fmt.Errorf("%w: model %s (%s) does not read images, so its descriptions would be invented. "+
+			"Choose a model that reads images as the vision model of this knowledge base, then parse the "+
+			"document again", vlm.ErrReadsNoImages, vlmModel.GetModelName(), vlmModel.GetModelID())
+		handleErr = fmt.Errorf("%w: %w", asynq.SkipRetry, handleErr)
 		return handleErr
 	}
 

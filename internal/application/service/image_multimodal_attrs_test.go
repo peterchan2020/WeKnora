@@ -33,6 +33,12 @@ type attrsFakeVLM struct {
 }
 
 func (f *attrsFakeVLM) Predict(_ context.Context, imgBytes [][]byte, prompt string) (string, error) {
+	// A fake is a model that reads images, so it reads the probe image the
+	// pipeline asks of it first — and says so before recording a call, which
+	// the tests pin.
+	if reply, probed := answersVisionProbe(prompt); probed {
+		return reply, nil
+	}
 	f.calls = append(f.calls, attrsVLMCall{prompt: prompt, images: len(imgBytes)})
 	if f.reply == nil {
 		return "", nil

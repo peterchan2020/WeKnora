@@ -389,3 +389,24 @@ func TestRefusedBudget(t *testing.T) {
 		require.False(t, refusedBudget(errors.New(message)), message)
 	}
 }
+
+// What a run has counted is read outside its lock: a heartbeat writes the row
+// from a snapshot while the calls go on counting. The snapshot is the
+// heartbeat's own — it does not move as the run does.
+func TestLearningRunSnapshotIsItsCallerOwn(t *testing.T) {
+	run := &learningRun{}
+	at := time.Date(2026, 12, 17, 21, 0, 0, 0, time.UTC)
+	run.inPhase(types.WikiLearningPhaseRelations, 0, 3, at)
+	before, calls := run.snapshot()
+	require.Empty(t, calls)
+
+	run.keep(&types.WikiLearningBatch{Key: "a", Answered: true})
+	run.counted(func(stats *types.WikiLearningGraphStats) { stats.Calls++ })
+	after, calls := run.snapshot()
+	require.Equal(t, 1, after.Progress.Done)
+	require.Equal(t, 1, after.Calls)
+	require.Len(t, calls, 1)
+	require.Zero(t, before.Progress.Done, "a snapshot taken before a call was answered moved with the run")
+	require.Zero(t, before.Calls)
+	require.Equal(t, at, before.Progress.At)
+}

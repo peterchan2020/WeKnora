@@ -724,11 +724,17 @@ func (run *learningRun) inPhase(phase string, done, total int, at time.Time) {
 }
 
 // snapshot is what the run has counted, and the relation calls it keeps, as
-// they stand.
+// they stand. It is read outside the run's lock — a heartbeat writes the row
+// from it while the calls go on — so the progress, which calls answered write
+// in place, is the snapshot's own, and does not move with the run's.
 func (run *learningRun) snapshot() (types.WikiLearningGraphStats, map[string]*types.WikiLearningBatch) {
 	run.mu.Lock()
 	defer run.mu.Unlock()
 	stats := run.stats
+	if stats.Progress != nil {
+		progress := *stats.Progress
+		stats.Progress = &progress
+	}
 	calls := make(map[string]*types.WikiLearningBatch, len(run.batches))
 	for key, batch := range run.batches {
 		calls[key] = batch

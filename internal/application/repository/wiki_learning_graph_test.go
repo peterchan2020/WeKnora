@@ -25,7 +25,8 @@ import (
 )
 
 var learningTables = []any{
-	&types.WikiPage{}, &types.WikiPageRelation{}, &types.WikiLearningGraph{}, &types.Chunk{},
+	&types.WikiPage{}, &types.WikiPageRelation{}, &types.WikiLearningGraph{}, &types.WikiLearningBatch{},
+	&types.Chunk{},
 }
 
 func learningBackends(t *testing.T, fn func(t *testing.T, db *gorm.DB)) {
@@ -49,8 +50,8 @@ func learningBackends(t *testing.T, fn func(t *testing.T, db *gorm.DB)) {
 		require.NoError(t, db.AutoMigrate(learningTables...))
 		// One database serves every test: start from no row of this tenant's —
 		// a page deleted softly is still a row, and still holds its id.
-		for _, table := range []any{&types.Chunk{}, &types.WikiPageRelation{}, &types.WikiLearningGraph{},
-			&types.WikiPage{}} {
+		for _, table := range []any{&types.Chunk{}, &types.WikiLearningBatch{}, &types.WikiPageRelation{},
+			&types.WikiLearningGraph{}, &types.WikiPage{}} {
 			require.NoError(t, db.Unscoped().Where("tenant_id = ?", masteryTenant).Delete(table).Error)
 		}
 		fn(t, db)

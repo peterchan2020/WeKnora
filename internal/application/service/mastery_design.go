@@ -216,12 +216,16 @@ func (s *masteryService) DesignPath(ctx context.Context, tenantID uint64, userID
 
 // designFromLearning cuts the route from the learning graph of the knowledge
 // base the turn bound: when the turn bound one base and nothing else, and its
-// wiki has pages to learn. The design is nil — with no error — when the route
-// is to be designed from a skeleton instead: other material is bound, the wiki
-// holds no page to learn, or no route came off the graph. learningGraph says
-// how the graph bore on the route, for its card: stale when the route was cut
-// from a graph built before the pages changed, and pending when no graph had
-// been built in time — one is built in the background — so the design is nil.
+// wiki has pages to learn. The route is cut from the graph as it stands —
+// built when the base's files last changed — and learningGraph says how it
+// stands, for its card: stale when the pages changed since it was built, and
+// pending while nothing was built whole yet, whether the route was cut from
+// what the build in flight has written or — no page of the graph being there
+// to cut from — from the base's outline. Nothing is built or waited for here:
+// a route is never designed from a base's files because its graph was not
+// ready. The design is nil — with no error — when the route is to be designed
+// from a skeleton instead: other material is bound, the wiki holds no page to
+// learn, or no route came off the graph.
 func (s *masteryService) designFromLearning(ctx context.Context, model chat.Chat, models types.MasteryModels,
 	pathID, goal, instructions string, materials *designMaterials,
 ) (design *mastery.DesignedOutline, learningGraph string, err error) {
@@ -229,31 +233,14 @@ func (s *masteryService) designFromLearning(ctx context.Context, model chat.Chat
 		return nil, "", nil
 	}
 	base := materials.Bases[0]
-	graph, current, err := s.learning.Graph(ctx, base.ID)
+	graph, standing, err := s.learning.RouteGraph(ctx, base.ID)
 	if err != nil {
 		logger.Warnf(ctx, "[Mastery] the learning graph of knowledge base %s could not be read, so the route "+
 			"will be designed from its skeleton: %v", base.ID, err)
 		return nil, "", nil
 	}
 	if graph == nil {
-		return nil, "", nil
-	}
-	if !current {
-		graph, err = s.learning.Ensure(ctx, base.ID, model, masteryLearningWait)
-		if err != nil {
-			if ctx.Err() != nil {
-				return nil, "", ctx.Err()
-			}
-			logger.Warnf(ctx, "[Mastery] the learning graph of knowledge base %s is not up to date — %v", base.ID, err)
-			if graph == nil {
-				// Nothing was built yet: the skeleton designs this route, and the
-				// graph is built in the background for the next.
-				return nil, types.MasteryLearningGraphPending, nil
-			}
-			// Built before the pages changed: that graph designs the route, and
-			// is brought up to date in the background.
-			learningGraph = types.MasteryLearningGraphStale
-		}
+		return nil, standing, nil
 	}
 	candidates, _ := s.learning.Candidates(ctx, base.ID, goal, graph, masteryLearningCandidates)
 	ask := learningAsk(model, models)
@@ -277,7 +264,7 @@ func (s *masteryService) designFromLearning(ctx context.Context, model chat.Chat
 	return &mastery.DesignedOutline{
 		Modules: plan.Modules, Name: plan.Name, Description: plan.Description, Replies: plan.Replies,
 		Learning: plan.Plan, Pages: pages,
-	}, learningGraph, nil
+	}, standing, nil
 }
 
 // learningAsk is how the replies that plan a route cut from a learning graph

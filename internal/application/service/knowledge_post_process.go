@@ -285,6 +285,11 @@ func (s *KnowledgePostProcessService) Handle(ctx context.Context, task *asynq.Ta
 			return fmt.Errorf("retry wiki ingest trigger: %w", err)
 		}
 		logger.Infof(ctx, "[KnowledgePostProcess] Re-enqueued wiki ingest trigger for %s", payload.KnowledgeID)
+		if willSpawnWiki && kb.UsesLearningGraph() {
+			// The delivery before this one may have stopped before it noted that
+			// the base's learning graph is due; a second note costs nothing.
+			markLearningGraphDue(ctx, s.pendingRepo, payload.TenantID, payload.KnowledgeBaseID)
+		}
 		retryOutput := types.JSONMap{"retried_wiki_trigger": true}
 		s.tracker().EndSpan(ctx, postSpan, retryOutput)
 		s.tracker().FinalizeAttempt(ctx, payload.KnowledgeID, attempt,
@@ -352,6 +357,12 @@ func (s *KnowledgePostProcessService) Handle(ctx context.Context, task *asynq.Ta
 		}
 		if promoted {
 			enteredFinalizing = true
+			if willSpawnWiki && kb.UsesLearningGraph() {
+				// A document is on its way into the wiki: the base's learning
+				// graph is a snapshot of its files, and is built again once the
+				// wiki settles after it — by the finalize pass that follows.
+				markLearningGraphDue(ctx, s.pendingRepo, payload.TenantID, payload.KnowledgeBaseID)
+			}
 			// Reflect summary status separately so the UI shows the
 			// summary as queued for users who already had it visible.
 			summaryStatus := types.SummaryStatusNone

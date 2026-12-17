@@ -63,6 +63,31 @@ type WikiLearningGraph struct {
 // TableName specifies the database table name.
 func (WikiLearningGraph) TableName() string { return "wiki_learning_graphs" }
 
+// WikiLearningBatch is one relation call of a build, kept as it is answered: a
+// build cut short — by its task's deadline, or by a model that stopped
+// answering — then goes on from where it stopped instead of asking everything
+// again. Key is what the call was shown — the same pages, saying the same
+// things, asked about the same pairs — so a call a build made before stands
+// for as long as what it was shown has not changed.
+type WikiLearningBatch struct {
+	KnowledgeBaseID string `json:"knowledge_base_id" gorm:"type:varchar(36);primaryKey"`
+	Key             string `json:"key" gorm:"column:batch_key;type:varchar(64);primaryKey"`
+	TenantID        uint64 `json:"tenant_id" gorm:"not null"`
+	// Pages are the slugs the call is shown, Candidates the pairs it is asked
+	// about, and Relations what it answered — empty until it has.
+	Pages      JSON `json:"pages" gorm:"type:json;not null;default:'[]'"`
+	Candidates JSON `json:"candidates" gorm:"type:json;not null;default:'[]'"`
+	Relations  JSON `json:"relations" gorm:"type:json;not null;default:'[]'"`
+	// Answered says whether the call came back; Calls is how many were made
+	// for it, answered or not.
+	Answered  bool      `json:"answered" gorm:"not null;default:false"`
+	Calls     int       `json:"calls" gorm:"not null;default:0"`
+	UpdatedAt time.Time `json:"updated_at" gorm:"not null;default:CURRENT_TIMESTAMP"`
+}
+
+// TableName specifies the database table name.
+func (WikiLearningBatch) TableName() string { return "wiki_learning_batches" }
+
 // WikiLearningGraphStats is what a build read and wrote.
 type WikiLearningGraphStats struct {
 	Pages        int `json:"pages"`
@@ -76,7 +101,26 @@ type WikiLearningGraphStats struct {
 	// Missed is how many of the build's calls failed. What they were to read
 	// was left as it was, so the graph is not current until a build reads it.
 	Missed int `json:"missed,omitempty"`
+	// Progress is how far a build that is still running has got.
+	Progress *WikiLearningGraphProgress `json:"progress,omitempty"`
 }
+
+// WikiLearningGraphProgress is how far a running build is: which phase it is
+// in, and how many of that phase's calls have settled.
+type WikiLearningGraphProgress struct {
+	// Phase is "pages" while what each page teaches is read onto it, and
+	// "relations" while the relations between the pages are labelled.
+	Phase string    `json:"phase"`
+	Done  int       `json:"done"`
+	Total int       `json:"total"`
+	At    time.Time `json:"at"`
+}
+
+// The phases a build's progress can be in.
+const (
+	WikiLearningPhasePages     = "pages"
+	WikiLearningPhaseRelations = "relations"
+)
 
 // WikiPageLearning is what a page teaches, as its metadata keeps it under
 // "learning". Version is the page version the ideas were read from.
@@ -107,21 +151,32 @@ type ChunkPosition struct {
 	StartAt     int    `json:"start_at" gorm:"column:start_at"`
 }
 
-// WikiLearningGraphResponse is a knowledge base's learning graph as its API
-// reads it: what state it is in, and — once built — its pages with the layer
-// each stands in and the relations between them.
-type WikiLearningGraphResponse struct {
+// WikiLearningGraphStatus is how a knowledge base's learning graph stands: the
+// state it is in, when it was last built whole, what it holds and — while a
+// build runs — how far that build has got. It is what a page that watches a
+// build reads again and again, and it carries none of the graph's pages.
+type WikiLearningGraphStatus struct {
 	KnowledgeBaseID string `json:"knowledge_base_id"`
 	// State is "none", "building", "ready", "stale", "failed" or "disabled":
 	// stale is a graph built from pages that have changed since, and disabled
-	// a base that switched its graph off.
+	// a base that switched the graph off.
 	State       string                  `json:"state"`
 	Fingerprint string                  `json:"fingerprint,omitempty"`
 	Error       string                  `json:"error,omitempty"`
 	BuiltAt     *time.Time              `json:"built_at,omitempty"`
-	Stats       *WikiLearningGraphStats `json:"stats,omitempty"`
-	Pages       []WikiLearningPage      `json:"pages"`
-	Relations   []*WikiPageRelation     `json:"relations"`
+	// UpdatedAt is when the row was last written: for a build that is running,
+	// when it last said how far it had got.
+	UpdatedAt *time.Time              `json:"updated_at,omitempty"`
+	Stats     *WikiLearningGraphStats `json:"stats,omitempty"`
+}
+
+// WikiLearningGraphResponse is a knowledge base's learning graph as its API
+// reads it: how it stands, and — once built — its pages with the layer each
+// stands in and the relations between them.
+type WikiLearningGraphResponse struct {
+	WikiLearningGraphStatus
+	Pages     []WikiLearningPage      `json:"pages"`
+	Relations []*WikiPageRelation     `json:"relations"`
 }
 
 // WikiLearningPage is one page of a learning graph as its API reads it.

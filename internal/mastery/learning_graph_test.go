@@ -414,6 +414,72 @@ func TestLearningBatchesShowALinkAcrossTheMaterial(t *testing.T) {
 	}
 }
 
+// Links that reach across the material are shown together in as few calls as
+// hold them: forty pages linked to one are three calls around it — where a call
+// per pair would be forty — and every link is still asked of one call shown
+// both its pages.
+func TestLearningBatchesGatherLinksAcrossTheMaterial(t *testing.T) {
+	pages := []*LearningPage{}
+	for index := 0; index < 80; index++ {
+		pages = append(pages, &LearningPage{Slug: fmt.Sprintf("p%02d", index), Teachable: true, Order: index})
+	}
+	links := map[string][]string{}
+	for index := 40; index < 80; index++ {
+		links[fmt.Sprintf("p%02d", index)] = []string{"p00"}
+	}
+	batches := checkLearningBatches(t, pages, LearningCandidates(pages, links, 2), 16)
+	// Six calls down the material, then three around the linked page.
+	if got, want := len(batches), 9; got != want {
+		t.Fatalf("%d calls, want %d: %v", got, want, batchSlugs(batches))
+	}
+	asked := map[string]int{}
+	for _, batch := range batches {
+		for _, candidate := range batch.Candidates {
+			asked[learningPairKey(candidate.A, candidate.B)]++
+		}
+	}
+	for index := 40; index < 80; index++ {
+		link := learningPairKey("p00", fmt.Sprintf("p%02d", index))
+		if asked[link] != 1 {
+			t.Errorf("the link %s is a candidate of %d calls, want 1", link, asked[link])
+		}
+	}
+}
+
+// A call is named by what it is shown: the same pages, saying the same things
+// and asked about the same pairs, are the same call whenever it is made; a
+// page rewritten, annotated again, or a pair no longer asked is another.
+func TestLearningBatchKeyNamesWhatACallIsShown(t *testing.T) {
+	page := func(slug string, version int, ideas ...string) *LearningPage {
+		shown := &LearningPage{Slug: slug, Version: version, Teachable: true}
+		for _, name := range ideas {
+			shown.Ideas = append(shown.Ideas, LearningIdea{ID: "k1", Name: name})
+		}
+		return shown
+	}
+	pairs := []LearningCandidate{{A: "a", B: "b", Hints: []string{"order"}}}
+	key := LearningBatchKey(LearningBatch{Pages: []*LearningPage{page("a", 1, "one"), page("b", 1)}, Candidates: pairs})
+	same := LearningBatchKey(LearningBatch{
+		Pages:      []*LearningPage{page("a", 1, "one"), page("b", 1)},
+		Candidates: []LearningCandidate{{A: "a", B: "b", Hints: []string{"order"}}},
+	})
+	if key == "" || same != key {
+		t.Errorf("the call shown the same is named %q and %q", key, same)
+	}
+	for name, other := range map[string]LearningBatch{
+		"a page rewritten": {Pages: []*LearningPage{page("a", 2, "one"), page("b", 1)}, Candidates: pairs},
+		"a page annotated again": {
+			Pages:      []*LearningPage{page("a", 1, "another"), page("b", 1)},
+			Candidates: pairs,
+		},
+		"another pair asked": {Pages: []*LearningPage{page("a", 1, "one"), page("b", 1)}, Candidates: nil},
+	} {
+		if LearningBatchKey(other) == key {
+			t.Errorf("%s is named as the call it changed", name)
+		}
+	}
+}
+
 // Pages a candidate connects are read together however many there are: a chain
 // of seven is one call, with none of its pages cut off from the one it needs.
 func TestLearningBatchesKeepAChainInOneCall(t *testing.T) {

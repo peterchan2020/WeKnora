@@ -110,7 +110,16 @@ type wikiEnqueueFailurePendingRepo struct {
 	seedErr       error
 	seedCalls     int
 	seededOp      *types.TaskPendingOp
+	notes         []*types.TaskPendingOp
 	knowledgeRepo *wikiEnqueueFailureKnowledgeRepo
+}
+
+// Enqueue takes the note post-process puts beside the wiki op: that a document
+// is on its way into the base's wiki, so that its learning graph is built once
+// the wiki settles.
+func (r *wikiEnqueueFailurePendingRepo) Enqueue(_ context.Context, op *types.TaskPendingOp) error {
+	r.notes = append(r.notes, op)
+	return nil
 }
 
 func (r *wikiEnqueueFailurePendingRepo) SeedKnowledgeFinalizingWithPendingOp(

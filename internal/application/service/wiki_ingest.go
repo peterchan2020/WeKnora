@@ -601,6 +601,9 @@ func EnqueueWikiIngest(
 		logger.Infof(ctx, "wiki ingest: skip enqueue for deleted KB %s", kbID)
 		return false, nil
 	}
+	// A document is on its way into the wiki: the base's learning graph is a
+	// snapshot of its files, and is built again once the wiki settles after it.
+	markLearningGraphDue(ctx, pendingRepo, tenantID, kbID)
 	if err := enqueueWikiIngestTrigger(ctx, task, tenantID, kbID); err != nil {
 		return true, err
 	}

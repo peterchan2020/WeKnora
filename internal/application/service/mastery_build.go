@@ -8,7 +8,6 @@ import (
 	"context"
 	"encoding/json"
 	"strings"
-	"time"
 
 	"github.com/Tencent/WeKnora/internal/logger"
 	"github.com/Tencent/WeKnora/internal/mastery"
@@ -31,10 +30,6 @@ const (
 	// goal, and are not an answer to it.
 	masteryOutlinePassages  = 16
 	masteryOutlineThreshold = 0.2
-	// masteryLearningWait is how long a design waits for a knowledge base's
-	// learning graph to be brought up to date before the route is designed
-	// from the skeleton instead: bounded by the design's own timeout.
-	masteryLearningWait = 100 * time.Second
 	// masteryLearningCandidates is how many pages the wiki's search is asked
 	// for on a goal.
 	masteryLearningCandidates = 20

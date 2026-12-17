@@ -869,10 +869,11 @@ func learningPairKey(a, b string) string {
 // the candidates that connect them and taken in the order of the material, and
 // a call reads on from the one before with the pages a candidate of it still
 // reaches back to: every candidate pair is shown together in at least one call.
-// A pair too far apart in the material for one call to hold is shown in a call
-// of its own, grown around it from the pages either is a candidate with. Pages
-// connected to nothing are shown together, last. A call is asked only about the
-// candidates between its own pages.
+// Pairs too far apart in the material for one call to hold beside the pages
+// between are shown together in as few calls as hold them, around the pages
+// that have the most of them, each grown from the pages it shows are candidates
+// with. Pages connected to nothing are shown together, last. A call is asked
+// only about the candidates between its own pages.
 func LearningBatches(pages []*LearningPage, candidates []LearningCandidate, size int) []LearningBatch {
 	teachable := map[string]*LearningPage{}
 	slugs := []string{}
@@ -985,34 +986,121 @@ func LearningBatches(pages []*LearningPage, candidates []LearningCandidate, size
 		}
 	}
 
-	// A pair no call could hold — too far apart in the material — is shown in a
-	// call of its own, grown around it from the pages either is a candidate
-	// with, in the material's order.
+	// What no call could hold so far is shown together, as far as one call
+	// holds it. A link may put two pages together that stand far apart in the
+	// material — too far for a call to hold them beside the pages between — and
+	// a wiki with many such links has thousands of these pairs: a call per pair
+	// would be thousands of calls. So a call is made around the page that has
+	// the most of them left, with the pages they join it to; while there is
+	// room, the page with the most of them left to a page of the call; and,
+	// while there is room still, it is grown from the pages any of them is a
+	// candidate with, in the material's order.
+	// far is every such pair; remaining, the ones no call has held yet.
+	far, remaining := map[string]bool{}, map[string]bool{}
+	degree := map[string]int{}
+	partners := map[string][]string{}
+	for _, candidate := range held {
+		if pair := learningPairKey(candidate.A, candidate.B); !together[pair] {
+			far[pair], remaining[pair] = true, true
+			degree[candidate.A]++
+			degree[candidate.B]++
+			partners[candidate.A] = append(partners[candidate.A], candidate.B)
+			partners[candidate.B] = append(partners[candidate.B], candidate.A)
+		}
+	}
 	room := maxInt(size, 2)
-	for _, slug := range slugs {
-		for _, beside := range neighbors[slug] {
-			if together[learningPairKey(slug, beside)] {
-				continue
+	for len(remaining) > 0 {
+		// The hub is the page with the most pairs left; of equals, the first in
+		// the material.
+		hub := ""
+		for _, slug := range slugs {
+			if degree[slug] > 0 && (hub == "" || degree[slug] > degree[hub]) {
+				hub = slug
 			}
-			grown, queue := map[string]bool{slug: true, beside: true}, []string{slug, beside}
-			for len(queue) > 0 && len(grown) < room {
-				for _, next := range neighbors[queue[0]] {
-					if len(grown) >= room {
-						break
-					}
-					if !grown[next] {
-						grown[next] = true
-						queue = append(queue, next)
-					}
+		}
+		grown, queue := map[string]bool{hub: true}, []string{hub}
+		admit := func(slug string) {
+			grown[slug] = true
+			queue = append(queue, slug)
+		}
+		// The hub's own pairs, the pages with the most pairs of their own first.
+		beside := append([]string{}, partners[hub]...)
+		sort.SliceStable(beside, func(i, j int) bool {
+			if degree[beside[i]] != degree[beside[j]] {
+				return degree[beside[i]] > degree[beside[j]]
+			}
+			return byOrder(beside[i], beside[j])
+		})
+		for _, page := range beside {
+			if len(grown) >= room {
+				break
+			}
+			if remaining[learningPairKey(hub, page)] {
+				admit(page)
+			}
+		}
+		// While there is room: the page with the most pairs left to a page of
+		// the call, of equals the first in the material.
+		for len(grown) < room {
+			counts := map[string]int{}
+			for _, candidate := range held {
+				if !remaining[learningPairKey(candidate.A, candidate.B)] {
+					continue
 				}
-				queue = queue[1:]
+				switch {
+				case grown[candidate.A] && !grown[candidate.B]:
+					counts[candidate.B]++
+				case grown[candidate.B] && !grown[candidate.A]:
+					counts[candidate.A]++
+				}
 			}
-			members := make([]string, 0, len(grown))
-			for page := range grown {
-				members = append(members, page)
+			best, bestCount := "", 0
+			for _, slug := range slugs {
+				if counts[slug] > bestCount {
+					best, bestCount = slug, counts[slug]
+				}
 			}
-			sort.SliceStable(members, func(i, j int) bool { return byOrder(members[i], members[j]) })
-			take(members)
+			if best == "" {
+				break
+			}
+			admit(best)
+		}
+		// While there is room still, grown from the pages any of them is a
+		// candidate with — not with a page that would ask again a pair an
+		// earlier call has shown.
+		reasking := func(page string) bool {
+			for other := range grown {
+				if pair := learningPairKey(page, other); far[pair] && !remaining[pair] {
+					return true
+				}
+			}
+			return false
+		}
+		for len(queue) > 0 && len(grown) < room {
+			for _, next := range neighbors[queue[0]] {
+				if len(grown) >= room {
+					break
+				}
+				if !grown[next] && !reasking(next) {
+					grown[next] = true
+					queue = append(queue, next)
+				}
+			}
+			queue = queue[1:]
+		}
+		members := make([]string, 0, len(grown))
+		for page := range grown {
+			members = append(members, page)
+		}
+		sort.SliceStable(members, func(i, j int) bool { return byOrder(members[i], members[j]) })
+		take(members)
+		for _, candidate := range held {
+			pair := learningPairKey(candidate.A, candidate.B)
+			if remaining[pair] && grown[candidate.A] && grown[candidate.B] {
+				delete(remaining, pair)
+				degree[candidate.A]--
+				degree[candidate.B]--
+			}
 		}
 	}
 
@@ -1027,4 +1115,30 @@ func LearningBatches(pages []*LearningPage, candidates []LearningCandidate, size
 		take(loose[start:minInt(start+size, len(loose))])
 	}
 	return batches
+}
+
+// LearningBatchKey names a relation call by what it is shown: its pages as
+// they stand — their versions, and the ideas their annotations teach — and the
+// pairs it is asked about. Two calls shown the same are the same call, so a
+// call stands for as long as what it was shown has not changed: a page
+// rewritten or annotated again, or a pair no longer asked, is another call.
+func LearningBatchKey(batch LearningBatch) string {
+	pages := make([]string, 0, len(batch.Pages))
+	for _, page := range batch.Pages {
+		if page == nil {
+			continue
+		}
+		ideas := make([]string, 0, len(page.Ideas))
+		for _, idea := range page.Ideas {
+			ideas = append(ideas, idea.ID+"\x00"+idea.Name)
+		}
+		pages = append(pages, page.Slug+"\x00"+strconv.Itoa(page.Version)+"\x00"+strings.Join(ideas, "\x01"))
+	}
+	pairs := make([]string, 0, len(batch.Candidates))
+	for _, candidate := range batch.Candidates {
+		pairs = append(pairs, candidate.A+"\x00"+candidate.B+"\x00"+strings.Join(candidate.Hints, "\x01"))
+	}
+	shown := strings.Join(pages, "\n") + "\n\x00\n" + strings.Join(pairs, "\n")
+	sum := sha256.Sum256([]byte(shown))
+	return hex.EncodeToString(sum[:])
 }

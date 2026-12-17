@@ -50,11 +50,12 @@ func wideLearningWiki(pages int) []learningPageFixture {
 }
 
 // countedLearningChat is the model a build asks: it counts how many calls of
-// each kind are in flight at once, and fails as many relation calls as told.
-// A call is held until as many of its kind as the build is expected to make at
-// once are in flight, or a while has passed — the last calls of a phase have no
-// more to gather — so that the peak read off it does not depend on how fast
-// the machine schedules the calls.
+// each kind are in flight at once, and fails as many relation calls as told, and
+// every relation call that shows a page it is told to be blind to. A call is
+// held until as many of its kind as the build is expected to make at once are in
+// flight, or a while has passed — the last calls of a phase have no more to
+// gather — so that the peak read off it does not depend on how fast the machine
+// schedules the calls.
 type countedLearningChat struct {
 	fakeLearningChat
 	// gatherPages and gatherRelations are how many calls of each kind the
@@ -62,10 +63,13 @@ type countedLearningChat struct {
 	gatherPages, gatherRelations int
 	// missRelations is how many relation calls are left to fail.
 	missRelations int
+	// blindTo is the slug of a page every relation call that shows it fails on.
+	blindTo string
 
 	mu            sync.Mutex
 	pages         int
 	relations     int
+	made          int
 	peakPages     int
 	peakRelations int
 }
@@ -81,8 +85,14 @@ func (f *countedLearningChat) Chat(_ context.Context, messages []chat.Message, _
 	f.mu.Lock()
 	*inFlight++
 	*peak = max(*peak, *inFlight)
-	if !ofPage && f.missRelations > 0 {
-		f.missRelations--
+	if !ofPage {
+		f.made++
+	}
+	blind := !ofPage && f.blindTo != "" && strings.Contains(prompt, f.blindTo)
+	if !ofPage && (f.missRelations > 0 || blind) {
+		if !blind {
+			f.missRelations--
+		}
 		*inFlight--
 		f.mu.Unlock()
 		return nil, errors.New("the provider is busy")
@@ -107,13 +117,20 @@ func (f *countedLearningChat) Chat(_ context.Context, messages []chat.Message, _
 	return &types.ChatResponse{Content: learningRelationsJSON(prompt)}, nil
 }
 
+// relationCalls is how many relation calls were made, failed ones included.
+func (f *countedLearningChat) relationCalls() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.made
+}
+
 // newFollowingLearningService is a graph service that knows the base it builds
 // for and the model that base's wiki is kept with.
 func newFollowingLearningService(repo *fakeLearningRepo, model chat.Chat, base interfaces.KnowledgeBaseService,
 	enqueuer *fakeLearningEnqueuer,
 ) *wikiLearningGraphService {
 	service := NewWikiLearningGraphService(repo, fakeLearningPages{}, base, fakeLearningKnowledge{},
-		fakeLearningModels{chat: model}, enqueuer, nil).(*wikiLearningGraphService)
+		fakeLearningModels{chat: model}, enqueuer, nil, nil).(*wikiLearningGraphService)
 	ids := 0
 	service.newID = func() string {
 		ids++
@@ -152,40 +169,44 @@ func TestWikiLearningGraphStaysWhenItIsCurrent(t *testing.T) {
 }
 
 // A base switches its learning graph off in its wiki configuration: no route is
-// cut from it, none is built of its pages by any road, and an explicit rebuild
-// is refused. A configuration saved before the switch existed keeps its graph.
+// cut from it, none is built of its pages by any road, and a build asked for
+// before the switch was turned off builds nothing. A configuration saved before
+// the switch existed keeps its graph.
 func TestWikiLearningGraphSwitchedOff(t *testing.T) {
 	off := false
 	repo := newFakeLearningRepo(learningWiki())
 	model := &fakeLearningChat{}
 	enqueuer := &fakeLearningEnqueuer{}
+	pending := &fakeLearningPending{}
 	ctx := context.Background()
 	before := newFollowingLearningService(repo, model, fakeLearningKB{}, enqueuer)
 	after := newFollowingLearningService(repo, model, fakeLearningKB{config: &types.WikiConfig{LearningGraph: &off}},
 		enqueuer)
+	after.pending = pending
 	require.NoError(t, before.Handle(ctx, scheduledLearningBuild(t, 7, "kb-1")))
 	asked := model.askedAbout("")
 
 	if graph, current, err := after.Graph(ctx, "kb-1"); err != nil || graph != nil || current {
 		t.Errorf("Graph of a base with the graph off: %v %v %v", graph, current, err)
 	}
-	if graph, err := after.Ensure(ctx, "kb-1", model, time.Minute); !errors.Is(err, interfaces.ErrWikiLearningGraphOff) ||
-		graph != nil {
-		t.Errorf("Ensure of a base with the graph off: %v %v", graph, err)
+	if graph, standing, err := after.RouteGraph(ctx, "kb-1"); err != nil || graph != nil || standing != "" {
+		t.Errorf("RouteGraph of a base with the graph off: %v %q %v", graph, standing, err)
 	}
 	shown, err := after.Describe(ctx, "kb-1")
 	require.NoError(t, err)
 	if shown.State != "disabled" || len(shown.Pages) != 0 || len(shown.Relations) != 0 || shown.BuiltAt != nil {
 		t.Errorf("a base with the graph off reads as built: %+v", shown)
 	}
-	if err := after.Rebuild(ctx, "kb-1"); !errors.Is(err, interfaces.ErrWikiLearningGraphOff) {
-		t.Errorf("Rebuild of a base with the graph off: %v", err)
-	}
+	markLearningGraphDue(ctx, pending, 7, "kb-1")
 	after.FollowFinalize(ctx, scheduledLearningBuild(t, 7, "kb-1").Payload())
-	// A build asked for before the switch was turned off builds nothing.
+	// A build asked for before the switch was turned off builds nothing, and
+	// the note that said the graph was due is not left standing.
 	require.NoError(t, after.Handle(ctx, scheduledLearningBuild(t, 7, "kb-1")))
 	if len(enqueuer.tasks) != 0 {
 		t.Errorf("%d builds scheduled for a base with the graph off", len(enqueuer.tasks))
+	}
+	if notes := pending.notes("kb-1"); notes != 0 {
+		t.Errorf("%d notes stand that the graph of a base with the graph off is due", notes)
 	}
 	if askedAgain := model.askedAbout(""); askedAgain != asked {
 		t.Errorf("a base with the graph off was asked %d questions", askedAgain-asked)
@@ -228,34 +249,74 @@ func TestWikiLearningGraphFollowsTheWikiFanOut(t *testing.T) {
 	}
 }
 
-// A build in which a call failed is not a graph built from the pages as they
-// stand: what that call was to read was left as it was, so the graph reads as
-// stale and the next build asks again.
+// A relation call that fails is asked again at once, in the same task, and
+// nothing else is: the graph is built whole, with every call answered.
 func TestWikiLearningGraphAsksAgainWhatACallMissed(t *testing.T) {
 	repo := newFakeLearningRepo(wideLearningWiki(40))
 	model := &countedLearningChat{missRelations: 1}
 	service := newFollowingLearningService(repo, model, fakeLearningKB{}, &fakeLearningEnqueuer{})
 	ctx := context.Background()
 	require.NoError(t, service.Handle(ctx, scheduledLearningBuild(t, 7, "kb-1")))
-	require.NotNil(t, repo.row, "a build with one call missed still says what it built")
+	require.Equal(t, types.WikiLearningGraphReady, repo.row.Status)
+	if _, current, err := service.Graph(ctx, "kb-1"); err != nil || !current {
+		t.Errorf("a graph whose one failed call was asked again reads as stale: %v %v", current, err)
+	}
+	shown, err := service.Describe(ctx, "kb-1")
+	require.NoError(t, err)
+	if shown.State != "ready" || shown.Stats == nil || shown.Stats.Missed != 0 {
+		t.Errorf("the graph a call of which failed once: state %q stats %+v", shown.State, shown.Stats)
+	}
+	kept, answered := repo.keptCalls()
+	if kept != 3 || answered != kept || model.relationCalls() != kept+1 {
+		t.Errorf("%d relation calls made, %d kept and %d answered: want the plan's 3 kept and answered, and the "+
+			"one that failed made again", model.relationCalls(), kept, answered)
+	}
+}
+
+// A relation call that fails again is missed, and only that: the graph is built
+// from what the other calls answered, and reads as stale — the next build asks
+// for the call that was missed, and for nothing else, and the graph is current
+// once it answers. A model that answers nothing is a build that did not take.
+func TestWikiLearningGraphMissesOnlyWhatACallFailedToRead(t *testing.T) {
+	repo := newFakeLearningRepo(wideLearningWiki(40))
+	model := &countedLearningChat{blindTo: "concept/page-000"}
+	service := newFollowingLearningService(repo, model, fakeLearningKB{}, &fakeLearningEnqueuer{})
+	ctx := context.Background()
+	require.NoError(t, service.Handle(ctx, scheduledLearningBuild(t, 7, "kb-1")))
 	require.Equal(t, types.WikiLearningGraphReady, repo.row.Status)
 	if _, current, err := service.Graph(ctx, "kb-1"); err != nil || current {
-		t.Errorf("a graph a call of which failed reads as current: %v %v", current, err)
+		t.Errorf("a graph a call of which failed again reads as current: %v %v", current, err)
 	}
 	shown, err := service.Describe(ctx, "kb-1")
 	require.NoError(t, err)
 	if shown.State != "stale" || shown.Stats == nil || shown.Stats.Missed != 1 {
-		t.Errorf("the graph a call of which failed: state %q stats %+v", shown.State, shown.Stats)
+		t.Errorf("the graph a call of which failed again: state %q stats %+v", shown.State, shown.Stats)
+	}
+	// The call was made twice — asked again in the same task — and nothing is
+	// kept of it.
+	kept, answered := repo.keptCalls()
+	if kept != 2 || answered != kept || model.relationCalls() != 4 {
+		t.Errorf("%d relation calls made, %d kept and %d answered: want 4 made, 2 kept and both answered",
+			model.relationCalls(), kept, answered)
 	}
 
-	relations := len(repo.relations)
+	// The build that follows asks for the one call that was missed.
+	model.blindTo = ""
 	require.NoError(t, service.Handle(ctx, scheduledLearningBuild(t, 7, "kb-1")))
+	if model.relationCalls() != 5 {
+		t.Errorf("the build after one was missed made %d relation calls in all, want 5", model.relationCalls())
+	}
 	if _, current, err := service.Graph(ctx, "kb-1"); err != nil || !current {
-		t.Errorf("the graph built again with every call answered reads as stale: %v %v", current, err)
+		t.Errorf("the graph built again with the missed call answered reads as stale: %v %v", current, err)
 	}
-	if len(repo.relations) <= relations {
-		t.Errorf("the call that failed was not made again: %d relations, then %d", relations, len(repo.relations))
-	}
+
+	// A model that answers none of them: the build did not take.
+	downRepo := newFakeLearningRepo(wideLearningWiki(40))
+	down := newFollowingLearningService(downRepo, &countedLearningChat{blindTo: "concept/page-"},
+		fakeLearningKB{}, &fakeLearningEnqueuer{})
+	err = down.Handle(ctx, scheduledLearningBuild(t, 7, "kb-1"))
+	require.ErrorIs(t, err, errWikiLearningGraphUnanswered)
+	require.Equal(t, types.WikiLearningGraphFailed, downRepo.row.Status)
 }
 
 // A build that finds another running for the same base does not go away as if
@@ -287,3 +348,4 @@ func TestWikiLearningGraphLeavesABuildWaitingForOneInFlight(t *testing.T) {
 	require.NoError(t, json.Unmarshal(enqueuer.tasks[0].Payload(), &left))
 	require.Equal(t, WikiLearningGraphPayload{TenantID: 7, KnowledgeBaseID: "kb-1"}, left)
 }
+

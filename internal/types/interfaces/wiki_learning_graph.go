@@ -3,12 +3,10 @@ package interfaces
 import (
 	"context"
 	"errors"
-	"time"
 
 	"github.com/hibiken/asynq"
 
 	"github.com/Tencent/WeKnora/internal/mastery"
-	"github.com/Tencent/WeKnora/internal/models/chat"
 	"github.com/Tencent/WeKnora/internal/types"
 )
 
@@ -16,23 +14,9 @@ import (
 // already running: another is refused rather than let two label the same pages.
 var ErrWikiLearningGraphBusy = errors.New("a learning graph is already being built for this knowledge base")
 
-// ErrWikiLearningGraphPending is a graph not up to date with the pages when
-// the caller stopped waiting for it. The build goes on in the background; what
-// was built before, if anything, is the graph returned beside the error.
-var ErrWikiLearningGraphPending = errors.New("the learning graph is not up to date with the pages")
-
-// ErrWikiLearningGraphEmpty is a knowledge base whose wiki holds no page
-// something could be learned from.
-var ErrWikiLearningGraphEmpty = errors.New("the wiki holds no page to learn")
-
-// ErrWikiLearningGraphOff is a knowledge base whose learning graph is switched
-// off in its Wiki configuration: nothing is built of its pages, and no route
-// is cut from one.
-var ErrWikiLearningGraphOff = errors.New("the learning graph is off for this knowledge base")
-
 // WikiLearningGraphRepository stores a knowledge base's learning graph: the
-// pages it is built from, the relations labelled between them, and what the
-// graph was last built as.
+// pages it is built from, the relations labelled between them, what the graph
+// was last built as, and the relation calls of a build as they are answered.
 type WikiLearningGraphRepository interface {
 	// ListLearningPages reads the live pages of a knowledge base a learning
 	// graph is built from, each with what a build reads of it.
@@ -55,6 +39,14 @@ type WikiLearningGraphRepository interface {
 	// SaveGraph stores what a knowledge base's learning graph was built as, in
 	// place of what the row said.
 	SaveGraph(ctx context.Context, graph *types.WikiLearningGraph) error
+	// ListLearningBatches reads the relation calls kept for a knowledge base:
+	// those answered and those a build was cut short before.
+	ListLearningBatches(ctx context.Context, kbID string) ([]*types.WikiLearningBatch, error)
+	// SaveLearningBatch stores a relation call in place of what its row said.
+	SaveLearningBatch(ctx context.Context, batch *types.WikiLearningBatch) error
+	// DeleteLearningBatches removes the relation calls named by key; none
+	// named removes none.
+	DeleteLearningBatches(ctx context.Context, kbID string, keys []string) error
 	// DeleteByKnowledgeBaseID removes a knowledge base's graph with the base.
 	DeleteByKnowledgeBaseID(ctx context.Context, tenantID uint64, kbID string) error
 }
@@ -64,40 +56,40 @@ type WikiLearningGraphRepository interface {
 // between them that say which has to be learned first. A knowledge base
 // switches its graph off in WikiConfig.LearningGraph; nothing below is built
 // for one that has.
+//
+// A graph is built when the base's files change — a document added to it, or
+// one parsed again — once the wiki has settled after that, and by no other
+// road: a route designed meanwhile is cut from the graph as it stands.
 type WikiLearningGraphService interface {
-	// Describe is the graph as its API reads it: the state it is in, and its
-	// pages and relations once it has them. The state reads "disabled" for a
-	// base that switched the graph off.
+	// Describe is the graph as its API reads it: the state it is in, how far a
+	// running build has got, and its pages and relations once it has them. The
+	// state reads "disabled" for a base that switched the graph off.
 	Describe(ctx context.Context, kbID string) (*types.WikiLearningGraphResponse, error)
-	// Graph is the learning graph a route is cut from. current is false when
-	// the graph was built from pages that have changed since. Nil, and no
-	// error, for a base whose wiki holds no page to learn from, or that
-	// switched the graph off.
+	// Status is how the graph stands, as Describe reads its state, its row and
+	// its stats — and none of its pages or relations: what a page that watches
+	// a build reads again and again.
+	Status(ctx context.Context, kbID string) (*types.WikiLearningGraphStatus, error)
+	// Graph is the learning graph as it stands. current is false when it was
+	// built from pages that have changed since. Nil, and no error, for a base
+	// whose wiki holds no page to learn from, or that switched the graph off.
 	Graph(ctx context.Context, kbID string) (graph *mastery.LearningGraph, current bool, err error)
-	// Ensure brings the graph up to date with the pages for a route about to
-	// be cut from it, and returns the graph to cut the route from. A graph
-	// built before is returned as it was built — a route is not held up by
-	// pages changed since — with ErrWikiLearningGraphPending, and is brought
-	// up to date in the background. A graph never built is built here and now
-	// while wait allows; once it does not, the build goes on in the background
-	// and the graph is nil with the same error. model is the chat model the
-	// build asks of. A graph that is current is returned without a call;
-	// ErrWikiLearningGraphOff says the base switched the graph off.
-	Ensure(ctx context.Context, kbID string, model chat.Chat, wait time.Duration) (*mastery.LearningGraph, error)
-	// Rebuild schedules a build of the graph in the background, and refuses
-	// with ErrWikiLearningGraphOff when the base switched the graph off.
-	Rebuild(ctx context.Context, kbID string) error
+	// RouteGraph is the graph a route is cut from, and how it stands: "" when
+	// it is current; types.MasteryLearningGraphStale when the pages changed
+	// since it was built; types.MasteryLearningGraphPending while the first
+	// build of the graph is running. Nil, and no error, where Graph is.
+	RouteGraph(ctx context.Context, kbID string) (graph *mastery.LearningGraph, standing string, err error)
 	// Candidates is the pages of the graph a goal may be met by, best first:
 	// what the wiki's own search finds on the goal, among the pages that can
 	// be learned.
 	Candidates(ctx context.Context, kbID, goal string, graph *mastery.LearningGraph,
 		limit int) ([]string, error)
-	// Handle is the task a scheduled build runs on. A build asked of a base
-	// that switched the graph off since builds nothing.
+	// Handle is the task a build runs on. A build too large for one task hands
+	// the rest to the task that follows it; a build asked of a base that
+	// switched the graph off since builds nothing.
 	Handle(ctx context.Context, t *asynq.Task) error
 	// FollowFinalize schedules a build for the wiki a finalize pass just
-	// brought to order, read off the pass's payload: a wiki that stopped
-	// changing is a graph to bring up to date, and one whose graph is already
-	// current is asked nothing.
+	// brought to order, read off the pass's payload — when a document was
+	// added to the base or parsed again since its graph was last built. A wiki
+	// that changed in no such way is asked nothing.
 	FollowFinalize(ctx context.Context, payload []byte)
 }

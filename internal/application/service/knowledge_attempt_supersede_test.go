@@ -331,4 +331,10 @@ func TestKnowledgePostProcessRunsCurrentAttempt(t *testing.T) {
 	var op WikiPendingOp
 	require.NoError(t, json.Unmarshal(pendingRepo.seededOp.Payload, &op))
 	assert.Equal(t, 1, op.Attempt, "the wiki op records the attempt that owns its slot")
+	// The document is on its way into the base's wiki, so a note says its
+	// learning graph is due once the wiki settles.
+	require.Len(t, pendingRepo.notes, 1, "the note that the base's learning graph is due")
+	assert.Equal(t, types.TypeWikiLearningGraph, pendingRepo.notes[0].TaskType)
+	assert.Equal(t, "kb-wiki", pendingRepo.notes[0].ScopeID)
+	assert.Equal(t, uint64(7), pendingRepo.notes[0].TenantID)
 }

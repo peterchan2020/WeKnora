@@ -387,3 +387,44 @@ export function listWikiDocuments(kbId: string, params: { status: string; page: 
 export function retryWikiDocuments(kbId: string, knowledgeIds: string[]) {
   return post<{ requeued: number }>(`/api/v1/knowledgebase/${kbId}/wiki/retry`, { knowledge_ids: knowledgeIds });
 }
+
+// How far a build that is running has got: which phase it is in, and how many
+// of that phase's calls have settled.
+export interface WikiLearningGraphProgress {
+  phase: 'pages' | 'relations';
+  done: number;
+  total: number;
+  at: string;
+}
+
+export interface WikiLearningGraphStats {
+  pages: number;
+  teachable: number;
+  ideas: number;
+  relations: number;
+  requires: number;
+  cycles_broken: number;
+  calls: number;
+  annotated: number;
+  missed?: number;
+  progress?: WikiLearningGraphProgress;
+}
+
+// How the learning graph a mastery route is cut from stands: the state it is
+// in, how far a running build has got, and — once built — what it read and
+// wrote. It carries none of the graph's pages, so a page that watches a build
+// reads it again and again. The graph is built when a document is added to the
+// knowledge base or parsed again.
+export interface WikiLearningGraphStatus {
+  knowledge_base_id: string;
+  state: 'none' | 'building' | 'ready' | 'stale' | 'failed' | 'disabled';
+  fingerprint?: string;
+  error?: string;
+  built_at?: string;
+  updated_at?: string;
+  stats?: WikiLearningGraphStats;
+}
+
+export function getWikiLearningGraphStatus(kbId: string) {
+  return get<WikiLearningGraphStatus>(`/api/v1/knowledgebase/${kbId}/wiki/learning-graph/status`);
+}

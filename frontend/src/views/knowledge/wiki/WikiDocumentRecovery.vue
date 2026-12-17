@@ -11,6 +11,40 @@
         <t-icon name="info-circle" size="16px" />
         <p>{{ t('knowledgeEditor.wikiRecovery.description') }} {{ t('knowledgeEditor.wikiRecovery.accounting') }}</p>
       </div>
+      <section class="learning-graph" :aria-busy="graph?.state === 'building'">
+        <div class="learning-graph-heading">
+          <span class="learning-graph-title">{{ t('knowledgeEditor.wikiRecovery.graphTitle') }}</span>
+          <t-tag v-if="graph" :theme="graphTheme(graph.state)" variant="light" size="small">
+            {{ t(`knowledgeEditor.wikiRecovery.${GRAPH_STATE_KEYS[graph.state]}`) }}
+          </t-tag>
+        </div>
+        <p class="learning-graph-hint">{{ t('knowledgeEditor.wikiRecovery.graphHint') }}</p>
+        <t-alert v-if="graphError" theme="error" :message="graphError" />
+        <template v-if="graph">
+          <div v-if="graph.state === 'building'" class="learning-graph-progress">
+            <template v-if="graphProgress">
+              <span>{{ t(`knowledgeEditor.wikiRecovery.${GRAPH_PHASE_KEYS[graphProgress.phase]}`) }}</span>
+              <t-progress :percentage="graphPercent" size="small" />
+              <span class="learning-graph-count">{{ graphProgress.done }}/{{ graphProgress.total }}</span>
+            </template>
+            <span v-else>{{ t('knowledgeEditor.wikiRecovery.graphStarting') }}</span>
+          </div>
+          <div v-if="graph.state === 'failed' && graph.error" class="learning-graph-error">{{ graph.error }}</div>
+          <!-- A build counts the pages and relations it read only at its end:
+               while it runs, how many calls it has made is what says anything. -->
+          <div v-if="graph.stats" class="learning-graph-stats">
+            <template v-if="graph.state === 'building'">{{ t('knowledgeEditor.wikiRecovery.graphCalls', { calls: graph.stats.calls }) }}</template>
+            <template v-else>{{ t('knowledgeEditor.wikiRecovery.graphStats', { pages: graph.stats.teachable, ideas: graph.stats.ideas,
+              relations: graph.stats.relations, requires: graph.stats.requires, calls: graph.stats.calls }) }}</template>
+          </div>
+          <div v-if="graph.stats?.missed" class="learning-graph-missed">
+            {{ t('knowledgeEditor.wikiRecovery.graphMissed', { count: graph.stats.missed }) }}
+          </div>
+          <div v-if="graph.built_at" class="learning-graph-built">
+            {{ t('knowledgeEditor.wikiRecovery.graphBuiltAt', { time: new Date(graph.built_at).toLocaleString(locale) }) }}
+          </div>
+        </template>
+      </section>
       <div class="recovery-controls">
         <div class="recovery-filters">
           <t-select v-model="status" class="recovery-filter" :options="filters" @change="changeFilter" />
@@ -93,10 +127,10 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { MessagePlugin } from 'tdesign-vue-next'
-import { listWikiDocuments, retryWikiDocuments, listWikiPages, type WikiDocument, type WikiPage } from '@/api/wiki'
+import { listWikiDocuments, retryWikiDocuments, listWikiPages, getWikiLearningGraphStatus, type WikiDocument, type WikiPage, type WikiLearningGraphStatus } from '@/api/wiki'
 
 const props = defineProps<{ knowledgeBaseId: string; canEdit?: boolean }>()
 const emit = defineEmits<{
@@ -163,7 +197,7 @@ async function load() {
     if (request === generation) loading.value = false
   }
 }
-function open() { visible.value = true; void load() }
+function open() { visible.value = true; void load(); void loadGraph() }
 function changeFilter() { page.value = 1; void load() }
 function select(id: string, checked: boolean) {
   selected.value = checked ? [...selected.value, id] : selected.value.filter(value => value !== id)
@@ -210,12 +244,70 @@ function showPages(id: string) {
   sourceId.value = id; pagesPage.value = 1; relatedPages.value = []; pagesVisible.value = true; void loadPages()
 }
 function openPage(slug: string) { pagesVisible.value = false; visible.value = false; emit('open-page', slug) }
+
+// The learning graph of the knowledge base, built when a document is added to
+// it or parsed again: what state it is in, and — while a build runs — how far
+// that build has got.
+const GRAPH_STATE_KEYS: Record<WikiLearningGraphStatus['state'], string> = {
+  none: 'graphNone', building: 'graphBuilding', ready: 'graphReady',
+  stale: 'graphStale', failed: 'graphFailed', disabled: 'graphDisabled',
+}
+const GRAPH_PHASE_KEYS: Record<'pages' | 'relations', string> = {
+  pages: 'graphPhasePages', relations: 'graphPhaseRelations',
+}
+const graph = ref<WikiLearningGraphStatus | null>(null)
+const graphError = ref('')
+const graphProgress = computed(() => graph.value?.stats?.progress ?? null)
+const graphPercent = computed(() => {
+  const progress = graphProgress.value
+  if (!progress || progress.total < 1) return 0
+  return Math.min(100, Math.round((progress.done / progress.total) * 100))
+})
+function graphTheme(state: WikiLearningGraphStatus['state']): 'danger' | 'warning' | 'success' | 'primary' | 'default' {
+  if (state === 'failed') return 'danger'
+  if (state === 'stale') return 'warning'
+  if (state === 'ready') return 'success'
+  if (state === 'building') return 'primary'
+  return 'default'
+}
+// How the graph stands is read again for as long as the drawer is open: every
+// few seconds while a build runs — it says how far it has got — and more
+// slowly the rest of the time, so that a build asked for meanwhile — a
+// document added, or parsed again — is seen when it starts and when it ends.
+const GRAPH_POLL_MS = 5000
+const GRAPH_IDLE_POLL_MS = 15000
+let graphTimer: ReturnType<typeof setTimeout> | undefined
+let graphGeneration = 0
+async function loadGraph() {
+  const request = ++graphGeneration
+  const kbId = props.knowledgeBaseId
+  clearTimeout(graphTimer)
+  try {
+    const result = await getWikiLearningGraphStatus(kbId)
+    if (request !== graphGeneration || kbId !== props.knowledgeBaseId) return
+    graph.value = result
+    graphError.value = ''
+  } catch (e: any) {
+    if (request === graphGeneration && kbId === props.knowledgeBaseId) {
+      graphError.value = e?.message || t('knowledgeEditor.wikiRecovery.graphLoadFailed')
+    }
+  } finally {
+    if (request === graphGeneration && visible.value) {
+      graphTimer = setTimeout(() => { void loadGraph() },
+        graph.value?.state === 'building' ? GRAPH_POLL_MS : GRAPH_IDLE_POLL_MS)
+    }
+  }
+}
+function stopReadingGraph() { graphGeneration++; clearTimeout(graphTimer) }
+watch(visible, (open) => { if (!open) stopReadingGraph() })
 watch(() => props.knowledgeBaseId, () => {
   generation++; pagesGeneration++; documents.value = []; selected.value = []; failedTotal.value = 0
   pagesVisible.value = false; page.value = 1; void load()
+  stopReadingGraph(); graph.value = null; graphError.value = ''; void loadGraph()
 })
 onMounted(load)
-defineExpose({ refresh: (finished = false) => { if (visible.value || finished) void load() } })
+onUnmounted(stopReadingGraph)
+defineExpose({ refresh: (finished = false) => { if (visible.value || finished) { void load(); void loadGraph() } } })
 </script>
 
 <style scoped>
@@ -248,6 +340,20 @@ defineExpose({ refresh: (finished = false) => { if (visible.value || finished) v
 }
 .recovery-intro .t-icon { flex-shrink: 0; margin-top: 2px; }
 .recovery-intro p { margin: 0; }
+.learning-graph {
+  padding: 12px 16px;
+  border-radius: var(--td-radius-default);
+  background: var(--td-bg-color-secondarycontainer);
+}
+.learning-graph-heading { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.learning-graph-title { font-weight: 500; }
+.learning-graph-hint { margin: 4px 0 0; color: var(--td-text-color-secondary); font-size: var(--app-text-md); line-height: 20px; }
+.learning-graph-progress { display: flex; align-items: center; gap: 12px; margin-top: 8px; }
+.learning-graph-progress :deep(.t-progress) { flex: 1; min-width: 120px; }
+.learning-graph-count { flex-shrink: 0; font-variant-numeric: tabular-nums; }
+.learning-graph-stats, .learning-graph-built { margin-top: 6px; color: var(--td-text-color-secondary); font-size: var(--app-text-md); }
+.learning-graph-missed { margin-top: 6px; color: var(--td-warning-color); font-size: var(--app-text-md); }
+.learning-graph-error { margin-top: 8px; color: var(--td-error-color); font-size: var(--app-text-md); overflow-wrap: anywhere; }
 .recovery-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 12px 16px; }
 .recovery-filters { display: flex; align-items: center; gap: 8px; }
 .recovery-filter { width: 180px; }

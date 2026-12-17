@@ -5,18 +5,18 @@
 -- instead of asking everything again. The key is what a call was shown, so a
 -- call stands for as long as the pages it was shown have not changed.
 --
--- SQLite twin: sqlite/000064_wiki_learning_batches.
+-- PostgreSQL twin: versioned/000151_wiki_learning_batches.
 
 CREATE TABLE IF NOT EXISTS wiki_learning_batches (
     knowledge_base_id VARCHAR(36) NOT NULL,
     batch_key VARCHAR(64) NOT NULL,
-    tenant_id BIGINT NOT NULL,
-    pages JSONB NOT NULL DEFAULT '[]',
-    candidates JSONB NOT NULL DEFAULT '[]',
-    relations JSONB NOT NULL DEFAULT '[]',
+    tenant_id INTEGER NOT NULL,
+    pages TEXT NOT NULL DEFAULT '[]',
+    candidates TEXT NOT NULL DEFAULT '[]',
+    relations TEXT NOT NULL DEFAULT '[]',
     answered BOOLEAN NOT NULL DEFAULT FALSE,
     calls INTEGER NOT NULL DEFAULT 0,
-    updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
     PRIMARY KEY (knowledge_base_id, batch_key)
 );
 

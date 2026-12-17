@@ -1,11 +1,7 @@
--- Mastery paths. A path is one learner's route through a knowledge base:
--- the route and the learner's progress on it as one aggregate document, the
--- chat sessions bound to it, and the questions posed on it with their answer
--- keys. The aggregate is read and written whole under a row lock, with the
--- revision as the fallback fence, so its JSON stays text: nothing queries
--- inside it, and text round-trips the engine's numbers exactly.
---
--- SQLite twin: sqlite/000061_mastery.
+-- Mastery paths: the route and the learner's progress on it as one aggregate
+-- document, the chat sessions bound to it, and the questions posed on it with
+-- their answer keys.
+-- PostgreSQL twin: versioned/000148_mastery.
 
 CREATE TABLE IF NOT EXISTS mastery_paths (
     id VARCHAR(36) PRIMARY KEY,
@@ -23,8 +19,8 @@ CREATE TABLE IF NOT EXISTS mastery_paths (
     -- completed, by session. They belong to the path, not to one session:
     -- whichever session moves the path on cancels them.
     pending_explanations TEXT NOT NULL DEFAULT '[]',
-    created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+    created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 CREATE INDEX IF NOT EXISTS idx_mastery_paths_owner ON mastery_paths(tenant_id, user_id, status);
 
@@ -35,8 +31,8 @@ CREATE TABLE IF NOT EXISTS mastery_path_sessions (
     user_id VARCHAR(64) NOT NULL,
     path_id VARCHAR(36) NOT NULL,
     mode VARCHAR(16) NOT NULL DEFAULT 'study',
-    created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+    created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 CREATE INDEX IF NOT EXISTS idx_mastery_path_sessions_path ON mastery_path_sessions(path_id);
 
@@ -51,9 +47,9 @@ CREATE TABLE IF NOT EXISTS mastery_interactions (
     tenant_id BIGINT NOT NULL,
     status VARCHAR(16) NOT NULL,
     session_id VARCHAR(64) NOT NULL DEFAULT '',
-    created_at TIMESTAMPTZ NOT NULL,
+    created_at DATETIME NOT NULL,
     doc TEXT NOT NULL,
-    updated_at TIMESTAMPTZ NOT NULL,
+    updated_at DATETIME NOT NULL,
     PRIMARY KEY (path_id, interaction_id)
 );
 CREATE INDEX IF NOT EXISTS idx_mastery_interactions_path ON mastery_interactions(path_id, created_at);

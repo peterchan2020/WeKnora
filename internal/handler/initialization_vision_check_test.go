@@ -12,10 +12,20 @@ import (
 	"testing"
 
 	"github.com/Tencent/WeKnora/internal/models/utils/ollama"
+	"github.com/Tencent/WeKnora/internal/models/vlm"
 	"github.com/Tencent/WeKnora/internal/types"
 	"github.com/Tencent/WeKnora/internal/utils"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
+)
+
+// What a model that reads the probe picture answers, in each wire format the
+// check speaks.
+const (
+	readsOpenAI = `{"choices":[{"message":{"role":"assistant","content":"` +
+		vlm.VisionProbeText + `"},"finish_reason":"stop"}]}`
+	readsOllama = `{"message":{"role":"assistant","content":"` +
+		vlm.VisionProbeText + `"},"done":true,"done_reason":"stop"}`
 )
 
 type remoteVisionCheckUpstreamRequest struct {
@@ -108,9 +118,13 @@ func assertRemoteVisionCheckImage(t *testing.T, requests <-chan remoteVisionChec
 	if path == "/api/chat" {
 		require.Len(t, message.Images, 1)
 		imageData = message.Images[0]
+		var prompt string
+		require.NoError(t, json.Unmarshal(message.Content, &prompt))
+		require.Equal(t, vlm.VisionProbePrompt, prompt, "the model is asked to read what the picture says")
 	} else {
 		var parts []struct {
 			Type     string `json:"type"`
+			Text     string `json:"text"`
 			ImageURL struct {
 				URL string `json:"url"`
 			} `json:"image_url"`
@@ -118,6 +132,7 @@ func assertRemoteVisionCheckImage(t *testing.T, requests <-chan remoteVisionChec
 		require.NoError(t, json.Unmarshal(message.Content, &parts))
 		require.Len(t, parts, 2)
 		require.Equal(t, "text", parts[0].Type)
+		require.Equal(t, vlm.VisionProbePrompt, parts[0].Text, "the model is asked to read what the picture says")
 		require.Equal(t, "image_url", parts[1].Type)
 		encoded, found := strings.CutPrefix(parts[1].ImageURL.URL, "data:image/png;base64,")
 		require.True(t, found, "expected an inline PNG image")
@@ -139,17 +154,24 @@ func TestCheckRemoteModelVisionSendsImageAndRequiresCompleteReply(t *testing.T) 
 		response  string
 		available bool
 	}{
+		{"reads the picture", http.StatusOK, readsOpenAI, true},
 		{
-			"caption", http.StatusOK,
-			`{"choices":[{"message":{"role":"assistant","content":"Red square"},"finish_reason":"stop"}]}`, true,
+			// A model that takes no image answers a prompt about one all the
+			// same, in words of its own: the reply is there and says nothing
+			// that is in the picture.
+			"replies without reading", http.StatusOK,
+			`{"choices":[{"message":{"role":"assistant","content":"A red square on a white background."},` +
+				`"finish_reason":"stop"}]}`,
+			false,
 		},
 		{
 			"blank", http.StatusOK,
 			`{"choices":[{"message":{"role":"assistant","content":"  "},"finish_reason":"stop"}]}`, false,
 		},
 		{
-			"truncated caption", http.StatusOK,
-			`{"choices":[{"message":{"role":"assistant","content":"A red"},"finish_reason":"length"}]}`, false,
+			"truncated reply", http.StatusOK,
+			`{"choices":[{"message":{"role":"assistant","content":"` + vlm.VisionProbeText[:2] +
+				`"},"finish_reason":"length"}]}`, false,
 		},
 		{"image rejected", http.StatusBadRequest, `{"error":{"message":"Image inputs are unsupported"}}`, false},
 	} {
@@ -181,19 +203,18 @@ func TestCheckRemoteModelVisionPreservesStoredOllamaInterface(t *testing.T) {
 		available     bool
 	}{
 		{
-			"stored interface", "", "/api/chat",
-			`{"message":{"role":"assistant","content":"Red square"},"done":true,"done_reason":"stop"}`, true,
+			"stored interface", "", "/api/chat", readsOllama, true,
 		},
 		{
 			"stored interface rejects truncated reply", "", "/api/chat",
-			`{"message":{"role":"assistant","content":"A red"},"done":true,"done_reason":"length"}`, false,
+			`{"message":{"role":"assistant","content":"` + vlm.VisionProbeText[:2] +
+				`"},"done":true,"done_reason":"length"}`, false,
 		},
 		{"explicit override", "openai", "/v1/chat/completions", "", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			native, nativeRequests := newRemoteVisionCheckGateway(t, http.StatusOK, tc.ollamaReply)
-			openai, openAIRequests := newRemoteVisionCheckGateway(t, http.StatusOK,
-				`{"choices":[{"message":{"role":"assistant","content":"Red square"},"finish_reason":"stop"}]}`)
+			openai, openAIRequests := newRemoteVisionCheckGateway(t, http.StatusOK, readsOpenAI)
 			if tc.interfaceType == "" {
 				require.Error(t, utils.ValidateURLForSSRF(openai.URL))
 			} else {

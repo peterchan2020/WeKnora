@@ -8,23 +8,23 @@
 -- confirmed it. A build replaces the relations a model wrote and leaves a
 -- person's alone.
 --
--- PostgreSQL twin: versioned/000148_wiki_learning_graph.
+-- SQLite twin: sqlite/000064_wiki_learning_graph.
 
 CREATE TABLE IF NOT EXISTS wiki_page_relations (
     id VARCHAR(36) PRIMARY KEY,
-    tenant_id INTEGER NOT NULL,
+    tenant_id BIGINT NOT NULL,
     knowledge_base_id VARCHAR(36) NOT NULL,
     source_slug VARCHAR(255) NOT NULL,
     target_slug VARCHAR(255) NOT NULL,
     relation VARCHAR(32) NOT NULL,
-    weight REAL NOT NULL DEFAULT 0,
+    weight DOUBLE PRECISION NOT NULL DEFAULT 0,
     rationale TEXT NOT NULL DEFAULT '',
     origin VARCHAR(16) NOT NULL DEFAULT 'llm',
     status VARCHAR(16) NOT NULL DEFAULT 'proposed',
     source_version INTEGER NOT NULL DEFAULT 0,
     target_version INTEGER NOT NULL DEFAULT 0,
-    created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+    created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 
 CREATE UNIQUE INDEX IF NOT EXISTS idx_wiki_page_relations_edge
@@ -38,13 +38,13 @@ CREATE INDEX IF NOT EXISTS idx_wiki_page_relations_tenant
 -- rewritten or annotated since is a graph to build again.
 CREATE TABLE IF NOT EXISTS wiki_learning_graphs (
     knowledge_base_id VARCHAR(36) PRIMARY KEY,
-    tenant_id INTEGER NOT NULL,
+    tenant_id BIGINT NOT NULL,
     status VARCHAR(16) NOT NULL DEFAULT '',
     fingerprint VARCHAR(64) NOT NULL DEFAULT '',
-    stats TEXT NOT NULL DEFAULT '{}',
+    stats JSONB NOT NULL DEFAULT '{}',
     error TEXT NOT NULL DEFAULT '',
-    built_at DATETIME,
-    errored_at DATETIME,
-    created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+    built_at TIMESTAMPTZ,
+    errored_at TIMESTAMPTZ,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
 );

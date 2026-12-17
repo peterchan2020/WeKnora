@@ -63,6 +63,23 @@ type WikiLearningGraph struct {
 // TableName specifies the database table name.
 func (WikiLearningGraph) TableName() string { return "wiki_learning_graphs" }
 
+// WikiPageStamp is how the live pages of a knowledge base's wiki stand: how
+// many there are, and when one of them was last written. A build reads it when
+// it starts and again while it runs, and knows by it that the wiki changed
+// under it. What a build itself writes onto a page's metadata is no write to
+// the wiki: it leaves the page's time stamp alone.
+type WikiPageStamp struct {
+	Pages int
+	// Written is when a page was last written; the zero time for a wiki that
+	// holds no page.
+	Written time.Time
+}
+
+// Same says whether the wiki stands as it did when the stamp was taken.
+func (stamp WikiPageStamp) Same(as WikiPageStamp) bool {
+	return stamp.Pages == as.Pages && stamp.Written.Equal(as.Written)
+}
+
 // WikiLearningBatch is one relation call of a build, kept as it is answered: a
 // build cut short — by its task's deadline, or by a model that stopped
 // answering — then goes on from where it stopped instead of asking everything
@@ -160,10 +177,10 @@ type WikiLearningGraphStatus struct {
 	// State is "none", "building", "ready", "stale", "failed" or "disabled":
 	// stale is a graph built from pages that have changed since, and disabled
 	// a base that switched the graph off.
-	State       string                  `json:"state"`
-	Fingerprint string                  `json:"fingerprint,omitempty"`
-	Error       string                  `json:"error,omitempty"`
-	BuiltAt     *time.Time              `json:"built_at,omitempty"`
+	State       string     `json:"state"`
+	Fingerprint string     `json:"fingerprint,omitempty"`
+	Error       string     `json:"error,omitempty"`
+	BuiltAt     *time.Time `json:"built_at,omitempty"`
 	// UpdatedAt is when the row was last written: for a build that is running,
 	// when it last said how far it had got.
 	UpdatedAt *time.Time              `json:"updated_at,omitempty"`
@@ -175,8 +192,8 @@ type WikiLearningGraphStatus struct {
 // stands in and the relations between them.
 type WikiLearningGraphResponse struct {
 	WikiLearningGraphStatus
-	Pages     []WikiLearningPage      `json:"pages"`
-	Relations []*WikiPageRelation     `json:"relations"`
+	Pages     []WikiLearningPage  `json:"pages"`
+	Relations []*WikiPageRelation `json:"relations"`
 }
 
 // WikiLearningPage is one page of a learning graph as its API reads it.

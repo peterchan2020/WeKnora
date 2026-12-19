@@ -173,7 +173,12 @@ func (s *masteryService) OpenTurn(ctx context.Context, tenantID uint64, sessionI
 		binding = s.reviewBinding(ctx, tenantID, sessionID)
 	}
 	opening := &types.MasteryTurnOpening{}
+	// The route the turn opened on: a card answered or declined in it is that
+	// route's, and is ruled on there wherever the turn has since moved the
+	// session.
+	openedOn := ""
 	if binding != nil {
+		openedOn = binding.PathID
 		// Where the route stood before anything in this turn touched it. The
 		// rulings below are the turn's own work — the answer graded as the
 		// turn opens may be the one that masters the route — so the turn is
@@ -186,6 +191,17 @@ func (s *masteryService) OpenTurn(ctx context.Context, tenantID uint64, sessionI
 	opening.FromCard = submitted != nil || replied != nil || declined != nil
 	if submitted != nil {
 		opening.Steps, opening.Seed = s.actOnRoute(ctx, tenantID, sessionID, turnID, binding, submitted, models)
+		// A route designed from the card — one that goes on from it, covers what
+		// it left out, or is laid out again beside one being studied — is a
+		// route of its own, and the session moved to it. What the tutor is
+		// read of the route is read where the session is now: left on the route
+		// the turn opened on, it would be told of that one as the one on the
+		// card, and to teach its next objective.
+		if submitted.Action != types.MasteryPathActionStart {
+			if moved, err := s.paths.GetSessionBinding(ctx, tenantID, sessionID); err == nil && moved != nil {
+				binding = moved
+			}
+		}
 	}
 	if binding == nil {
 		if len(opening.Steps) == 0 {
@@ -193,20 +209,20 @@ func (s *masteryService) OpenTurn(ctx context.Context, tenantID uint64, sessionI
 		}
 		return opening, nil
 	}
-	pathID := binding.PathID
 	var grade map[string]any
 	stale, skipped := false, false
 	if replied != nil {
 		var ruled types.AgentSteps
-		grade, ruled = s.gradeCardAnswer(ctx, tenantID, pathID, sessionID, turnID, replied, models)
+		grade, ruled = s.gradeCardAnswer(ctx, tenantID, openedOn, sessionID, turnID, replied, models)
 		stale = grade == nil && rejectedAs(ruled, staleCard)
 		opening.Steps = append(opening.Steps, ruled...)
 	}
 	if declined != nil {
-		dropped, steps := s.dropCardQuestion(ctx, tenantID, pathID, sessionID, turnID, declined)
+		dropped, steps := s.dropCardQuestion(ctx, tenantID, openedOn, sessionID, turnID, declined)
 		skipped = dropped
 		opening.Steps = append(opening.Steps, steps...)
 	}
+	pathID := binding.PathID
 	// The tutor's snapshot comes after the rulings, so it already shows the
 	// attempt; which route it describes is not what the turn opened on.
 	opening.Snapshot, err = s.snapshot(ctx, tenantID, pathID, sessionID)
@@ -389,6 +405,8 @@ func (s *masteryService) actOnRoute(ctx context.Context, tenantID uint64, sessio
 		tool, args["restart"] = masteryDesignTool, true
 	case types.MasteryPathActionCover:
 		tool, args["must_cover"] = masteryDesignTool, action.Documents
+	case types.MasteryPathActionContinue:
+		tool, args["continue_route"] = masteryDesignTool, true
 	}
 	if action.PathID != "" {
 		args["path_id"] = action.PathID
@@ -412,6 +430,18 @@ func (s *masteryService) actOnRoute(ctx context.Context, tenantID uint64, sessio
 	}
 	if action.Action == types.MasteryPathActionCover {
 		return s.coverRoute(ctx, tenantID, sessionID, binding.PathID, callID, args, action.Documents, models)
+	}
+	if action.Action == types.MasteryPathActionContinue {
+		design, err := s.DesignPath(ctx, tenantID, binding.UserID, sessionID,
+			types.MasteryDesignRequest{Continue: true, Models: models})
+		if err != nil {
+			logger.Warnf(ctx, "[Mastery] no route could be designed on from the one of session %s path %s: %v",
+				sessionID, action.PathID, err)
+			return types.AgentSteps{rulingStep(callID, tool, args, tools.MasteryDesignFailure(err))},
+				mastery.ActionFailedSeed
+		}
+		return types.AgentSteps{rulingStep(callID, tool, args, tools.MasteryDesignResult(design))},
+			mastery.ContinueSeed
 	}
 	design, err := s.DesignPath(ctx, tenantID, binding.UserID, sessionID,
 		types.MasteryDesignRequest{Restart: true, Models: models})

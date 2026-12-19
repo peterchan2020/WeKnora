@@ -490,7 +490,9 @@ func formatToolGuidanceWithDesktop(
 			"Nothing is studied until they confirm it: on a path whose status snapshot reads " +
 			"`status: draft`, do not pose, grade or assess. Its `next.action` is awaiting_confirmation: " +
 			"what the learner writes about the route is a change (mastery_design_path with " +
-			"instructions) or their agreement (mastery_confirm_path, then carry on from its status).\n")
+			"instructions) or their agreement (mastery_confirm_path, then carry on from its status). " +
+			"To skip what it covers and go on from where it ends, the call is mastery_design_path with " +
+			"continue_route: what comes after is designed as a route of its own, and this one stands.\n")
 	}
 	if has("mastery_quiz") {
 		b.WriteString("Mastery: a successful mastery_quiz ends the turn — the question goes on the " +

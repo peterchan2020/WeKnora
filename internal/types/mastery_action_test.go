@@ -30,6 +30,10 @@ func TestMasteryPathActionNormalize(t *testing.T) {
 		Action: "cover", PathID: " path-1 ", Documents: []string{" Lecture 2 ", " "},
 	}).Normalize())
 
+	// Going on from the route names it and nothing else.
+	require.Equal(t, &MasteryPathAction{Action: MasteryPathActionContinue, PathID: "path-1"},
+		(&MasteryPathAction{Action: " continue ", PathID: " path-1 "}).Normalize())
+
 	names := make([]string, 0, 45)
 	for i := range 45 {
 		names = append(names, fmt.Sprintf("doc-%02d", i))
@@ -44,4 +48,11 @@ func TestMasteryPathActionNormalize(t *testing.T) {
 	encoded, err := json.Marshal(&MasteryPathAction{Action: MasteryPathActionCover, PathID: "path-1"})
 	require.NoError(t, err)
 	require.Equal(t, `{"action":"cover","path_id":"path-1"}`, string(encoded))
+
+	// Pressing the card's button with nothing written says what was pressed,
+	// in the learner's language and in English.
+	require.Equal(t, "我在路线卡片上点了「继续向后设计」。",
+		MasteryRouteActionQuestion(MasteryPathActionContinue, "zh-CN"))
+	require.Equal(t, `I pressed "Go on from this route" on the route's card.`,
+		MasteryRouteActionQuestion(MasteryPathActionContinue, "en-US"))
 }

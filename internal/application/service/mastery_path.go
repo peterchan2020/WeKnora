@@ -57,6 +57,10 @@ type masteryService struct {
 	// leases is where the turns of this service hold their paths; nil keeps
 	// them with every other (see mastery_lease.go).
 	leases *masteryPathLeases
+	// syllabi are the syllabuses looked up on the web for the goals of routes
+	// and the weights of the pages against them, kept per knowledge base and
+	// goal (see mastery_syllabus.go).
+	syllabi *syllabusCache
 }
 
 // NewMasteryService keeps the paths, the sessions bound to them, the model
@@ -75,6 +79,8 @@ func NewMasteryService(paths interfaces.MasteryPathRepository,
 		now:   func() float64 { return float64(time.Now().UnixNano()) / 1e9 },
 		wall:  time.Now,
 		newID: uuid.NewString,
+
+		syllabi: &syllabusCache{},
 	}
 }
 
@@ -100,17 +106,17 @@ func (s *masteryService) CreatePath(ctx context.Context, tenantID uint64, userID
 	materials := &designMaterials{Sources: []types.MasterySource{
 		{Kind: types.MasterySourceKnowledgeBase, ID: knowledgeBaseID},
 	}}
-	return s.createPath(ctx, tenantID, userID, materials, name, goal, nil, s.newID)
+	return s.createPath(ctx, tenantID, userID, materials, name, goal, nil, s.newID, routeLineage{})
 }
 
 // createPath is CreatePath with the materials the route is designed from, and
 // a route that goes in with the path, so that a draft is created with its
 // outline or not at all. newID names the path, and is asked only once there is
 // a path to name: a route has to be designed before then, under the id it will
-// be filed at.
+// be filed at. lineage is where the route stands to the routes before it.
 func (s *masteryService) createPath(ctx context.Context, tenantID uint64, userID string,
 	materials *designMaterials, name, goal string, outline *mastery.DesignedOutline,
-	newID func() string,
+	newID func() string, lineage routeLineage,
 ) (*types.MasteryPath, error) {
 	goal = strings.TrimSpace(goal)
 	if goal == "" {
@@ -132,6 +138,13 @@ func (s *masteryService) createPath(ctx context.Context, tenantID uint64, userID
 	id := newID()
 	progress := mastery.NewLearningProgress(id, s.now())
 	progress.Name = name
+	// Where the route stands to the routes before it, as its design left them:
+	// a route that goes on from another keeps what those covered, for the route
+	// that goes on from it in turn.
+	progress.ContinuedFrom, progress.CoveredBefore = lineage.continuedFrom, lineage.coveredBefore
+	// What its routes were cut for, on a route cut from a learning graph: the
+	// route designed on from this one is the next stretch of the same program.
+	progress.RoutePlan = lineage.plan
 	// What the learner wrote when they asked for the route, when the route was
 	// cut from a problem and their attempt at it: the path keeps it, as a route
 	// designed again from a card's button is cut from the same words. Their

@@ -1396,6 +1396,8 @@ export default {
         adjustPrefix: 'ルートを調整：',
         redesign: '設計し直す',
         redesignMessage: '学習ルートを設計し直して',
+        continue: 'この先を設計する',
+        continueMessage: 'このルートで学ぶ範囲は飛ばして、終わりの場所から先を設計して',
         progress: '進捗を見る',
         progressQuestion: '学習の進捗を見せて',
         current: '現在：{where}',
@@ -1413,6 +1415,8 @@ export default {
         version: '第 {version} 版',
         changed: 'この版はあなたの要望に合わせて調整しました：{request}',
         superseded: '学習ルート · 第 {version} 版（第 {by} 版に置き換え済み）',
+        continues: '「{name}」の続きから。すでに範囲に入っている {count} ページは飛ばします',
+        continued: '学習ルート「{name}」· 続きは「{next}」',
         dock: '学習ルートは確認待ちです',
         bindMention: 'ナレッジベースやファイル',
         bindAttachment: '添付ファイルを追加',
@@ -1453,6 +1457,10 @@ export default {
           failed: {
             title: '今回は操作を完了できませんでした',
             body: 'ルートは変わっていません。もう一度試すか、それでもだめなら設計し直してください。'
+          },
+          nothingToContinue: {
+            title: 'このルートの先に続く内容がありません',
+            body: '資料で学べるページは、このルートか前のルートにすべて含まれています。後に新しく設計できる内容はありません。別の学び方にしたいときは、このルートを調整できます。'
           }
         }
       }

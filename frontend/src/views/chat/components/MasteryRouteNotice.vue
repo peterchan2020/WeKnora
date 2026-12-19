@@ -47,6 +47,7 @@ const NOTICE_KEYS: Record<string, string> = {
   not_found: 'agentStream.mastery.route.notice.gone',
   no_outline: 'agentStream.mastery.route.notice.gone',
   action_failed: 'agentStream.mastery.route.notice.failed',
+  nothing_to_continue: 'agentStream.mastery.route.notice.nothingToContinue',
 }
 
 interface Offer {
@@ -59,9 +60,12 @@ interface Offer {
 const locked = computed(() => host?.busy.value === true || !host)
 const reason = computed(() => props.failure.reason)
 const key = computed(() => NOTICE_KEYS[reason.value] ?? NOTICE_KEYS.action_failed)
+// Nothing is wrong when a route has nothing after it to go on to: said as
+// information is, not as a failure.
 const tone = computed(() => (
   reason.value === 'sources_missing' || reason.value === 'sources_unreadable'
   || reason.value === 'source_not_found' || reason.value === 'stale_route'
+  || reason.value === 'nothing_to_continue'
 ) ? 'info' : 'error')
 
 // The goal the learner stated, to be put back where they write: a design
@@ -114,6 +118,12 @@ const offers = computed<Offer[]>(() => {
           run: () => { host.refill?.(goal.value) },
         } : null,
         host.refill ? { label: 'agentStream.mastery.route.rephrase', run: () => { host.refill?.(t('agentStream.mastery.route.rephrasePrefix')) } } : null,
+      ].filter((offer): offer is Offer => offer !== null)
+    case 'nothing_to_continue':
+      // The material is all on this route and the ones before it: the way on
+      // is to learn it differently, which is asked of the route in words.
+      return [
+        host.refill ? { label: 'agentStream.mastery.route.adjust', run: () => { host.refill?.(t('agentStream.mastery.route.adjustPrefix')) } } : null,
       ].filter((offer): offer is Offer => offer !== null)
     default:
       return []

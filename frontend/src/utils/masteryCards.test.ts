@@ -544,6 +544,64 @@ test('routes are collected across the conversation: numbered, replaced and start
   assert.equal(byWord.cards[0].started, true)
 })
 
+// A route designed to go on from the route before it, as the service shapes it
+// (types.MasteryContinuation): which route that was, and how many pages the
+// routes before this one already put on a route.
+const goingOn = (callId: string, from: string, fields: Record<string, unknown> = {}) => designed(callId, route({
+  id: 'path-2', name: 'Linear algebra, continued', revision: 1,
+  continuation: { from_path_id: from, from_name: 'Linear algebra', covered_pages: 6 }, ...fields,
+}), { arguments: { action: 'continue', continue_route: true, path_id: from } })
+
+test('a route says which route it goes on from, and how many pages were covered before it', () => {
+  assert.deepEqual(readMasteryRoute(goingOn('call-2', 'path-1'))?.continuation,
+    { fromPathId: 'path-1', fromName: 'Linear algebra', coveredPages: 6 })
+  // A route that goes on from none carries no word of it — nor one whose word names no route.
+  assert.equal('continuation' in (readMasteryRoute(designed('call-1')) ?? {}), false)
+  assert.equal(readMasteryRoute(designed('call-1', route({ continuation: { covered_pages: 6 } })))?.continuation, undefined)
+})
+
+test('going on from a route with nothing after it is read off the failed call, as the learner\'s request', () => {
+  assert.deepEqual(
+    readMasteryRouteFailure(failed('nothing_to_continue', { action: 'continue', continue_route: true, path_id: 'path-1' })),
+    { reason: 'nothing_to_continue', action: 'continue', pathId: 'path-1' })
+})
+
+test('a route gone on from stands: it is told what follows it, not that it was replaced', () => {
+  // Skipped once, then again: every route stands, and names the one after it.
+  const twice = collectMasteryRoutes([
+    { agentEventStream: [designed('call-1')] },
+    { agentEventStream: [goingOn('call-2', 'path-1')] },
+    { agentEventStream: [goingOn('call-3', 'path-2', { id: 'path-3', name: 'Linear algebra, farther on' })] },
+  ])
+  assert.deepEqual(twice.cards.map((card) => [card.version, card.route.pathId, card.supersededBy, card.continuedBy]), [
+    [1, 'path-1', 0, 'Linear algebra, continued'],
+    [2, 'path-2', 0, 'Linear algebra, farther on'],
+    [3, 'path-3', 0, undefined],
+  ])
+  assert.equal(twice.pending, twice.cards[2], 'the newest route awaits a word')
+
+  // The route gone on to is adjusted afterwards: it is still what follows, by its latest name,
+  // and the design before that is replaced as any other.
+  const adjusted = collectMasteryRoutes([
+    { agentEventStream: [designed('call-1')] },
+    { agentEventStream: [goingOn('call-2', 'path-1')] },
+    { agentEventStream: [goingOn('call-3', 'path-1', { name: 'Linear algebra, continued, shorter', revision: 2 })] },
+  ])
+  assert.deepEqual(adjusted.cards.map((card) => [card.supersededBy, card.continuedBy]), [
+    [0, 'Linear algebra, continued, shorter'], [3, undefined], [0, undefined],
+  ])
+
+  // The route gone on from was adjusted first: the design before that is replaced as ever.
+  const revised = collectMasteryRoutes([
+    { agentEventStream: [designed('call-1')] },
+    { agentEventStream: [designed('call-2', route({ revision: 2 }), { arguments: { instructions: 'Fewer modules' } })] },
+    { agentEventStream: [goingOn('call-3', 'path-1')] },
+  ])
+  assert.deepEqual(revised.cards.map((card) => [card.supersededBy, card.continuedBy]), [
+    [3, undefined], [0, 'Linear algebra, continued'], [0, undefined],
+  ])
+})
+
 test('one call is one design, however many times its event is met', () => {
   const event = designed('call-1')
   const routes = collectMasteryRoutes([{ agentEventStream: [event] }, { agentEventStream: [event] }])

@@ -138,6 +138,7 @@ function mount(
     start: (id: string) => { view?.calls.push(['start', id]); return true },
     redesign: (id: string) => { view?.calls.push(['redesign', id]); return true },
     cover: (id: string, documents: string[]) => { view?.calls.push(['cover', id, documents]); return true },
+    continueRoute: (id: string) => { view?.calls.push(['continueRoute', id]); return true },
     openPage: (id: string, slug: string) => { view?.calls.push(['openPage', id, slug]) },
     say: (text: string) => { view?.calls.push(['say', text]); return true },
     refill: (text: string) => { view?.calls.push(['refill', text]) },
@@ -276,6 +277,60 @@ test('a route a later design replaced folds to one line and takes no action', (t
   assert.equal(card.oldOpen, true)
 })
 
+// A route designed to go on from path-1, in the service's shape
+// (types.MasteryContinuation): the learner asked to skip what that covers.
+const goingOn = (callId: string, name = 'Linear algebra, continued') => {
+  const base = design({
+    tool_call_id: callId, arguments: { action: 'continue', continue_route: true, path_id: 'path-1' },
+  }) as { tool_data: { mastery_route: Record<string, unknown> } }
+  return {
+    ...base,
+    tool_data: {
+      ...base.tool_data,
+      mastery_route: {
+        ...base.tool_data.mastery_route, id: 'path-2', name,
+        continuation: { from_path_id: 'path-1', from_name: 'Linear algebra', covered_pages: 6 },
+      },
+    },
+  }
+}
+
+test('a route offers to go on from where it ends, waiting or being studied', (t) => {
+  const view = host()
+  const waiting = mount(t, cardOf(design()), { host: view })
+  assert.equal(waiting.goOn(), true)
+  assert.deepEqual(view.calls, [['continueRoute', 'path-1']])
+  const studied = mount(t, cardOf(design(), { after: [confirmed, activeStatus] }), { host: view })
+  assert.equal(studied.goOn(), true)
+  assert.deepEqual(view.calls.at(-1), ['continueRoute', 'path-1'])
+})
+
+test('a route that goes on from another says so: it is a route of its own, and the one before it stands', (t) => {
+  const next = goingOn('call-2')
+  const card = mount(t, cardOf(next, { before: [design()] }), { host: host(), request: 'Skip these' })
+  assert.deepEqual({ ...card.continuation }, { fromPathId: 'path-1', fromName: 'Linear algebra', coveredPages: 6 })
+  assert.equal(card.change, '', 'it is not an adjusted version of the route before it')
+  assert.equal(card.superseded, false)
+
+  // The route before it was not replaced: it folds to a line that says what follows it,
+  // and — the conversation being on the route after it — takes no action.
+  const view = host()
+  const stood = mount(t, cardOf(design(), { after: [next] }), { host: view })
+  assert.equal(stood.superseded, false)
+  assert.equal(stood.followed, true)
+  assert.equal(stood.foldedLine,
+    'agentStream.mastery.route.continued {"name":"Linear algebra","next":"Linear algebra, continued"}')
+  stood.goOn()
+  stood.start()
+  stood.redesign()
+  assert.deepEqual(view.calls, [])
+  stood.oldOpen = true
+  assert.equal(stood.oldOpen, true, 'what the route covered can still be read')
+  // A route replaced is said so, as before, whoever goes on from whatever.
+  assert.equal(mount(t, cardOf(design(), { after: [design({ tool_call_id: 'call-2' })] })).foldedLine,
+    'agentStream.mastery.route.superseded {"version":1,"by":2}')
+})
+
 test('topics left out of the route can be asked back into it, until it is started', (t) => {
   const view = host()
   const card = mount(t, cardOf(design()), { host: view })
@@ -316,6 +371,7 @@ test('while a turn runs the route waits, though the learner may still write', (t
   assert.equal(card.locked, true)
   card.start()
   card.redesign()
+  card.goOn()
   card.adjust()
   assert.deepEqual(view.calls, [['refill', 'agentStream.mastery.route.adjustPrefix']])
 })
@@ -325,6 +381,7 @@ test('a view with no way to act sends nothing', (t) => {
   assert.equal(card.locked, false, 'the view is not busy: it simply has no start button')
   assert.equal(card.start(), false)
   assert.equal(card.redesign(), false)
+  assert.equal(card.goOn(), false)
   assert.equal(card.progress(), false)
   assert.equal(card.addThemes(), false)
   assert.equal(card.cover(), false)

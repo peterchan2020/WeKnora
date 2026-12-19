@@ -458,14 +458,22 @@ func TestMasteryServiceCutsARouteFromAGraphKeptInADatabase(t *testing.T) {
 	}
 	require.NoError(t, json.Unmarshal(encoded, &wire))
 	require.Equal(t, "mastery_route", wire.Display)
-	require.JSONEq(t, `{"targets":[{"slug":"algebra-4","title":"Eigenvalues"}],`+
-		`"layers":{"algebra-0":0,"algebra-1":2,"algebra-2":1,"algebra-4":3},`+
-		`"relations":[{"source":"algebra-4","target":"algebra-1","rationale":"Eigenvalues are of a linear map"},`+
+	require.JSONEq(t, `{"targets":[`+
+		`{"slug":"algebra-0","title":"Vector spaces"},{"slug":"algebra-2","title":"Basis"},`+
+		`{"slug":"algebra-1","title":"Linear maps"},{"slug":"algebra-4","title":"Eigenvalues"}],`+
+		`"layers":{"algebra-0":0,"algebra-1":2,"algebra-2":1,"algebra-4":3,`+
+		`"calculus-0":0,"calculus-1":1,"calculus-2":2},`+
+		`"relations":[{"source":"algebra-2","target":"algebra-0","rationale":"A basis is a set of vectors in a space"},`+
 		`{"source":"algebra-1","target":"algebra-2","rationale":"A map is read through the basis it sends"},`+
-		`{"source":"algebra-2","target":"algebra-0","rationale":"A basis is a set of vectors in a space"}],`+
-		`"omitted":[]}`, string(wire.Route.Learning))
+		`{"source":"algebra-4","target":"algebra-1","rationale":"Eigenvalues are of a linear map"},`+
+		`{"source":"calculus-1","target":"calculus-0","rationale":"Continuity is defined through limits"},`+
+		`{"source":"calculus-2","target":"calculus-1","rationale":"A derivative is a limit of a continuous quotient"}],`+
+		`"omitted":[],"leads_to":"Eigenvalues","stops":[`+
+		`{"slug":"algebra-0","title":"Vector spaces"},{"slug":"algebra-2","title":"Basis"},`+
+		`{"slug":"algebra-1","title":"Linear maps"},{"slug":"algebra-4","title":"Eigenvalues"}]}`,
+		string(wire.Route.Learning))
 	require.Empty(t, wire.Route.LearningGraph, "a graph up to date with the pages is not spoken of")
-	require.Len(t, wire.Route.Modules, 4)
+	require.Len(t, wire.Route.Modules, 5)
 	require.NotContains(t, wire.Route.Modules[0], "layer", "the ground floor carries no layer")
 	require.Equal(t, []any{map[string]any{"slug": "algebra-0", "title": "Vector spaces"}},
 		wire.Route.Modules[0]["pages"], "the pages a module teaches")

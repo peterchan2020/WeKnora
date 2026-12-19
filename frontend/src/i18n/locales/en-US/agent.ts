@@ -1396,6 +1396,8 @@ export default {
         adjustPrefix: 'Adjust the route: ',
         redesign: 'Design again',
         redesignMessage: 'Design the learning route again',
+        continue: 'Go on from this route',
+        continueMessage: 'Skip what this route covers and design what comes after it',
         progress: 'View progress',
         progressQuestion: 'Show me my learning progress',
         current: 'Now: {where}',
@@ -1413,6 +1415,8 @@ export default {
         version: 'Version {version}',
         changed: 'Adjusted as you asked: {request}',
         superseded: 'Learning route · version {version}, replaced by version {by}',
+        continues: 'Goes on from "{name}", skipping the {count} pages it already covered',
+        continued: 'Learning route "{name}" · followed by "{next}"',
         dock: 'Learning route to confirm',
         bindMention: 'Knowledge base or file',
         bindAttachment: 'Upload attachment',
@@ -1453,6 +1457,10 @@ export default {
           failed: {
             title: 'That could not be done this time',
             body: 'The route is unchanged. You can try again; if it still fails, design a new one.'
+          },
+          nothingToContinue: {
+            title: 'Nothing is left to go on to',
+            body: 'Every page the material can teach is already on this route or on the routes before it, so there is nothing to design after it. To learn it another way, adjust this route.'
           }
         }
       }

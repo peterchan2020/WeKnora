@@ -154,6 +154,9 @@ type OutlineRevision struct {
 	Request string
 	// Route is the route as it stands, as JSON.
 	Route string
+	// Continue says a new route goes on from where that one ends: it stands
+	// as it is, and this one is designed from what comes after it.
+	Continue bool
 }
 
 // DesignedOutline is a route that validated.
@@ -194,6 +197,25 @@ type DesignedOutline struct {
 	// Opening is the learner's own words the route was cut from — the problem
 	// and their attempt — when they brought one; empty for any other goal.
 	Opening string
+	// Continued says the route goes on from the route the conversation was on:
+	// that route stands as it is, and its pages are left out of this one.
+	Continued bool
+	// Route is what the routes of a program were cut for, on a route cut from
+	// a learning graph — the pages the goal is met by and the one the mainline
+	// leads to — which the path keeps so that the route designed on from it is
+	// the next stretch of the same program. Nil for any other route.
+	Route *RoutePlan
+	// LeadsTo is the page the program leads to, Reaches the stops of the
+	// mainline this route holds, and LeftOut the pages the learner said they do
+	// not need, which the route shows as not required: for the tutor to say
+	// where the route is going.
+	LeadsTo string
+	Reaches []RoutePage
+	LeftOut []RoutePage
+	// Weighed is how many pages the program was weighed against the syllabus of
+	// the goal, looked up where the learner's web search is on; 0 where the
+	// route was ordered by the graph alone.
+	Weighed int
 }
 
 // openingOf is the part of the request that carries the learner's own attempt,
@@ -569,10 +591,23 @@ func outlineRevision(request OutlineRequest) string {
 	}
 	route := clampRunes(strings.TrimSpace(revision.Route), outlineRouteRunes)
 	if outlineLanguage(request.Language) == "zh" {
+		if revision.Continue {
+			return "\n\n<previous_route>\n这是学习者看过的上一版路线，它原样保留、不会被修改：\n" + route +
+				"\n</previous_route>\n<route_revision>\n学习者要求这样调整（原话）：\n" + asked +
+				"\n这条是接着上一版往后走的新路线：从它结束的地方讲起，只设计它之后的内容；" +
+				"上一版已经覆盖的文件和主题不要再讲一遍。只返回 JSON，给出这条新路线。\n</route_revision>"
+		}
 		return "\n\n<previous_route>\n这是学习者看过的上一版路线：\n" + route +
 			"\n</previous_route>\n<route_revision>\n学习者要求这样调整（原话）：\n" + asked +
 			"\n按它修改路线：要求涉及的部分照改，其余部分保持上一版的结构和内容。" +
 			"只返回 JSON，给出修改后的完整路线。\n</route_revision>"
+	}
+	if revision.Continue {
+		return "\n\n<previous_route>\nThis is the route the learner was shown; it stands as it is:\n" + route +
+			"\n</previous_route>\n<route_revision>\nThe learner asked for this change (their words):\n" + asked +
+			"\nThis is a new route that goes on from the previous one: start where it ends and design only what " +
+			"comes after it. Do not teach again the files and topics the previous route already covered. " +
+			"Return the new route as JSON only.\n</route_revision>"
 	}
 	return "\n\n<previous_route>\nThis is the route the learner was shown:\n" + route +
 		"\n</previous_route>\n<route_revision>\nThe learner asked for this change (their words):\n" + asked +

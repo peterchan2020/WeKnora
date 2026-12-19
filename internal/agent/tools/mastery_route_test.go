@@ -100,6 +100,55 @@ func TestMasteryDesignPathHandsOverTheLearnersOwnWords(t *testing.T) {
 	require.Equal(t, "Word problems about eggs", fake.request.Goal, "the tutor's summary goes as the goal")
 }
 
+// A route that goes on from the one on the card asks for it by its flag, with
+// the learner's words beside it and no goal; the result tells the tutor which
+// route it goes on from, to say where this one picks up.
+func TestMasteryDesignPathGoesOnFromTheRouteOnTheCard(t *testing.T) {
+	fake := newFakeMasteryService()
+	fake.design = &types.MasteryPathDesign{
+		MasteryPathView: &types.MasteryPathView{
+			ID: "path-2", Name: "Linear algebra (continued)", Status: types.MasteryPathDraft,
+			Modules: []types.MasteryModuleView{{ID: "path-2_m0", Name: "Determinants"}},
+		},
+		Continuation: &types.MasteryContinuation{
+			FromPathID: "path-1", FromName: "Linear algebra", CoveredPages: 6,
+		},
+	}
+	tool := NewMasteryTool(ToolMasteryDesignPath, fake, types.MasteryModels{}).(*MasteryTool)
+	require.NoError(t, tool.ValidateArguments(json.RawMessage(`{"continue_route":true,"instructions":" skip these "}`)))
+	// A word where the flag goes is the schema's to refuse.
+	require.Error(t, tool.ValidateArguments(json.RawMessage(`{"continue_route":"yes"}`)))
+
+	result, err := designCall(fake, `{"continue_route":true,"instructions":" skip these "}`)
+	require.NoError(t, err)
+	require.True(t, result.Success)
+	require.Equal(t, types.MasteryDesignRequest{
+		Instructions: "skip these", Continue: true, Materials: routeMaterials,
+	}, fake.request)
+	designed := result.Data["mastery_design"].(map[string]any)
+	require.Equal(t, map[string]any{
+		"path_id": "path-1", "path_name": "Linear algebra", "pages_left_out": 6,
+	}, designed["goes_on_from"])
+	// The tutor is told where this route picks up, and that the one before it
+	// stands: what a learner reads comes from the tutor, not the card.
+	notes := fmt.Sprint(designed["design_notes"])
+	require.Contains(t, notes, `This route goes on from where the learner's route "Linear algebra" ends`)
+	require.Contains(t, notes, "6 page(s)")
+
+	// The flag is read only as the boolean it is; a word is no flag.
+	fake = newFakeMasteryService()
+	fake.design = designedRoute
+	_, err = designCall(fake, `{"restart":true,"continue_route":"yes"}`)
+	require.NoError(t, err)
+	require.False(t, fake.request.Continue)
+	// A design that is not going on from anything carries no word of it.
+	result, err = designCall(fake, `{"restart":true}`)
+	require.NoError(t, err)
+	designed = result.Data["mastery_design"].(map[string]any)
+	require.NotContains(t, designed, "goes_on_from")
+	require.NotContains(t, fmt.Sprint(designed["design_notes"]), "goes on from")
+}
+
 // A first design is named by its goal. Only a route already on the card — one
 // the session is on — can be revised or designed again without one.
 func TestMasteryDesignPathNeedsAGoalOnNoPath(t *testing.T) {
@@ -140,6 +189,7 @@ func TestMasteryDesignPathReportsWhyItCouldNot(t *testing.T) {
 		{interfaces.ErrMasterySourceNotFound, mastery.DesignSourceNotFound, "is not found"},
 		{interfaces.ErrMasteryNoOutlineModel, mastery.DesignNoModel, "no chat model"},
 		{interfaces.ErrMasteryOutlineUnavailable, mastery.DesignUnavailable, "once more"},
+		{interfaces.ErrMasteryNothingToContinue, mastery.DesignNothingToContinue, "nothing is left to design from"},
 	}
 	for _, tc := range cases {
 		fake := newFakeMasteryService()
@@ -246,6 +296,27 @@ func TestMasteryDesignPathTellsTheTutorWhereTheRouteCameFrom(t *testing.T) {
 		require.Contains(t, result.Output, tc.said, tc.state)
 		require.NotContains(t, result.Output, "had no room in this route")
 	}
+}
+
+// A route whose pages were weighed against the syllabus of its goal — looked
+// up where the learner's web search is on — tells the tutor so, to say so when
+// it presents the route; one cut by the graph alone says nothing of a syllabus.
+func TestMasteryDesignPathTellsTheTutorTheRouteWasWeighed(t *testing.T) {
+	fake := newFakeMasteryService()
+	fake.design = &types.MasteryPathDesign{
+		MasteryPathView: designedRoute.MasteryPathView,
+		Learning: &types.MasteryLearningRoute{
+			Targets: []types.MasteryPageRef{{Slug: "algebra/eigenvalues", Title: "Eigenvalues"}},
+		},
+	}
+	result, err := designCall(fake, `{"goal":"Diagonalise a matrix"}`)
+	require.NoError(t, err)
+	require.NotContains(t, result.Output, "syllabus")
+
+	fake.design.Learning.Weighed = 7
+	result, err = designCall(fake, `{"goal":"Diagonalise a matrix"}`)
+	require.NoError(t, err)
+	require.Contains(t, result.Output, "The pages of the path were weighed against the syllabus of the goal")
 }
 
 // Confirming starts the route the session is on and hands the tutor the status

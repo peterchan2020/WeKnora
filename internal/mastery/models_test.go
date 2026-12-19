@@ -399,10 +399,14 @@ func TestReviewStrategyBindingSnapshot(t *testing.T) {
 	require.Equal(t, []float64{0, 1, 1, 2, 3, 4, 7}, sequences[KnowledgeMemory])
 	require.Equal(t, []float64{3, 7, 14}, sequences[KnowledgeDesign])
 
-	// A path without a binding schedules with the default template.
-	defaultScheduler := SchedulerForProgress(NewLearningProgress("b2", 0))
-	require.Equal(t, []float64{0, 1, 3, 7, 14, 30, 60},
-		defaultScheduler.IntervalSequences()[KnowledgeMemory])
+	// A path without a binding schedules by Ebbinghaus's curve, every type of
+	// objective alike; the historical template is what a scheduler built with
+	// no sequences of its own schedules by.
+	unbound := SchedulerForProgress(NewLearningProgress("b2", 0))
+	for _, kt := range []KnowledgeType{KnowledgeMemory, KnowledgeConcept, KnowledgeProcedure, KnowledgeDesign} {
+		require.Equal(t, EbbinghausRounds, unbound.IntervalSequences()[kt], kt)
+	}
+	require.Equal(t, []float64{0, 1, 3, 7, 14, 30, 60}, NewScheduler().IntervalSequences()[KnowledgeMemory])
 }
 
 func TestBuiltinTemplateIDsAreSorted(t *testing.T) {

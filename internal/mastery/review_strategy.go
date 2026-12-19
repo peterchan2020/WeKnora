@@ -41,8 +41,10 @@ var presetDescriptions = map[string]string{
 		"once an objective is understood.",
 }
 
-// dailyLongTermIntervals is the historical fixed template; paths without a
-// binding behave exactly like it, which is the compatibility guarantee.
+// dailyLongTermIntervals is the historical fixed template: the first preset's,
+// and what a scheduler built with no sequences of its own (NewScheduler)
+// schedules by. A path with no binding of its own is not scheduled by it but
+// by Ebbinghaus's curve (EbbinghausRounds).
 func dailyLongTermIntervals() map[KnowledgeType][]int {
 	intervals := make(map[KnowledgeType][]int, len(DefaultIntervalSequences))
 	for kt, rounds := range DefaultIntervalSequences {
@@ -113,15 +115,64 @@ func BuiltinTemplateIDs() []string {
 	return append([]string(nil), builtinTemplateIDs...)
 }
 
+// EbbinghausRounds is the curve a path with no strategy of its own is reviewed
+// by: Ebbinghaus's. An objective is first reviewed a day after it was first
+// got right, then two days after that review, then four, seven, fifteen and
+// thirty — each counted from the review before it, each passing only by a
+// review that came due and went right. One that goes wrong starts the curve
+// over at its first round, and one reviewed right at the last round is
+// reviewed no more. There is no round shorter than a day: what is learnt is
+// practised again in the tutor's own lesson, not reminded of minutes later.
+var EbbinghausRounds = []float64{1, 2, 4, 7, 15, 30}
+
+// NewEbbinghausScheduler builds the scheduler of a path with no strategy of
+// its own: the rounds are the schedule, the same for every knowledge type,
+// whatever recall target the path carries.
+func NewEbbinghausScheduler() *SpacedRepetitionScheduler {
+	rounds := make(map[KnowledgeType][]float64, len(DefaultIntervalSequences))
+	for kt := range DefaultIntervalSequences {
+		rounds[kt] = append([]float64{}, EbbinghausRounds...)
+	}
+	return &SpacedRepetitionScheduler{
+		desiredRetention: defaultDesiredRetention, intervalSequences: rounds, byRounds: true,
+	}
+}
+
 // SchedulerForProgress returns the scheduler a path schedules with: its bound
-// strategy or the default.
+// strategy, else Ebbinghaus's curve.
 func SchedulerForProgress(progress *LearningProgress) *SpacedRepetitionScheduler {
 	if progress.ReviewStrategy == nil {
-		return NewScheduler()
+		return NewEbbinghausScheduler()
 	}
 	sequences := make(map[KnowledgeType][]int, len(progress.ReviewStrategy.Intervals))
 	for kt, rounds := range progress.ReviewStrategy.Intervals {
 		sequences[kt] = rounds
 	}
 	return newScheduler(defaultDesiredRetention, sequences)
+}
+
+// schedulerFor is how the scheduler a path schedules with is found. The
+// replay of the upstream fixtures has it find upstream's own default for a
+// path that binds no strategy (see the lifecycle replay tests): they record
+// upstream's paths, and this build schedules its own by Ebbinghaus's curve
+// where upstream schedules by its stability model.
+var schedulerFor = SchedulerForProgress
+
+// NextReviewPoint is when the objective of task is due next after since, by
+// the rounds it is scheduled with: the round after the one it is on, counted
+// from where that one was scheduled — the points of its curve still to come
+// for a review the learner has not come back for. false where the task was
+// scheduled from no anchor of its own, or no round is left after since.
+func NextReviewPoint(task *ReviewTask, s *SpacedRepetitionScheduler, since float64) (float64, bool) {
+	if task == nil || task.State == nil || task.State.LastScheduledAt == nil {
+		return 0, false
+	}
+	rounds := s.rounds(task.KnowledgeType)
+	anchor := *task.State.LastScheduledAt
+	for index := s.round(task.State, task.KnowledgeType) + 1; index < len(rounds); index++ {
+		if at := anchor + rounds[index]*s.secondsPerUnit(); at > since {
+			return at, true
+		}
+	}
+	return 0, false
 }

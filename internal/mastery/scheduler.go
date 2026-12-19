@@ -98,6 +98,12 @@ type SpacedRepetitionScheduler struct {
 	// intervalSequences holds the per-round intervals each knowledge type
 	// schedules with.
 	intervalSequences map[KnowledgeType][]float64
+	// byRounds makes the rounds the whole schedule: every review is set one
+	// round on, by the intervals as written — where the stability estimate
+	// would otherwise say how long to wait, and a target would scale it. A
+	// path with no strategy of its own is scheduled this way, by Ebbinghaus's
+	// curve (NewEbbinghausScheduler).
+	byRounds bool
 }
 
 // SchedulerOptions customizes a scheduler beyond the defaults.
@@ -226,6 +232,9 @@ func (s *SpacedRepetitionScheduler) scheduledIntervalDays(
 	state *RepetitionState, kt KnowledgeType,
 ) float64 {
 	rounds := s.rounds(kt)
+	if s.byRounds {
+		return rounds[s.round(state, kt)]
+	}
 	if state.ReviewCount == 0 && rounds[0] == 0 {
 		return 0.0
 	}
@@ -301,7 +310,7 @@ func (s *SpacedRepetitionScheduler) GetInitialState(
 	firstInterval := intervals[0]
 	stability := stabilityFromInterval(firstInterval, defaultDesiredRetention)
 	initialInterval := firstInterval
-	if firstInterval != 0 {
+	if firstInterval != 0 && !s.byRounds {
 		initialInterval = intervalFromStability(stability, desired)
 	}
 	return &RepetitionState{
@@ -344,6 +353,9 @@ func (s *SpacedRepetitionScheduler) ScheduleReview(
 	state *RepetitionState, kt KnowledgeType, evidence *LearningEvidence, now float64,
 ) *RepetitionState {
 	s.Hydrate(state, kt)
+	// Read before the review moves them: whether the objective was reviewed
+	// before, and whether this review came due.
+	hadReview, fellDue := state.LastReviewAt != nil, state.NextReviewAt <= now
 	// A delayed cross-surface write keeps its source timestamp for audit, but
 	// cannot move the learner's last review backwards in time.
 	moment := now
@@ -436,10 +448,51 @@ func (s *SpacedRepetitionScheduler) ScheduleReview(
 	state.LastReviewAt = &moment
 	state.LastScheduledAt = &moment
 	state.ScheduledAfterFailure = quality < failQuality
-	intervalDays := s.scheduledIntervalDays(state, kt)
+	var intervalDays float64
+	if s.byRounds {
+		state.IntervalIndex = s.roundAfter(state, kt, hadReview, fellDue, quality >= failQuality)
+		intervalDays = s.rounds(kt)[s.round(state, kt)]
+	} else {
+		intervalDays = s.scheduledIntervalDays(state, kt)
+		state.IntervalIndex = snapIntervalIndex(intervals, intervalDays, maxIndex)
+	}
 	state.NextReviewAt = moment + intervalDays*s.secondsPerUnit()
-	state.IntervalIndex = snapIntervalIndex(intervals, intervalDays, maxIndex)
 	return state
+}
+
+// round is the round a state is on: where its interval is read. One past the
+// last round — an objective whose rounds are complete — reads as the last.
+func (s *SpacedRepetitionScheduler) round(state *RepetitionState, kt KnowledgeType) int {
+	return minInt(maxInt(0, state.IntervalIndex), len(s.rounds(kt))-1)
+}
+
+// roundAfter is the round a review leaves a state on, where the rounds are
+// the schedule. A review that came due and went right passes its round: the
+// next one is a round on, and past the last round nothing more is scheduled
+// (complete). One that went wrong starts over at the first round. An answer
+// that came before its round fell due — practice on an objective still being
+// learnt, or a retrieval tried early — passes nothing: the round stands and
+// is counted again from this answer, as is the first answer that put the
+// objective on its rounds at all.
+func (s *SpacedRepetitionScheduler) roundAfter(
+	state *RepetitionState, kt KnowledgeType, hadReview, fellDue, correct bool,
+) int {
+	last := len(s.rounds(kt)) - 1
+	switch {
+	case !correct:
+		return 0
+	case hadReview && fellDue:
+		return minInt(s.round(state, kt)+1, last+1)
+	default:
+		return s.round(state, kt)
+	}
+}
+
+// complete reports whether an objective's rounds are done — it was reviewed
+// right at the last of them — so that nothing schedules it any more, until a
+// wrong answer puts it back on the first round.
+func (s *SpacedRepetitionScheduler) complete(state *RepetitionState, kt KnowledgeType) bool {
+	return s.byRounds && state.IntervalIndex >= len(s.rounds(kt))
 }
 
 // Retrievability estimates recall probability at now.
@@ -487,6 +540,15 @@ func lessReviewSort(a, b reviewSortOrder) bool {
 	return a.priority < b.priority
 }
 
+// knowledgeTypeOf is the type an objective is scheduled as: its own, else
+// memory.
+func knowledgeTypeOf(progress *LearningProgress, kpID string) KnowledgeType {
+	if value, ok := progress.KnowledgeTypes[kpID]; ok {
+		return value
+	}
+	return KnowledgeMemory
+}
+
 // ForgettingRisk estimates the chance the learner forgot this objective.
 func (s *SpacedRepetitionScheduler) ForgettingRisk(
 	state *RepetitionState, progress *LearningProgress, kpID string, now float64,
@@ -511,6 +573,9 @@ func (s *SpacedRepetitionScheduler) ReviewReason(
 	state *RepetitionState, progress *LearningProgress, kpID string, now float64,
 	latestEvidence *LearningEvidence,
 ) string {
+	if s.complete(state, knowledgeTypeOf(progress, kpID)) {
+		return "reviewed right through its last round; nothing more is scheduled."
+	}
 	unit := s.secondsPerUnit()
 	recall := s.Retrievability(state, now)
 	parts := []string{}
@@ -598,6 +663,10 @@ func (s *SpacedRepetitionScheduler) BuildReviewQueue(
 			kpType = value
 		}
 		s.Hydrate(state, kpType)
+		if s.complete(state, kpType) {
+			// Its rounds are done: nothing schedules it, so it is no task.
+			continue
+		}
 		priority := typePriority[kpType]
 		if errorKps[kpID] {
 			priority = 1
@@ -646,6 +715,13 @@ func (s *SpacedRepetitionScheduler) SetDesiredRetention(
 			kpType = value
 		}
 		s.Hydrate(state, kpType)
+		if s.byRounds {
+			// The rounds are the schedule, an objective done with them
+			// included: the target moves the interval of a review set by the
+			// stability model, and none here.
+			state.DesiredRetention = desired
+			continue
+		}
 		// Validated for every state before the loop started.
 		oldDesired, _ := ValidateDesiredRetention(state.DesiredRetention)
 		anchor := state.LastScheduledAt
@@ -736,7 +812,7 @@ func (s *SpacedRepetitionScheduler) RebuildFromEvidence(
 			if anchor == nil {
 				anchor = state.LastReviewAt
 			}
-			if anchor != nil {
+			if anchor != nil && !s.complete(state, knowledgeType) {
 				interval := s.scheduledIntervalDays(state, knowledgeType)
 				state.NextReviewAt = *anchor + interval*s.secondsPerUnit()
 				rounds := s.rounds(knowledgeType)

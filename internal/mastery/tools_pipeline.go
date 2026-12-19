@@ -419,7 +419,7 @@ func GradeTool(ctx context.Context, store SemanticStore, args ToolArgs, judge Ju
 	)
 	if err := store.Mutate(func(tx InteractionTx) error {
 		progress := tx.Progress()
-		scheduler = SchedulerForProgress(progress)
+		scheduler = schedulerFor(progress)
 		interaction := interactionToGrade(tx, submittedID)
 		if interaction != nil && interaction.Status == InteractionAnswered {
 			// The card committed the learner's exact reply — unless it was
@@ -691,7 +691,7 @@ func AssessTool(ctx context.Context, store SemanticStore, args ToolArgs, judge J
 	var scheduler *SpacedRepetitionScheduler
 	if err := store.Mutate(func(tx InteractionTx) error {
 		progress := tx.Progress()
-		scheduler = SchedulerForProgress(progress)
+		scheduler = schedulerFor(progress)
 		kp, _, _ := FindKnowledgePoint(progress, kpID)
 		switch {
 		case kp == nil:

@@ -3,9 +3,11 @@ package service
 // The reviews a path's spaced repetition schedules are run by an automation of
 // WeKnora's own: when a turn leaves a path with reviews to come, the
 // automation that runs them is made to stand as the next review asks — it
-// fires when the earliest of them falls due — and the run poses them in the
-// tutor's conversation on the path, which the learner comes to answer in as
-// on any other.
+// fires when the earliest of them falls due, once — and the run poses them in
+// the tutor's conversation on the path, which the learner comes to answer in as
+// on any other. Each review is reminded of once as it falls due, and a review
+// left unanswered is not reminded of again until the next point of its curve:
+// never minutes after the reminder before it.
 
 import (
 	"context"
@@ -25,6 +27,8 @@ type masteryReviewAutomations interface {
 	// as p asks, or stops it when p is nil.
 	SyncMasteryReview(ctx context.Context, tenantID uint64, userID, pathID string,
 		p *types.AutomationPatch) (*types.Automation, error)
+	// MasteryReview is the automation that runs a path's reviews, nil for none.
+	MasteryReview(ctx context.Context, tenantID uint64, userID, pathID string) (*types.Automation, error)
 	// MasteryReviewOfSession is the review automation whose run, or persistent
 	// conversation, is sessionID; nil for a session of no such automation.
 	MasteryReviewOfSession(ctx context.Context, tenantID uint64, sessionID string) (*types.Automation, error)
@@ -57,11 +61,15 @@ func (s *masteryService) stopReviews(ctx context.Context, tenantID uint64, userI
 // run: an automation fires at a time, and a time already past is none.
 const masteryReviewLead = 5 * time.Minute
 
+// masteryReviewReminded is how close to a reminder a review may fall due and
+// still be taken as posed by it: a review falls due to the second, and a run
+// is armed by the second.
+const masteryReviewReminded = time.Minute
+
 // syncReviews makes the automation that runs a path's reviews stand as the
-// path's review plan asks. A path with nothing to review has its automation
-// stopped; one whose earliest review is due, or overdue, is run as soon as an
-// automation can fire. What the plan asks is read again at every turn's end,
-// so the automation follows the plan as it changes.
+// path's next review asks (nextReviewReminder). A path with nothing to review
+// has its automation stopped. What the plan asks is read again at every turn's
+// end, so the automation follows the plan as it changes.
 func (s *masteryService) syncReviews(ctx context.Context, tenantID uint64, binding *types.MasteryPathSession) {
 	if s.reviews == nil || binding == nil {
 		return
@@ -81,12 +89,18 @@ func (s *masteryService) syncReviews(ctx context.Context, tenantID uint64, bindi
 		}
 		return
 	}
-	earliest := tasks[0].DueAt
-	for _, task := range tasks[1:] {
-		earliest = min(earliest, task.DueAt)
+	now := s.wall().UTC()
+	at, more := nextReviewReminder(tasks, mastery.SchedulerForProgress(progress),
+		s.remindedOfReviews(ctx, tenantID, binding), masteryReviewReminded)
+	if !more {
+		if _, err := s.reviews.SyncMasteryReview(ctx, tenantID, binding.UserID, binding.PathID, nil); err != nil {
+			logger.Warnf(ctx, "[Mastery] the review automation of path %s could not be stopped: %v",
+				binding.PathID, err)
+		}
+		return
 	}
-	due := time.Unix(int64(earliest), 0).UTC()
-	if soonest := s.wall().UTC().Add(masteryReviewLead); due.Before(soonest) {
+	due := at
+	if soonest := now.Add(masteryReviewLead); due.Before(soonest) {
 		due = soonest
 	}
 	path, err := s.paths.GetPath(ctx, tenantID, binding.PathID)
@@ -103,9 +117,66 @@ func (s *masteryService) syncReviews(ctx context.Context, tenantID uint64, bindi
 	}
 }
 
+// remindedOfReviews is when the learner of a path was last reminded of its
+// reviews: the moment the automation that runs them last went through, and
+// the turn of ctx where that turn is a run of the automation — the reminder
+// itself, whatever is due as the turn ends having just been posed. Zero where
+// they never were.
+func (s *masteryService) remindedOfReviews(
+	ctx context.Context, tenantID uint64, binding *types.MasteryPathSession,
+) time.Time {
+	a, err := s.reviews.MasteryReview(ctx, tenantID, binding.UserID, binding.PathID)
+	if err != nil {
+		logger.Warnf(ctx, "[Mastery] the review automation of path %s could not be read: %v", binding.PathID, err)
+		return time.Time{}
+	}
+	if a == nil {
+		return time.Time{}
+	}
+	var reminded time.Time
+	if a.LastSuccessAt != nil {
+		reminded = *a.LastSuccessAt
+	}
+	if activity := types.ModelActivityFromContext(ctx); activity.AutomationID != "" &&
+		activity.AutomationID == a.ID {
+		reminded = s.wall().UTC()
+	}
+	return reminded
+}
+
+// nextReviewReminder is when the reviews of a path are next to be run — the
+// earliest over tasks of when each is — and false where none is again. A
+// review is run as it falls due. One that fell due by reminded — the moment
+// the learner was last reminded, zero where they never were, and within is
+// how close to it — was posed by that run and is not run again for its own
+// sake: left unanswered, it is next run at the point after it on its curve
+// (mastery.NextReviewPoint), and nowhere once its curve is run through. So
+// two reminders never come closer together than the curve's own rounds.
+func nextReviewReminder(tasks []*mastery.ReviewTask, scheduler *mastery.SpacedRepetitionScheduler,
+	reminded time.Time, within time.Duration,
+) (time.Time, bool) {
+	var next time.Time
+	for _, task := range tasks {
+		due := time.Unix(int64(task.DueAt), 0).UTC()
+		if !reminded.IsZero() && !due.After(reminded.Add(within)) {
+			point, ok := mastery.NextReviewPoint(task, scheduler, float64(reminded.Add(within).Unix()))
+			if !ok {
+				continue
+			}
+			due = time.Unix(int64(point), 0).UTC()
+		}
+		if next.IsZero() || due.Before(next) {
+			next = due
+		}
+	}
+	return next, !next.IsZero()
+}
+
 // masteryReviewPatch is what a path's review automation is to be: a run at
 // due, in one conversation that stays the learner's, which starts the review
-// and leaves the answering to them.
+// and leaves the answering to them. A run whose time passed while the
+// application was down is run when it is back, not skipped: a review falls
+// due once, and its one reminder is not to be lost to a restart.
 func masteryReviewPatch(path *types.MasteryPath, due time.Time) *types.AutomationPatch {
 	name := cutRunes("精通之路复习 · "+path.Name, 100)
 	description := fmt.Sprintf("路线《%s》的间隔复习：知识点到期时，由助手发起复习。", path.Name)
@@ -119,9 +190,10 @@ func masteryReviewPatch(path *types.MasteryPath, due time.Time) *types.Automatio
 		Timezone: reviewTriggerZone(),
 	}
 	mode, notify := types.AutomationSessionPersistent, true
+	misfire := types.AutomationPolicyRunOnce
 	return &types.AutomationPatch{
 		Name: &name, Description: &description, Instruction: &instruction,
-		Trigger: &trigger, SessionMode: &mode, NotifyOnSuccess: &notify,
+		Trigger: &trigger, SessionMode: &mode, NotifyOnSuccess: &notify, MisfirePolicy: &misfire,
 	}
 }
 

@@ -468,7 +468,7 @@ func RepairQuestionIn(tx InteractionTx, params RepairParams, assessment *RepairA
 		UpdateQuizEvidenceForAttempts(progress, kept)
 	}
 
-	if err := RecomputeObjectiveState(progress, kpID, SchedulerForProgress(progress), tx.Now()); err != nil {
+	if err := RecomputeObjectiveState(progress, kpID, schedulerFor(progress), tx.Now()); err != nil {
 		return nil, err
 	}
 	tx.Touch()

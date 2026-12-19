@@ -841,7 +841,7 @@ func reviewReport(progress *LearningProgress, kpID string, state *RepetitionStat
 			break
 		}
 	}
-	scheduler := SchedulerForProgress(progress)
+	scheduler := schedulerFor(progress)
 	recall := scheduler.Retrievability(state, now)
 	risk := 0.0
 	reason := ""

@@ -640,6 +640,13 @@ func TestRepairGolden(t *testing.T) {
 // left behind.
 func replayLifecycleFixture(t *testing.T, fixture map[string]any) {
 	t.Helper()
+	// The fixtures record upstream's paths, which bind no strategy and are
+	// scheduled by upstream's own default. A path of this build's own that
+	// binds none is scheduled by Ebbinghaus's curve instead
+	// (TestEbbinghausCurveIsTheScheduleOfAPathWithNoStrategy), so the replay
+	// finds the scheduler upstream does for as long as it runs.
+	schedulerFor = func(*LearningProgress) *SpacedRepetitionScheduler { return NewScheduler() }
+	t.Cleanup(func() { schedulerFor = SchedulerForProgress })
 	for _, entry := range fixtureEntries(t, fixture["cases"]) {
 		name := entry["name"].(string)
 		t.Run(name, func(t *testing.T) {

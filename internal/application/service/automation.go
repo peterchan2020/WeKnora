@@ -571,7 +571,7 @@ func (s *AutomationService) update(
 func (s *AutomationService) SyncMasteryReview(
 	ctx context.Context, tenantID uint64, userID, pathID string, p *types.AutomationPatch,
 ) (*types.Automation, error) {
-	a, err := s.masteryReview(ctx, tenantID, userID, pathID)
+	a, err := s.MasteryReview(ctx, tenantID, userID, pathID)
 	if err != nil {
 		return nil, err
 	}
@@ -598,8 +598,8 @@ func (s *AutomationService) SyncMasteryReview(
 // has no review to run.
 const masteryReviewPaused = "no review is scheduled for this path"
 
-// masteryReview is the automation that runs a path's reviews, nil for none.
-func (s *AutomationService) masteryReview(
+// MasteryReview is the automation that runs a path's reviews, nil for none.
+func (s *AutomationService) MasteryReview(
 	ctx context.Context, tenantID uint64, userID, pathID string,
 ) (*types.Automation, error) {
 	var a types.Automation
@@ -627,7 +627,8 @@ func automationStandsAs(a *types.Automation, p *types.AutomationPatch) bool {
 		next.Trigger = sched.Trigger()
 	}
 	return next.Name == a.Name && next.Description == a.Description && next.Instruction == a.Instruction &&
-		next.Trigger == a.Trigger && next.SessionMode == a.SessionMode && next.NotifyOnSuccess == a.NotifyOnSuccess
+		next.Trigger == a.Trigger && next.SessionMode == a.SessionMode && next.NotifyOnSuccess == a.NotifyOnSuccess &&
+		next.MisfirePolicy == a.MisfirePolicy
 }
 
 // MasteryReviewOfSession is the review automation whose run, or persistent

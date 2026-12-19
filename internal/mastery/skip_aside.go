@@ -40,7 +40,7 @@ func SetAsideSkipped(tx InteractionTx, kpID string) (deferred, postponed bool) {
 	}
 	if state, ok := progress.RepetitionStates.Get(kpID); ok {
 		state.NextReviewAt = tx.Now() + skippedReviewDelay
-		progress.ReviewQueue = SchedulerForProgress(progress).BuildReviewQueue(progress, tx.Now())
+		progress.ReviewQueue = schedulerFor(progress).BuildReviewQueue(progress, tx.Now())
 		tx.Touch()
 		return false, true
 	}

@@ -945,8 +945,8 @@ type LearningProgress struct {
 	// DesiredRetention is one target per path, copied into each repetition
 	// state when that state is created.
 	DesiredRetention float64 `json:"desired_retention"`
-	// ReviewStrategy is the bound strategy snapshot; nil schedules with the
-	// built-in default template.
+	// ReviewStrategy is the bound strategy snapshot; nil schedules by
+	// Ebbinghaus's curve (EbbinghausRounds).
 	ReviewStrategy *ReviewStrategyBinding `json:"review_strategy"`
 	// RepetitionStates is insertion-ordered: review-queue construction
 	// depends on the iteration order.

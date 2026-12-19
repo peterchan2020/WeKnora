@@ -91,6 +91,35 @@ func TestSyncMasteryReviewCreatesMovesAndStopsTheAutomation(t *testing.T) {
 	require.Equal(t, int64(3), reviews)
 }
 
+// A path's review automation makes up a run whose time passed while the
+// application was down — a review falls due once, and its one reminder is not
+// to be lost to a restart — and one that stood from before, asked to skip, is
+// brought to by the next ask.
+func TestMasteryReviewMakesUpARunARestartMadeItMiss(t *testing.T) {
+	f := newAutomationFixture(t)
+	ask := masteryReviewPatch(&types.MasteryPath{Name: "线性代数"}, f.now.Add(time.Hour))
+	review, err := f.svc.SyncMasteryReview(f.ctx, automationTenant, "u", "path-1", ask)
+	require.NoError(t, err)
+	require.Equal(t, types.AutomationPolicyRunOnce, review.MisfirePolicy)
+
+	require.NoError(t, f.db.Model(&types.Automation{}).Where("id = ?", review.ID).
+		Update("misfire_policy", types.AutomationPolicySkip).Error)
+	brought, err := f.svc.SyncMasteryReview(f.ctx, automationTenant, "u", "path-1", ask)
+	require.NoError(t, err)
+	require.Equal(t, types.AutomationPolicyRunOnce, brought.MisfirePolicy)
+	require.Greater(t, brought.Version, review.Version, "an automation asked to skip was left to skip")
+	// Standing as asked again, the same ask writes nothing.
+	again, err := f.svc.SyncMasteryReview(f.ctx, automationTenant, "u", "path-1", ask)
+	require.NoError(t, err)
+	require.Equal(t, brought.Version, again.Version)
+
+	f.now = f.reload(t, review.ID).NextRunAt.Add(3 * time.Hour)
+	require.NoError(t, f.svc.claimDue(f.ctx, f.now))
+	runs := f.runs(t, review.ID)
+	require.Len(t, runs, 1)
+	require.Equal(t, types.AutomationRunMisfire, runs[0].TriggerKind)
+}
+
 // The automation of a review's conversation is found by the conversation of
 // its run or by its persistent one — and no other automation's conversation is
 // taken for one.

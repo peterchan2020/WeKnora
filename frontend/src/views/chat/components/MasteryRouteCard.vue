@@ -1,9 +1,9 @@
 <template>
-  <article class="mastery-route" :class="{ 'is-superseded': superseded }" @click.stop @keydown.stop>
-    <template v-if="superseded">
+  <article class="mastery-route" :class="{ 'is-superseded': superseded || followed }" @click.stop @keydown.stop>
+    <template v-if="superseded || followed">
       <button type="button" class="mastery-route__fold" :aria-expanded="oldOpen" @click="oldOpen = !oldOpen">
         <ChatTimelineIcon name="route" width="14" height="14" />
-        <span>{{ t('agentStream.mastery.route.superseded', { version: card.version, by: card.supersededBy }) }}</span>
+        <span>{{ foldedLine }}</span>
         <ChatTimelineIcon class="mastery-route__chevron" :class="{ 'is-open': oldOpen }" name="chevron-right"
           width="12" height="12" />
       </button>
@@ -30,7 +30,11 @@
 
       <div class="mastery-route__name">{{ route.name }}</div>
       <p v-if="route.description" class="mastery-route__desc">{{ route.description }}</p>
-      <p v-if="change" class="mastery-route__change">
+      <p v-if="continuation" class="mastery-route__change">
+        <ChatTimelineIcon name="info-circle" width="14" height="14" />
+        <span>{{ t('agentStream.mastery.route.continues', { name: continuation.fromName, count: continuation.coveredPages }) }}</span>
+      </p>
+      <p v-else-if="change" class="mastery-route__change">
         <ChatTimelineIcon name="info-circle" width="14" height="14" />
         <span>{{ t('agentStream.mastery.route.changed', { request: change }) }}</span>
       </p>
@@ -162,6 +166,9 @@
             {{ t('agentStream.mastery.route.progress') }}
           </button>
           <button type="button" class="prompt-btn" @click="adjust">{{ t('agentStream.mastery.route.adjust') }}</button>
+          <button type="button" class="prompt-btn" :disabled="locked" @click="goOn">
+            {{ t('agentStream.mastery.route.continue') }}
+          </button>
         </template>
         <template v-else>
           <button type="button" class="prompt-btn is-primary" :disabled="locked" @click="start">
@@ -170,6 +177,9 @@
           <button type="button" class="prompt-btn" @click="adjust">{{ t('agentStream.mastery.route.adjust') }}</button>
           <button type="button" class="prompt-btn" :disabled="locked" @click="redesign">
             {{ t('agentStream.mastery.route.redesign') }}
+          </button>
+          <button type="button" class="prompt-btn" :disabled="locked" @click="goOn">
+            {{ t('agentStream.mastery.route.continue') }}
           </button>
           <span class="mastery-route__meta mastery-route__version">
             {{ t('agentStream.mastery.route.version', { version: card.version }) }}
@@ -234,6 +244,13 @@ const SOURCE_ICONS: Record<MasterySourceKind, string> = {
 
 const route = computed(() => props.card.route)
 const superseded = computed(() => props.card.supersededBy > 0)
+// A route a later design replaced folds to one line. So does one a later route
+// goes on from — the learner asked to skip what it covers — but that one was
+// not replaced: it stands as it is, and its line says what follows it.
+const followed = computed(() => !superseded.value && !!props.card.continuedBy)
+const foldedLine = computed(() => (superseded.value
+  ? t('agentStream.mastery.route.superseded', { version: props.card.version, by: props.card.supersededBy })
+  : t('agentStream.mastery.route.continued', { name: route.value.name, next: props.card.continuedBy })))
 const locked = computed(() => host?.busy.value === true || !host)
 const expanded = ref(false)
 const oldOpen = ref(false)
@@ -308,13 +325,19 @@ const list = (items: string[]) =>
 // the turn that produced it. One designed again from scratch was not asked
 // into being, and has no change to speak of. The card's own button put
 // "调整路线：" in the composer for the learner to finish; what follows it is
-// the request, and the words put there are not said twice.
+// the request, and the words put there are not said twice. A route that goes
+// on from another says that instead (see continuation): it is a route of its
+// own, not a new version of the one before it.
 const change = computed(() => {
-  if (props.card.version <= 1 || props.card.restart) return ''
+  if (props.card.version <= 1 || props.card.restart || route.value.continuation) return ''
   const request = props.request?.trim() ?? ''
   const prefix = t('agentStream.mastery.route.adjustPrefix')
   return request.startsWith(prefix) ? request.slice(prefix.length).trim() : request
 })
+
+// The route this one goes on from, when the learner asked to skip what it
+// covers: said on the card, since the two read as one way otherwise.
+const continuation = computed(() => route.value.continuation)
 
 // A started route is finished when its latest status says every objective of
 // it is mastered — the status the turn that finished the route closed with.
@@ -433,10 +456,15 @@ const pointTip = (point: MasteryRoutePoint) => {
 }
 
 // Only the newest card acts: a route a later design replaced is no longer the
-// conversation's, and one being studied is past its start.
-const newest = computed(() => !locked.value && !superseded.value)
+// conversation's, nor is one a later route goes on from, and one being studied
+// is past its start.
+const newest = computed(() => !locked.value && !superseded.value && !followed.value)
 const start = () => newest.value && !props.card.started && !!host?.start?.(route.value.pathId)
 const redesign = () => newest.value && !props.card.started && !!host?.redesign?.(route.value.pathId)
+// Going on from the route is asked in the card's own words, sent as the
+// learner's line: the engine designs what comes after it as a route of its own
+// before the tutor reads, and the route on this card stands.
+const goOn = () => newest.value && !!host?.continueRoute?.(route.value.pathId)
 const progress = () => newest.value && props.card.started && !!host?.say?.(t('agentStream.mastery.route.progressQuestion'))
 // A route being studied is adjusted in the learner's words; a theme at a
 // time is a thing to ask of one still awaiting confirmation.

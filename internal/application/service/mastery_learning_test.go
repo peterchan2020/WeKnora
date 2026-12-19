@@ -6,7 +6,6 @@ package service
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -69,12 +68,14 @@ func algebraGraph() *mastery.LearningGraph {
 // chosenTargets is the reply that puts the goal on the eigenvalues page.
 const chosenTargets = `{"targets":["algebra-4"]}`
 
-// algebraNaming names the route to the eigenvalues and its four modules.
+// algebraNaming names the route to the eigenvalues and its five modules: the
+// four of the algebra mainline, then the one the analysis pages close with.
 const algebraNaming = `{"name":"From vectors to eigenvalues","description":"Linear algebra from vector spaces to diagonalisation.","modules":[
 	{"name":"Vector spaces","objective":"Recognise a vector space and its subspaces"},
 	{"name":"Bases","objective":"Judge independence and read coordinates"},
 	{"name":"Linear maps","objective":"Compute the kernel, image and rank of a map"},
-	{"name":"Eigenvalues","objective":"Find a matrix's eigenvalues and diagonalise it"}]}`
+	{"name":"Eigenvalues","objective":"Find a matrix's eigenvalues and diagonalise it"},
+	{"name":"Limits to derivatives","objective":"Say what a limit, continuity and a derivative are"}]}`
 
 // fakeMasteryLearning is the learning graph of the fixture's knowledge base.
 type fakeMasteryLearning struct {
@@ -93,7 +94,7 @@ type fakeMasteryLearning struct {
 	// reads, routings and searches count the calls; limit is what the last
 	// search was asked for.
 	reads, routings, searches int
-	limit                    int
+	limit                     int
 }
 
 func (f *fakeMasteryLearning) Graph(_ context.Context, kbID string) (*mastery.LearningGraph, bool, error) {
@@ -137,9 +138,12 @@ func (f *buildFixture) withLearning(graph *mastery.LearningGraph) *fakeMasteryLe
 	return learning
 }
 
-// eigenvaluesRoute is the route to the eigenvalues as its card reads it: four
-// modules in learning order, one page each, every objective of a page gated on
-// the objectives of the page that page needs first.
+// eigenvaluesRoute is the route to the eigenvalues as its card reads it: five
+// modules in learning order — a module to each stop of the algebra mainline,
+// then the analysis pages, the rest of the wiki, in one — every objective of a
+// page gated on the objectives of the page that page needs first, and asking
+// what its page is in the program: mastery on the mainline, no more than a
+// hearing on the rest.
 func eigenvaluesRoute() []types.MasteryModuleView {
 	pageRef := func(slug, title string) types.MasteryPageRef {
 		return types.MasteryPageRef{Slug: slug, Title: title}
@@ -152,7 +156,15 @@ func eigenvaluesRoute() []types.MasteryModuleView {
 			Page:          &types.MasteryObjectivePage{Slug: slug, Title: title, Idea: name},
 		}
 	}
+	required := func(requirement, module, index, slug, title, name, kind string, needs ...string,
+	) types.MasteryObjectiveView {
+		shown := objective(module, index, slug, title, name, kind, needs...)
+		shown.Requirement = requirement
+		return shown
+	}
 	spaces := []string{"path-1_m0_kp0", "path-1_m0_kp1"}
+	limits := []string{"path-1_m4_kp0"}
+	continuity := []string{"path-1_m4_kp1"}
 	return []types.MasteryModuleView{
 		{
 			ID: "path-1_m0", Name: "Vector spaces", Order: 0, Layer: 0,
@@ -193,20 +205,50 @@ func eigenvaluesRoute() []types.MasteryModuleView {
 					"path-1_m2_kp0", "path-1_m2_kp1"),
 			},
 		},
+		{
+			ID: "path-1_m4", Name: "Limits to derivatives", Order: 4, Layer: 0,
+			Objective: "Say what a limit, continuity and a derivative are",
+			Pages: []types.MasteryPageRef{pageRef("calculus-0", "Limits"), pageRef("calculus-1", "Continuity"),
+				pageRef("calculus-2", "Derivatives")},
+			KnowledgePoints: []types.MasteryObjectiveView{
+				required("familiar", "4", "0", "calculus-0", "Limits", "Epsilon and delta", "concept"),
+				required("familiar", "4", "1", "calculus-1", "Continuity", "Continuous functions", "concept", limits...),
+				required("familiar", "4", "2", "calculus-2", "Derivatives", "Difference quotients", "procedure",
+					continuity...),
+			},
+		},
 	}
 }
 
-// eigenwaysRoute is what the route to the eigenvalues was cut from.
+// eigenwaysRoute is what the route to the eigenvalues was cut for: the stops
+// of the mainline it reaches are where it is going, the analysis pages it
+// carries are the rest of the wiki, and the path leads to the eigenvalues.
 func eigenwaysRoute() *types.MasteryLearningRoute {
+	pageRef := func(slug, title string) types.MasteryPageRef {
+		return types.MasteryPageRef{Slug: slug, Title: title}
+	}
 	return &types.MasteryLearningRoute{
-		Targets: []types.MasteryPageRef{{Slug: "algebra-4", Title: "Eigenvalues"}},
-		Layers:  map[string]int{"algebra-0": 0, "algebra-2": 1, "algebra-1": 2, "algebra-4": 3},
+		Targets: []types.MasteryPageRef{
+			pageRef("algebra-0", "Vector spaces"), pageRef("algebra-2", "Basis"),
+			pageRef("algebra-1", "Linear maps"), pageRef("algebra-4", "Eigenvalues"),
+		},
+		Layers: map[string]int{
+			"algebra-0": 0, "algebra-2": 1, "algebra-1": 2, "algebra-4": 3,
+			"calculus-0": 0, "calculus-1": 1, "calculus-2": 2,
+		},
 		Relations: []types.MasteryPageRelation{
-			{Source: "algebra-4", Target: "algebra-1", Rationale: "Eigenvalues are of a linear map"},
-			{Source: "algebra-1", Target: "algebra-2", Rationale: "A map is read through the basis it sends"},
 			{Source: "algebra-2", Target: "algebra-0", Rationale: "A basis is a set of vectors in a space"},
+			{Source: "algebra-1", Target: "algebra-2", Rationale: "A map is read through the basis it sends"},
+			{Source: "algebra-4", Target: "algebra-1", Rationale: "Eigenvalues are of a linear map"},
+			{Source: "calculus-1", Target: "calculus-0", Rationale: "Continuity is defined through limits"},
+			{Source: "calculus-2", Target: "calculus-1", Rationale: "A derivative is a limit of a continuous quotient"},
 		},
 		Omitted: []types.MasteryPageRef{},
+		LeadsTo: "Eigenvalues",
+		Stops: []types.MasteryPageRef{
+			pageRef("algebra-0", "Vector spaces"), pageRef("algebra-2", "Basis"),
+			pageRef("algebra-1", "Linear maps"), pageRef("algebra-4", "Eigenvalues"),
+		},
 	}
 }
 
@@ -244,7 +286,8 @@ func TestMasteryServiceDesignPathCutsARouteFromTheLearningGraph(t *testing.T) {
 	require.Equal(t, masteryOutlineTokens, asked.options.MaxTokens)
 	require.Equal(t, []chat.Message{{Role: "user", Content: named.messages[0].Content}}, named.messages)
 	require.Contains(t, named.messages[0].Content, "<route>\n"+`{"goal":"Diagonalise a matrix","modules":[{"pages":["Vector spaces"]},`+
-		`{"pages":["Basis"]},{"pages":["Linear maps"]},{"pages":["Eigenvalues"]}]}`+"\n</route>")
+		`{"pages":["Basis"]},{"pages":["Linear maps"]},{"pages":["Eigenvalues"]},{"pages":["Limits","Continuity","Derivatives"]}]}`+
+		"\n</route>")
 	// Nothing else is read of the wiki: its pages are the material.
 	require.Empty(t, f.wiki.requests, "the wiki's skeleton is not read")
 	require.Empty(t, f.base.searches, "nothing is retrieved for a route from the pages")
@@ -281,7 +324,7 @@ func TestMasteryServiceDesignPathCutsARouteFromTheLearningGraph(t *testing.T) {
 	require.Equal(t, "draft", status["status"])
 	route, ok := status["route"].([]map[string]any)
 	require.True(t, ok)
-	require.Len(t, route, 4)
+	require.Len(t, route, 5)
 	require.Equal(t, map[string]any{
 		"name": "Linear maps", "objective": "Compute the kernel, image and rank of a map",
 		"knowledge_points": []map[string]any{
@@ -435,10 +478,11 @@ func TestMasteryServiceDesignPathCutsFromAGraphBehindThePages(t *testing.T) {
 }
 
 // A change the learner asks for on a route cut from the graph puts the goal to
-// the model again, told what was asked, and replaces the draft's route with
-// what comes of it: the same draft, gated as the new route says. A change the
-// graph cannot answer is designed from the skeleton, shown the route it is
-// changing, and nothing is gated any more.
+// the model again, told what was asked and shown the route it is changing in
+// place, and replaces the draft's route with what comes of it: the same draft,
+// its own pages free to be picked again and the whole wiki beyond them to pick
+// from. A change the graph cannot answer is designed from the skeleton, shown
+// the route it is changing, and nothing is gated any more.
 func TestMasteryServiceDesignPathRevisesAGraphRouteInPlace(t *testing.T) {
 	f := newBuildFixture(t)
 	learning := f.withLearning(algebraGraph())
@@ -450,13 +494,15 @@ func TestMasteryServiceDesignPathRevisesAGraphRouteInPlace(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	// The learner wants limits on the route too: they are put beside the vector
-	// spaces, which neither needs.
+	// The learner wants limits on the route too: Limits is now one of the pages
+	// the route is for, learned for the sake of none — it asks to be made sense
+	// of, where what nothing asks for stays at a hearing.
 	f.model.replies = append(f.model.replies, `{"targets":["algebra-4","calculus-0"]}`, `{"modules":[
-		{"name":"Spaces and limits","objective":"Work with vector spaces and read a limit"},
+		{"name":"Vector spaces","objective":"Recognise a vector space and its subspaces"},
 		{"name":"Bases","objective":"Judge independence and read coordinates"},
 		{"name":"Linear maps","objective":"Compute the kernel, image and rank of a map"},
-		{"name":"Eigenvalues","objective":"Find a matrix's eigenvalues and diagonalise it"}]}`)
+		{"name":"Eigenvalues","objective":"Find a matrix's eigenvalues and diagonalise it"},
+		{"name":"Limits to derivatives","objective":"Say what a limit, continuity and a derivative are"}]}`)
 	second, err := f.service.DesignPath(ctx, 7, "learner", "s1",
 		types.MasteryDesignRequest{Instructions: " 也讲讲极限 "})
 	require.NoError(t, err)
@@ -469,17 +515,29 @@ func TestMasteryServiceDesignPathRevisesAGraphRouteInPlace(t *testing.T) {
 	asked := f.model.requests[2].messages[0].Content
 	require.Contains(t, asked, `"request":"也讲讲极限"`, "the change is put to the model in the learner's words")
 	require.Contains(t, asked, "This is a revision")
-	require.Len(t, second.Modules, 4)
+	require.Contains(t, asked, "changed in place", "the draft is shown as the route being changed")
+	require.Contains(t, asked, `"current_targets":["algebra-4"]`,
+		"the model is told where the route leads, to keep it unless asked for another")
+	require.Len(t, second.Modules, 5)
+	require.Equal(t, []types.MasteryPageRef{{Slug: "algebra-0", Title: "Vector spaces"}}, second.Modules[0].Pages)
 	require.Equal(t, []types.MasteryPageRef{
-		{Slug: "algebra-0", Title: "Vector spaces"}, {Slug: "calculus-0", Title: "Limits"},
-	}, second.Modules[0].Pages, "two pages nothing holds apart share a module")
-	require.Equal(t, "Spaces and limits", second.Modules[0].Name)
+		{Slug: "calculus-0", Title: "Limits"}, {Slug: "calculus-1", Title: "Continuity"},
+		{Slug: "calculus-2", Title: "Derivatives"},
+	}, second.Modules[4].Pages, "the limits the learner asked for close the route with the rest of the wiki")
+	require.Equal(t, "understand", second.Modules[4].KnowledgePoints[0].Requirement,
+		"a page the route is for asks to be made sense of")
+	require.Equal(t, "familiar", second.Modules[4].KnowledgePoints[2].Requirement,
+		"what nothing asked for is the rest of the wiki")
 	require.Equal(t, []types.MasteryPageRef{
-		{Slug: "algebra-4", Title: "Eigenvalues"}, {Slug: "calculus-0", Title: "Limits"},
-	}, second.Learning.Targets)
+		{Slug: "algebra-0", Title: "Vector spaces"}, {Slug: "algebra-2", Title: "Basis"},
+		{Slug: "algebra-1", Title: "Linear maps"}, {Slug: "algebra-4", Title: "Eigenvalues"},
+		{Slug: "calculus-0", Title: "Limits"},
+	}, second.Learning.Targets, "the stops of the mainline, and the page the learner asked for")
 	progress, err := f.service.LoadState(ctx, 7, first.ID)
 	require.NoError(t, err)
 	require.True(t, progress.PrerequisiteGating)
+	require.Equal(t, &mastery.RoutePlan{Targets: []string{"algebra-4", "calculus-0"}, Goal: "algebra-4"},
+		progress.RoutePlan, "a revised route is cut for a program of its own, kept with the path")
 	paths, err := f.service.ListPaths(ctx, 7, "learner")
 	require.NoError(t, err)
 	require.Len(t, paths, 1, "a revision is not another path")
@@ -504,6 +562,52 @@ func TestMasteryServiceDesignPathRevisesAGraphRouteInPlace(t *testing.T) {
 	progress, err = f.service.LoadState(ctx, 7, first.ID)
 	require.NoError(t, err)
 	require.False(t, progress.PrerequisiteGating, "a route from the skeleton gates nothing")
+}
+
+// A change to a draft that names no other destination — a page the learner
+// does not need, say — keeps where the route leads: the model is told the
+// pages the route is for, and where its answer names none others, the plan
+// the next route is cut for is the one this route was cut for.
+func TestMasteryServiceDesignPathKeepsWhereAChangedRouteLeads(t *testing.T) {
+	f := newBuildFixture(t)
+	learning := f.withLearning(algebraGraph())
+	learning.found = []string{"algebra-4"}
+	ctx := englishContext()
+	f.model.replies = []string{chosenTargets, algebraNaming}
+	first, err := f.service.DesignPath(ctx, 7, "learner", "s1", types.MasteryDesignRequest{
+		Goal: "Diagonalise a matrix", Materials: theBase(),
+	})
+	require.NoError(t, err)
+	before, err := f.service.LoadState(ctx, 7, first.ID)
+	require.NoError(t, err)
+
+	f.model.replies = append(f.model.replies, `{"targets":[]}`, algebraNaming)
+	second, err := f.service.DesignPath(ctx, 7, "learner", "s1",
+		types.MasteryDesignRequest{Instructions: "Fewer practice questions, otherwise the same"})
+	require.NoError(t, err)
+	require.Equal(t, first.ID, second.ID, "the change is the same draft")
+	asked := f.model.requests[2].messages[0].Content
+	for _, slug := range before.RoutePlan.Targets {
+		require.Contains(t, asked, `"slug":"`+slug+`"`, "the model is told where the route leads")
+	}
+	require.Contains(t, asked, "return exactly those in targets")
+	after, err := f.service.LoadState(ctx, 7, first.ID)
+	require.NoError(t, err)
+	require.Equal(t, before.RoutePlan, after.RoutePlan, "the route still leads where it did")
+	require.Equal(t, modulePages(first.Modules), modulePages(second.Modules), "and teaches the same pages")
+}
+
+// modulePages is the pages of each module of a route, by slug.
+func modulePages(modules []types.MasteryModuleView) [][]string {
+	pages := make([][]string, 0, len(modules))
+	for _, module := range modules {
+		slugs := []string{}
+		for _, page := range module.Pages {
+			slugs = append(slugs, page.Slug)
+		}
+		pages = append(pages, slugs)
+	}
+	return pages
 }
 
 // textbookSlug, textbookTitle and textbookIdea are the page at index — from
@@ -532,22 +636,21 @@ func textbookGraph() *mastery.LearningGraph {
 	return &mastery.LearningGraph{Pages: pages, Relations: relations}
 }
 
-// textbookSplit is how the textbook is split into milestones.
-const textbookSplit = `{"name":"The whole book","description":"From the first page to the last.","milestones":[
-	{"name":"Starting","goal":"Say what the book is about","pages":["p01","p02","p03","p04","p05"]},
-	{"name":"Toolchain","goal":"Build the temporary tools","pages":["p06","p07","p08","p09","p10"]},
-	{"name":"The system","goal":"Boot the system it built","pages":["p11","p12","p13","p14"]}]}`
+// textbookNaming is what the textbook's route is called and its two milestones
+// are said to be done by. A milestone's name is the title of the stop it ends
+// with, already settled: only the goals are the model's.
+const textbookNaming = `{"name":"The whole book","description":"From the first page to the last.","milestones":[
+	{"name":"Starting","goal":"Say what the book is about"},
+	{"name":"The system","goal":"Boot the system it built"}]}`
 
 // textbookAsk is the model a whole textbook's route is planned with, answering
-// from what each prompt asks: the goal is put on every page, the book is split
-// as textbookSplit says, and the pages a series prompt shows are cut in two
-// series, each page by its one idea.
+// from what each prompt asks: the goal is put on every page, and the route and
+// its milestones are named as textbookNaming says. Nothing else is asked of it:
+// the series of each milestone are the engine's to cut.
 func textbookAsk(prompt string) string {
 	switch {
-	case strings.Contains(prompt, `"series":[`):
-		return textbookSeries(prompt)
-	case strings.Contains(prompt, `"milestones":[`):
-		return textbookSplit
+	case strings.Contains(prompt, "<stages>"):
+		return textbookNaming
 	}
 	targets := make([]string, 0, 14)
 	for index := 0; index < 14; index++ {
@@ -556,47 +659,16 @@ func textbookAsk(prompt string) string {
 	return `{"targets":["` + strings.Join(targets, `","`) + `"]}`
 }
 
-// textbookSeries is the reply to the series prompt of one milestone: the pages
-// it shows, in two.
-func textbookSeries(prompt string) string {
-	_, payload, _ := strings.Cut(prompt, "<material>\n")
-	payload, _, _ = strings.Cut(payload, "\n</material>")
-	var shown struct {
-		Milestone struct {
-			Name string `json:"name"`
-		} `json:"milestone"`
-		Pages []struct {
-			Slug string `json:"slug"`
-		} `json:"pages"`
-	}
-	if json.Unmarshal([]byte(payload), &shown) != nil || len(shown.Pages) == 0 {
-		return `{"series":[]}`
-	}
-	pages := []string{}
-	for _, page := range shown.Pages {
-		pages = append(pages, page.Slug)
-	}
-	series := func(pages ...string) map[string]any {
-		points := []map[string]string{}
-		for _, page := range pages {
-			points = append(points, map[string]string{"page": page, "idea": "k1"})
-		}
-		return map[string]any{
-			"name": shown.Milestone.Name + " " + pages[0], "objective": "Explain " + pages[0], "points": points,
-		}
-	}
-	half := (len(pages) + 1) / 2
-	reply, _ := json.Marshal(map[string]any{
-		"series": []map[string]any{series(pages[:half]...), series(pages[half:]...)},
-	})
-	return string(reply)
-}
-
-// A goal that covers a great deal is planned the way a project is broken down.
-// The whole scope is put to the model once, coarse, to split into milestones;
-// the series of each milestone are then planned from that milestone's pages
-// alone, a few asked for at once; and nothing else is asked. The card reads a
-// milestone's name, and what it is done by, on each of its series.
+// A goal that covers a great deal is planned the way a project is broken down,
+// and the model is asked for nothing but names. The graph splits the route into
+// milestones, each ending with a stop of the mainline and named after it — every
+// page of a chain is a stop, titles that differ by a number alone being a topic
+// each — and a model names the route and says what each milestone is done by,
+// shown each milestone by the titles of its pages from the first, its own name
+// already settled. The modules of each milestone are then cut from its pages in
+// the order the program takes them, closing after every stop and before they
+// would hold more than a module of ideas — every idea an objective, gated on
+// the objectives of the page it needs first — and the pages name them.
 func TestMasteryServiceDesignPathPlansALargeRouteByMilestones(t *testing.T) {
 	f := newBuildFixture(t)
 	f.withLearning(textbookGraph()).found = []string{"p14"}
@@ -608,92 +680,84 @@ func TestMasteryServiceDesignPathPlansALargeRouteByMilestones(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	// The pages, the split, and a series for each of three milestones.
-	require.Len(t, f.model.requests, 5)
+	// The pages, and the naming: nothing else.
+	require.Len(t, f.model.requests, 2)
 	require.Contains(t, f.model.requests[0].messages[0].Content, `"targets":[`)
-	split := f.model.requests[1].messages[0].Content
-	require.True(t, strings.HasPrefix(split, "A learner wants a mastery route, and its scope is large."),
-		"the split is asked in English")
-	require.Contains(t, split, `"slug":"p01"`, "the split sees the whole scope")
-	require.Contains(t, split, `"slug":"p14"`)
-	require.NotContains(t, split, `"ideas"`, "the top level is coarse: no objective is arranged there")
-	// Each milestone's series are planned from its own pages, and no other's.
-	for index, request := range f.model.requests[2:] {
-		content := request.messages[0].Content
-		require.Contains(t, content, `"series":[`, "series request %d", index)
-		require.False(t, strings.Contains(content, `"slug":"p05"`) && strings.Contains(content, `"slug":"p06"`),
-			"series request %d is shown pages of two milestones:\n%s", index, content)
-	}
-	for _, opening := range []string{"p01", "p06", "p11"} {
-		shown := 0
-		for _, request := range f.model.requests[2:] {
-			if strings.Contains(request.messages[0].Content, `"slug":"`+opening+`"`) {
-				shown++
-			}
-		}
-		require.Equal(t, 1, shown, "the milestone that opens at %s has its series planned once", opening)
-	}
+	naming := f.model.requests[1].messages[0].Content
+	require.True(t, strings.HasPrefix(naming, "A learner wants a mastery route, and its scope is large."),
+		"the naming is asked in English")
+	require.Contains(t, naming, `"leads_to":"Page 14"`, "the naming is told where the path leads")
+	require.Contains(t, naming, `"name":"Page 7","pages":7,"titles":["Page 1","Page 2","Page 3","Page 4","Page 5",`+
+		`"Page 6","Page 7"]`, "the first milestone is named after the seventh page, the stop it ends with")
+	require.Contains(t, naming, `"name":"Page 14","pages":7,"titles":["Page 8","Page 9","Page 10","Page 11",`+
+		`"Page 12","Page 13","Page 14"]`, "the last ends with the page the path leads to")
+	require.NotContains(t, naming, `"ideas"`, "the top level is coarse: no objective is arranged there")
 
-	// The card: the split names the route; every series is of its milestone,
-	// and climbs with it; a page is gated on the objectives of the page it
-	// needs first, across the milestones as within one.
+	// The card: the model names the route; every module is of its milestone,
+	// and climbs with it; a page is gated on the objective of the page it needs
+	// first, across the milestones as within one.
 	view := design.MasteryPathView
 	require.Equal(t, "The whole book", view.Name)
 	require.Equal(t, "From the first page to the last.", view.Description)
-	series := func(index, layer, first, pages int, stage, goal string, needs ...string) types.MasteryModuleView {
+	// Every page is a stop of the mainline, a module of its own, and asks for
+	// mastery.
+	want := make([]types.MasteryModuleView, 0, 14)
+	for page := 0; page < 14; page++ {
+		knowledge := types.MasteryObjectiveView{
+			ID: fmt.Sprintf("path-1_m%d_kp0", page), Name: textbookIdea(page),
+			Type: string(mastery.KnowledgeConcept), Prerequisites: nil,
+			Page: &types.MasteryObjectivePage{Slug: textbookSlug(page), Title: textbookTitle(page),
+				Idea: textbookIdea(page)},
+		}
+		if page > 0 {
+			knowledge.Prerequisites = []string{fmt.Sprintf("path-1_m%d_kp0", page-1)}
+		}
 		module := types.MasteryModuleView{
-			ID: fmt.Sprintf("path-1_m%d", index), Name: stage + " " + textbookSlug(first-1), Order: index,
-			Layer: layer, Objective: "Explain " + textbookSlug(first-1), Stage: stage, StageGoal: goal,
-			Pages: []types.MasteryPageRef{}, KnowledgePoints: []types.MasteryObjectiveView{},
+			ID: fmt.Sprintf("path-1_m%d", page), Name: textbookTitle(page), Order: page, Layer: page,
+			Stage: "Page 7", StageGoal: "Say what the book is about",
+			Pages:           []types.MasteryPageRef{{Slug: textbookSlug(page), Title: textbookTitle(page)}},
+			KnowledgePoints: []types.MasteryObjectiveView{knowledge},
 		}
-		for offset := 0; offset < pages; offset++ {
-			slug, title := textbookSlug(first+offset-1), textbookTitle(first+offset-1)
-			module.Pages = append(module.Pages, types.MasteryPageRef{Slug: slug, Title: title})
-			var gated []string
-			if offset > 0 {
-				gated = []string{fmt.Sprintf("path-1_m%d_kp%d", index, offset-1)}
-			} else {
-				gated = append([]string(nil), needs...)
-			}
-			module.KnowledgePoints = append(module.KnowledgePoints, types.MasteryObjectiveView{
-				ID: fmt.Sprintf("path-1_m%d_kp%d", index, offset), Name: textbookIdea(first + offset - 1),
-				Type: string(mastery.KnowledgeConcept), Prerequisites: gated,
-				Page: &types.MasteryObjectivePage{Slug: slug, Title: title, Idea: textbookIdea(first + offset - 1)},
-			})
+		if page >= 7 {
+			module.Stage, module.StageGoal = "Page 14", "Boot the system it built"
 		}
-		return module
+		want = append(want, module)
 	}
-	require.Equal(t, []types.MasteryModuleView{
-		series(0, 0, 1, 3, "Starting", "Say what the book is about"),
-		series(1, 0, 4, 2, "Starting", "Say what the book is about", "path-1_m0_kp2"),
-		series(2, 1, 6, 3, "Toolchain", "Build the temporary tools", "path-1_m1_kp1"),
-		series(3, 1, 9, 2, "Toolchain", "Build the temporary tools", "path-1_m2_kp2"),
-		series(4, 2, 11, 2, "The system", "Boot the system it built", "path-1_m3_kp1"),
-		series(5, 2, 13, 2, "The system", "Boot the system it built", "path-1_m4_kp1"),
-	}, view.Modules)
+	require.Equal(t, want, view.Modules)
 	require.Empty(t, design.LearningGraph, "the graph was up to date with the pages")
 
-	// What it was cut from: every page on the route, each on its milestone's
-	// ground, and what each needs first kept across the milestones.
+	// What it was cut from: every page on the route, the ground each stands on,
+	// and what each needs first kept across the milestones; the route is going
+	// to the last page, and every page of it is a stop of the mainline.
 	targets := []types.MasteryPageRef{}
 	layers := map[string]int{}
 	for index := 0; index < 14; index++ {
 		targets = append(targets, types.MasteryPageRef{Slug: textbookSlug(index), Title: textbookTitle(index)})
-		layers[textbookSlug(index)] = min(index/5, 2)
+		layers[textbookSlug(index)] = index
 	}
 	require.Equal(t, targets, design.Learning.Targets)
 	require.Equal(t, layers, design.Learning.Layers)
 	require.Len(t, design.Learning.Relations, 13)
 	require.Empty(t, design.Learning.Omitted)
+	require.Equal(t, "Page 14", design.Learning.LeadsTo)
+	require.Equal(t, targets, design.Learning.Stops, "every page of the chain is a stop of the mainline")
 
-	// Kept with the path, as the tutor reads it.
+	// Kept with the path, as the tutor reads it: the modules under their
+	// milestones, and what the routes of this program are cut for.
 	progress, err := f.service.LoadState(ctx, 7, design.ID)
 	require.NoError(t, err)
-	require.Len(t, progress.Modules, 6)
-	require.Equal(t, "Starting", progress.Modules[0].Stage)
+	require.Len(t, progress.Modules, 14)
+	require.Equal(t, "Page 7", progress.Modules[0].Stage)
 	require.Equal(t, "Say what the book is about", progress.Modules[0].StageGoal)
-	require.Equal(t, "The system", progress.Modules[5].Stage)
+	require.Equal(t, "Page 7", progress.Modules[6].Stage)
+	require.Equal(t, "Page 14", progress.Modules[7].Stage)
+	require.Equal(t, "Boot the system it built", progress.Modules[7].StageGoal)
 	require.Equal(t, "path-1_m0", progress.CurrentModuleID)
+	routePlan := &mastery.RoutePlan{Goal: "p14"}
+	for index := 0; index < 14; index++ {
+		routePlan.Targets = append(routePlan.Targets, textbookSlug(index))
+	}
+	require.Equal(t, routePlan, progress.RoutePlan, "the program is kept, so the next stretch is cut from the same")
 }
 
 // The model's say is optional. A goal it cannot be asked about is put on what
@@ -746,6 +810,10 @@ func TestMasteryServiceDesignPathWithoutTheModelsAnswer(t *testing.T) {
 			Pages: []types.MasteryPageRef{{Slug: "algebra-1", Title: "Linear maps"}}},
 		{ID: "path-2_m3", Name: "Eigenvalues", Order: 3, Layer: 3, Objective: "What an eigenvalue is",
 			Pages: []types.MasteryPageRef{{Slug: "algebra-4", Title: "Eigenvalues"}}},
+		{ID: "path-2_m4", Name: "Limits · Continuity · Derivatives", Order: 4, Layer: 0,
+			Objective: "What a limit is",
+			Pages: []types.MasteryPageRef{{Slug: "calculus-0", Title: "Limits"},
+				{Slug: "calculus-1", Title: "Continuity"}, {Slug: "calculus-2", Title: "Derivatives"}}},
 	}, withoutObjectives(cut.Modules))
 	require.Len(t, cut.Modules[0].KnowledgePoints, 2)
 
@@ -773,6 +841,42 @@ func TestMasteryServiceDesignPathWithoutTheModelsAnswer(t *testing.T) {
 	require.Contains(t, f.model.requests[1].messages[0].Content, "curriculum architect")
 	require.Nil(t, cut.Learning)
 	require.Len(t, cut.Modules, 3)
+}
+
+// A page the learner said they do not need is left out of the program: the
+// route designed closes with it, its one objective asking nothing, and the
+// card names it as left out on purpose. No route that goes on from it comes
+// back to it — it is had, as if it had been learned.
+func TestMasteryServiceDesignPathLeavesOutAPageTheLearnerDoesNotNeed(t *testing.T) {
+	f := newBuildFixture(t)
+	f.withLearning(lineLearning(60))
+	ctx := englishContext()
+	f.model.replies = openingReplies()
+	first, err := f.service.DesignPath(ctx, 7, "learner", "s1", types.MasteryDesignRequest{
+		Goal: "the whole book", Materials: theBase(), NotRequired: []string{" Page p020 "},
+	})
+	require.NoError(t, err)
+	// The route is the stretch it would have been, closed with the page left
+	// out, so the learner can see it was left out on purpose.
+	require.Equal(t, append(lineSlugs(0, 20), "p020"), taughtPages(first))
+	left := first.Modules[len(first.Modules)-1]
+	require.Equal(t, []types.MasteryPageRef{{Slug: "p020", Title: "Page p020"}}, left.Pages)
+	require.Len(t, left.KnowledgePoints, 1)
+	require.Equal(t, "p020", left.KnowledgePoints[0].Page.Slug)
+	require.Equal(t, "none", left.KnowledgePoints[0].Requirement,
+		"what the learner does not need is not required at all")
+	require.Empty(t, first.Modules[0].KnowledgePoints[0].Requirement, "a stop of the mainline asks for mastery")
+	require.Equal(t, []types.MasteryPageRef{{Slug: "p020", Title: "Page p020"}}, first.Learning.LeftOut)
+
+	// Going on: the page left out is had as if it had been learned, so the next
+	// stretch neither teaches it nor shows it as left out again.
+	f.model.replies = append(f.model.replies, `{"name":"Going on","description":"What comes next."}`)
+	second, err := f.service.DesignPath(ctx, 7, "learner", "s1", types.MasteryDesignRequest{Continue: true})
+	require.NoError(t, err)
+	require.Equal(t, lineSlugs(21, 20), taughtPages(second))
+	require.NotContains(t, strings.Join(taughtPages(second), ","), "p020",
+		"no route goes on to a page the learner does not need")
+	require.Empty(t, second.Learning.LeftOut)
 }
 
 // withoutObjectives is the modules as a card shows their shell, for comparing

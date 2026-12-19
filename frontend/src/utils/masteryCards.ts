@@ -278,6 +278,16 @@ export interface MasteryLearningRoute {
  * when that bears on the route. */
 export type MasteryLearningGraphState = 'stale' | 'pending'
 
+/** A route's standing to the route it goes on from: the learner asked to skip
+ * what that one covers, and it stands as it is. */
+export interface MasteryContinuation {
+  fromPathId: string
+  fromName: string
+  /** How many wiki pages the routes before this one put on a route, and this
+   * one leaves out. */
+  coveredPages: number
+}
+
 /** A learning route as its design left it: the path and its outline. */
 export interface MasteryRoute {
   pathId: string
@@ -300,6 +310,9 @@ export interface MasteryRoute {
    * "pending" when none had been built in time, so the route was designed from
    * the wiki's outline. Absent when the graph was up to date. */
   learningGraph?: MasteryLearningGraphState
+  /** The route this one goes on from, when it does: the learner asked to skip
+   * what that one covers. Absent on every other route. */
+  continuation?: MasteryContinuation
 }
 
 /** Why a route could not be designed or started, as its card reads it. */
@@ -313,12 +326,13 @@ export type MasteryRouteFailureReason =
   | 'not_found'
   | 'no_outline'
   | 'action_failed'
+  | 'nothing_to_continue'
 
 export interface MasteryRouteFailure {
   reason: MasteryRouteFailureReason | ''
-  /** What the learner asked of a card — "start", "redesign" or "cover" — or ""
-   * when the tutor designed a route on its own. */
-  action: 'start' | 'redesign' | 'cover' | ''
+  /** What the learner asked of a card — "start", "redesign", "cover" or
+   * "continue" — or "" when the tutor designed a route on its own. */
+  action: 'start' | 'redesign' | 'cover' | 'continue' | ''
   /** The route the learner acted on, when they acted on one. */
   pathId: string
 }
@@ -330,8 +344,13 @@ export interface MasteryRouteCard {
   route: MasteryRoute
   /** Which design of the conversation this is, counted from one. */
   version: number
-  /** The version that replaced it; 0 while it is the newest. */
+  /** The version that replaced it; 0 while it is the newest, and on a route
+   * that stands because a later one goes on from it. */
   supersededBy: number
+  /** The name of the route designed to go on from this one. That route did
+   * not replace it — the learner asked to skip what it covers — so it stands,
+   * and folds to a line that says what follows it. */
+  continuedBy?: string
   /** Designed again from scratch, so there is no change to speak of. */
   restart: boolean
   /** The learner started it — on its card, or by agreeing in the chat. */
@@ -393,6 +412,9 @@ export interface MasteryCardHost {
   /** Designs the route on its card again so that the files it left out get a
    * region: a turn the engine opens by designing, as a redesign is. */
   cover?: (pathId: string, documents: string[]) => boolean
+  /** Designs the route that goes on from the one on its card: the learner
+   * skips what it covers, and that one stands as it is. */
+  continueRoute?: (pathId: string) => boolean
   /** Sends what the learner clicked on a card as their own message. */
   say?: (text: string) => boolean
   /** Puts text in the composer without sending it. */
@@ -434,6 +456,7 @@ const ROUTE_FAILURE_REASONS: ReadonlySet<string> = new Set([
   'not_found',
   'no_outline',
   'action_failed',
+  'nothing_to_continue',
 ])
 
 function asRecord(value: unknown): Record<string, unknown> | null {
@@ -672,7 +695,9 @@ export function readMasteryRouteFailure(
   const action = text(args?.action)
   return {
     reason: ROUTE_FAILURE_REASONS.has(reason) ? (reason as MasteryRouteFailureReason) : '',
-    action: action === 'start' || action === 'redesign' || action === 'cover' ? action : '',
+    action: action === 'start' || action === 'redesign' || action === 'cover' || action === 'continue'
+      ? action
+      : '',
     pathId: text(args?.path_id).trim(),
   }
 }
@@ -796,6 +821,17 @@ function parseRouteModule(value: unknown): MasteryRouteModule | null {
   }
 }
 
+/** A route's `continuation` payload: the route it goes on from, as the learner
+ * asked to skip what that one covers. Null when it goes on from none. */
+function parseContinuation(value: unknown): MasteryContinuation | null {
+  const raw = asRecord(value)
+  if (!raw) return null
+  const fromPathId = text(raw.from_path_id).trim()
+  return fromPathId
+    ? { fromPathId, fromName: text(raw.from_name).trim(), coveredPages: count(raw.covered_pages) }
+    : null
+}
+
 /** A `mastery_route` payload: the route a design put on the learner's card. */
 export function parseMasteryRoute(value: unknown): MasteryRoute | null {
   const raw = asRecord(value)
@@ -807,6 +843,7 @@ export function parseMasteryRoute(value: unknown): MasteryRoute | null {
   const coverage = parseRouteCoverage(raw.coverage)
   const learning = parseLearningRoute(raw.learning)
   const graphState = text(raw.learning_graph).trim()
+  const continuation = parseContinuation(raw.continuation)
   return {
     pathId,
     name,
@@ -826,6 +863,7 @@ export function parseMasteryRoute(value: unknown): MasteryRoute | null {
     revision: count(raw.revision),
     ...(learning ? { learning } : {}),
     ...(graphState === 'stale' || graphState === 'pending' ? { learningGraph: graphState } : {}),
+    ...(continuation ? { continuation } : {}),
   }
 }
 
@@ -902,6 +940,11 @@ export function masteryRulingsOf(host: MasteryCardHost | undefined): MasteryRuli
  * card or by agreeing in the chat, and a route adjusted in place arrives as a
  * second design under the same path. Every design is numbered, each is told
  * which version replaced it, and the newest is the one awaiting a word.
+ *
+ * The conversation is on one route at a time. A design usually replaces the
+ * route it is on — the earlier designs fold away — but one that goes on from
+ * it (see MasteryContinuation) does not: the learner asked to skip what that
+ * route covers, not to change it, so it stands and is told what follows it.
  */
 export function collectMasteryRoutes(
   messages: ReadonlyArray<{ agentEventStream?: unknown }>,
@@ -953,10 +996,40 @@ export function collectMasteryRoutes(
     }
   }
   const newest = cards[cards.length - 1] ?? null
-  for (const card of cards) {
+  // Which designs a later one replaced, and which stand because a later route
+  // goes on from them. current is the design the conversation is on; a route
+  // that goes on from an earlier one leaves that one standing, and whatever
+  // the conversation was on instead — a design of the same route, since
+  // replaced — is replaced like any other.
+  const replaced = new Set<number>()
+  const followed = new Map<number, number>()
+  let current = -1
+  cards.forEach((card, index) => {
+    const from = card.route.continuation
+    if (from && current >= 0) {
+      let stood = current
+      while (stood >= 0 && cards[stood].route.pathId !== from.fromPathId) stood--
+      if (stood < 0) stood = current
+      if (stood !== current) replaced.add(current)
+      followed.set(stood, index)
+    } else if (current >= 0) {
+      replaced.add(current)
+    }
+    current = index
+  })
+  // What follows a standing route is named as its latest design names it: a
+  // route that goes on from another may itself have been adjusted since.
+  for (const [stood, by] of followed) {
+    let latest = by
+    for (let index = by + 1; index < cards.length; index++) {
+      if (cards[index].route.pathId === cards[by].route.pathId) latest = index
+    }
+    if (!replaced.has(stood)) cards[stood].continuedBy = cards[latest].route.name
+  }
+  for (const [index, card] of cards.entries()) {
     card.started = started.has(card.route.pathId)
     card.status = statuses.get(card.route.pathId) ?? null
-    card.supersededBy = card === newest ? 0 : newest.version
+    card.supersededBy = card !== newest && replaced.has(index) ? newest?.version ?? 0 : 0
   }
   return {
     byCall,

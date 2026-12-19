@@ -7,6 +7,9 @@ package mastery
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
+	"strconv"
+	"strings"
 )
 
 // RouteCardKey is where a designed route travels in a mastery_design_path
@@ -43,6 +46,10 @@ const (
 	RouteGone         = "not_found"
 	RouteNoOutline    = "no_outline"
 	RouteActionFailed = "action_failed"
+	// DesignNothingToContinue: the learner asked for the route to go on from
+	// where the one on their card ends, and no page was left after it to
+	// design from.
+	DesignNothingToContinue = "nothing_to_continue"
 )
 
 // SourcesMissingMessage is what the tutor is told when the learner stated a
@@ -82,6 +89,12 @@ func RouteFailureMessage(reason string) string {
 			"You may call mastery_design_path once more with the same arguments; if it fails again, " +
 			"tell the learner so in their own language and ask them to send the goal again. " +
 			"Do not invent a route from memory."
+	case DesignNothingToContinue:
+		return "The learner asked for the route to go on from where the one on their card ends, but " +
+			"nothing is left to design from: everything that comes after it is already on a route of " +
+			"theirs. Tell the learner so in their own language — they have covered what there was — " +
+			"and do not design a route that repeats what the earlier ones cover. Do not invent a " +
+			"route from memory."
 	}
 	return "What the learner asked of the route's card could not be done. Tell the learner so in their " +
 		"own language; do not pose, grade or assess, and do not retry it yourself."
@@ -197,6 +210,165 @@ func RouteBrief(progress *LearningProgress) string {
 	return string(bytes.TrimSuffix(text.Bytes(), []byte("\n")))
 }
 
+// RoutePage is a page a route covers, as the route that goes on from it is
+// told of it.
+type RoutePage struct {
+	Slug  string
+	Title string
+}
+
+// RoutePages is the route as it stands, page by page: every page its
+// objectives teach, each once, in the order of the route. Empty on a route
+// designed without a learning graph.
+func RoutePages(progress *LearningProgress) []RoutePage {
+	pages := []RoutePage{}
+	if progress == nil {
+		return pages
+	}
+	seen := map[string]bool{}
+	for _, module := range progress.Modules {
+		for _, knowledge := range module.KnowledgePoints {
+			if knowledge.Page == nil || knowledge.Page.Slug == "" || seen[knowledge.Page.Slug] {
+				continue
+			}
+			seen[knowledge.Page.Slug] = true
+			pages = append(pages, RoutePage{Slug: knowledge.Page.Slug, Title: knowledge.Page.Title})
+		}
+	}
+	return pages
+}
+
+// RouteCoverage is what the route and the routes before it already covered:
+// CoveredBefore, then the route's own pages, each once. A route designed on
+// from this one is designed without any of them, and keeps the whole list as
+// its own CoveredBefore — so going on again and again never comes back.
+func RouteCoverage(progress *LearningProgress) []string {
+	covered := []string{}
+	seen := map[string]bool{}
+	add := func(slug string) {
+		if slug == "" || seen[slug] {
+			return
+		}
+		seen[slug] = true
+		covered = append(covered, slug)
+	}
+	if progress != nil {
+		for _, slug := range progress.CoveredBefore {
+			add(slug)
+		}
+		for _, page := range RoutePages(progress) {
+			add(page.Slug)
+		}
+	}
+	return covered
+}
+
+// RouteDigest is what the design of a route is told of the route the session
+// is on and of the routes before it, as a design prompt shows it: the route by
+// its modules and the pages each teaches, and the routes before it by their
+// pages alone — what is finished is kept to a list, as a compacted summary
+// keeps it. name is what the learner knows the route by; titles names a page
+// of the earlier routes, which the route itself does not carry. The block is
+// bounded the way a revision's route is (outlineRouteRunes).
+func RouteDigest(language, name string, progress *LearningProgress, titles map[string]string) string {
+	if progress == nil {
+		return ""
+	}
+	page := func(routePage RoutePage) string {
+		title := PyStrip(routePage.Title)
+		if title == "" {
+			title = PyStrip(titles[routePage.Slug])
+		}
+		if title == "" {
+			return routePage.Slug
+		}
+		return routePage.Slug + " " + title
+	}
+	var text bytes.Buffer
+	zh := outlineLanguage(language) == "zh"
+	if zh {
+		text.WriteString("学习者已经看过的路线（它们各自原样保留，不会被修改）：\n")
+		if title := PyStrip(name); title != "" {
+			text.WriteString("上一条路线「" + title + "」：\n")
+		} else {
+			text.WriteString("上一条路线：\n")
+		}
+	} else {
+		text.WriteString("The routes the learner has already been shown (each stands as it was):\n")
+		if title := PyStrip(name); title != "" {
+			text.WriteString("The last route, \"" + title + "\":\n")
+		} else {
+			text.WriteString("The last route:\n")
+		}
+	}
+	seen := map[string]bool{}
+	for _, module := range progress.Modules {
+		pages := []string{}
+		for _, knowledge := range module.KnowledgePoints {
+			if knowledge.Page == nil || knowledge.Page.Slug == "" || seen[knowledge.Page.Slug] {
+				continue
+			}
+			seen[knowledge.Page.Slug] = true
+			pages = append(pages, page(RoutePage{Slug: knowledge.Page.Slug, Title: knowledge.Page.Title}))
+		}
+		if len(pages) == 0 {
+			continue
+		}
+		text.WriteString("- " + PyStrip(module.Name) + ": " + strings.Join(pages, "; ") + "\n")
+	}
+	earlier := []string{}
+	for _, slug := range progress.CoveredBefore {
+		if seen[slug] {
+			continue
+		}
+		seen[slug] = true
+		earlier = append(earlier, page(RoutePage{Slug: slug}))
+	}
+	if len(earlier) > 0 {
+		if zh {
+			text.WriteString("更早的路线已经覆盖的页面（" + strconv.Itoa(len(earlier)) + " 个）：" +
+				strings.Join(earlier, "; ") + "\n")
+		} else {
+			text.WriteString("Pages the routes before it already covered (" + strconv.Itoa(len(earlier)) +
+				"): " + strings.Join(earlier, "; ") + "\n")
+		}
+	}
+	return clampRunes(strings.TrimRightFunc(text.String(), isPySpace), outlineRouteRunes)
+}
+
+// ReidentifyModules gives modules the ids a route designed for pathID from
+// the start would have given them — a module by its place, an objective by its
+// place in its module — and points every prerequisite at the objective it
+// named. For a route designed under the id of the route it goes on from,
+// before what the learner asked was read as going on.
+func ReidentifyModules(modules []*LearningModule, pathID string) {
+	renamed := map[string]string{}
+	for index, module := range modules {
+		moduleID := fmt.Sprintf("%s_m%d", pathID, index)
+		for kpIndex, knowledge := range module.KnowledgePoints {
+			renamed[knowledge.ID] = fmt.Sprintf("%s_kp%d", moduleID, kpIndex)
+		}
+		module.ID = moduleID
+	}
+	for _, module := range modules {
+		for _, knowledge := range module.KnowledgePoints {
+			knowledge.ID, knowledge.ModuleID = renamed[knowledge.ID], module.ID
+			for at, prerequisite := range knowledge.PrerequisiteIDs {
+				knowledge.PrerequisiteIDs[at] = renamed[prerequisite]
+			}
+		}
+	}
+}
+
+// ContinueRequest is what a route that goes on from another is told the
+// learner asked, when a card's button asked it and they wrote nothing.
+func ContinueRequest(language string) string {
+	if outlineLanguage(language) == "zh" {
+		return "跳过这条路线已经讲到的内容，从它结束的地方继续向后设计。"
+	}
+	return "Skip what this route already covers and go on from where it ends."
+}
+
 // ConfirmSeed states that the learner confirmed the route on its card and the
 // engine has started the path: the tutor's part is to begin the first
 // objective.
@@ -224,6 +396,16 @@ const ActionFailedSeed = "[Mastery] The learner acted on the route's card, but t
 // awaits their confirmation.
 const CoverSeed = "[Mastery] The learner asked on the route's card to have the files it left out " +
 	"covered. The engine has already designed the route again with them in mind: the new route is " +
-	"on its card and awaits their confirmation. Do not pose, grade or assess anything, and do not " +
+	"on their card and awaits their confirmation. Do not pose, grade or assess anything, and do not " +
 	"call mastery_design_path again. Say in a sentence or two how the route changed, and ask them " +
 	"to confirm it on the card."
+
+// ContinueSeed states that the learner asked to go on from the route on its
+// card: what comes after it is designed as a route of its own, which awaits
+// their confirmation, and the route it goes on from stands as it was.
+const ContinueSeed = "[Mastery] The learner asked to skip the route on its card and go on from " +
+	"where it ends. The engine has already designed what comes after it as a route of its own: it " +
+	"is on their card and awaits their confirmation, and the route it goes on from stands as it " +
+	"was — its progress stays there. Do not pose, grade or assess anything, and do not call " +
+	"mastery_design_path again. Say in a sentence or two where the new route picks up and what it " +
+	"covers, and ask them to confirm it on the card."

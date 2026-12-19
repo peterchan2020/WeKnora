@@ -67,36 +67,54 @@ func modulePages(plan *LearningPlan) []string {
 	return out
 }
 
-// What a target needs first is followed to the end and put in layers, a module
-// to a layer, an objective to an idea; what it does not need is left out.
-func TestPlanLearningRouteFollowsPrerequisites(t *testing.T) {
+// A route is the first stretch of the program for its goal: along the mainline
+// — the longest chain of prerequisites into the page the goal is met by — then
+// what is left of the wiki. A module closes after every stop of the mainline,
+// an objective is an idea, and the model's one say is which pages the goal is
+// met by.
+func TestPlanGraphRouteFollowsTheMainline(t *testing.T) {
 	pages, relations := learningFixture()
-	plan, err := PlanLearningRoute(pages, relations, PlanOptions{Targets: []string{"rag", "nowhere"}})
+	plan, err := PlanGraphRoute(t.Context(), GraphPlanRequest{
+		PathID: "path-1", Goal: "learn RAG", Graph: &LearningGraph{Pages: pages, Relations: relations},
+		Candidates: []string{"rag", "nowhere"},
+	})
 	if err != nil {
-		t.Fatalf("PlanLearningRoute: %v", err)
+		t.Fatalf("PlanGraphRoute: %v", err)
 	}
-	if got, want := strings.Join(modulePages(plan), " | "),
-		"tokens | vectors | embeddings | retrieval | rerank | rag"; got != want {
+	if got, want := strings.Join(modulePages(plan.Plan), " | "),
+		"tokens | vectors | embeddings | retrieval | rerank | rag | founder"; got != want {
 		t.Errorf("modules %s, want %s", got, want)
 	}
-	if plan.Layers["rag"] != 5 || plan.Layers["tokens"] != 0 {
-		t.Errorf("layers %v", plan.Layers)
+	// Through reranking the chain into RAG is the longer: it is a stop.
+	if got := titled(plan.Reaches); got != "词元,词向量,嵌入模型,向量检索,重排序,RAG" || plan.LeadsTo != "RAG" {
+		t.Errorf("stops %s, leading to %q", got, plan.LeadsTo)
 	}
-	if len(plan.Relations) != 7 || len(plan.Omitted) != 0 {
-		t.Errorf("%d relations, %d omitted; want 7 and none", len(plan.Relations), len(plan.Omitted))
+	// The route is for where it is going — the mainline — and for the page the
+	// goal is met by; the page after is the rest of the wiki, only heard of.
+	if got := strings.Join(plan.Targets, ","); got != "tokens,vectors,embeddings,retrieval,rerank,rag" {
+		t.Errorf("targets %s", got)
 	}
-	if strings.Join(plan.Targets, ",") != "rag" {
-		t.Errorf("targets %v", plan.Targets)
+	if plan.Plan.Roles["rag"] != RoleMainline || plan.Plan.Roles["founder"] != RoleRest || plan.Plan.Roles["tokens"] != RoleMainline {
+		t.Errorf("roles %v", plan.Plan.Roles)
+	}
+	if plan.Plan.Layers["rag"] != 5 || plan.Plan.Layers["tokens"] != 0 {
+		t.Errorf("layers %v", plan.Plan.Layers)
+	}
+	if len(plan.Plan.Relations) != 7 || len(plan.Plan.Omitted) != 0 {
+		t.Errorf("%d relations, %d omitted; want 7 and none", len(plan.Plan.Relations), len(plan.Plan.Omitted))
+	}
+	if got := strings.Join(plan.Route.Targets, ","); got != "rag" || plan.Route.Goal != "rag" || plan.Route.MaterialOrder {
+		t.Errorf("what the route is cut for: %+v", plan.Route)
 	}
 
-	modules, err := MaterializePlan("path-1", plan, pageIndex(pages), []ModuleNaming{
+	modules, err := MaterializePlan("path-1", plan.Plan, pageIndex(pages), []ModuleNaming{
 		{Name: "  词元入门  ", Objective: "能把一句话切成词元"},
 	})
 	if err != nil {
 		t.Fatalf("MaterializePlan: %v", err)
 	}
-	if len(modules) != 6 {
-		t.Fatalf("%d modules, want 6", len(modules))
+	if len(modules) != 7 {
+		t.Fatalf("%d modules, want 7", len(modules))
 	}
 	if modules[0].Name != "词元入门" || modules[0].Objective != "能把一句话切成词元" {
 		t.Errorf("a named module: %q / %q", modules[0].Name, modules[0].Objective)
@@ -104,6 +122,20 @@ func TestPlanLearningRouteFollowsPrerequisites(t *testing.T) {
 	// A module the model did not name is named after its pages.
 	if modules[1].Name != "词向量" || modules[1].Objective != "" {
 		t.Errorf("an unnamed module: %q / %q", modules[1].Name, modules[1].Objective)
+	}
+	// What a page is in the program is what its objectives ask: mastery on the
+	// mainline, said by no requirement; the rest of the wiki only heard of.
+	for _, module := range modules[:6] {
+		for _, kp := range module.KnowledgePoints {
+			if kp.Requirement() != RequirementMaster || kp.MasteryRequirement != "" {
+				t.Errorf("a stop's objective %s asks %q", kp.ID, kp.MasteryRequirement)
+			}
+		}
+	}
+	for _, kp := range modules[6].KnowledgePoints {
+		if kp.Requirement() != RequirementFamiliar {
+			t.Errorf("the rest's objective %s asks %q", kp.ID, kp.MasteryRequirement)
+		}
 	}
 	// What the page was annotated with travels with its objectives: what counts
 	// as having the idea, and the page's misconceptions.
@@ -132,12 +164,12 @@ func TestPlanLearningRouteFollowsPrerequisites(t *testing.T) {
 			}
 		}
 	}
-	if count != 15 {
-		t.Errorf("%d objectives, want 15", count)
+	if count != 16 {
+		t.Errorf("%d objectives, want 16", count)
 	}
 	last := modules[5].KnowledgePoints[0]
 	if last.Page.Slug != "rag" || last.Page.Idea != "查询改写" || last.Name != "查询改写" {
-		t.Errorf("the target's first objective: %+v", last.Page)
+		t.Errorf("the goal page's first objective: %+v", last.Page)
 	}
 	// RAG needs retrieval and reranking: every objective of both.
 	needed := map[string]bool{}
@@ -152,33 +184,6 @@ func TestPlanLearningRouteFollowsPrerequisites(t *testing.T) {
 		if kp == nil || (kp.Page.Slug != "retrieval" && kp.Page.Slug != "rerank") {
 			t.Errorf("prerequisite %s is not an objective of retrieval or reranking", id)
 		}
-	}
-}
-
-// A page nothing was asked about is on the route only while there is room for
-// every page the targets need: what is held least firmly is left out first,
-// and with it whatever only it was there for.
-func TestPlanLearningRouteLeavesOutTheLeastHeld(t *testing.T) {
-	pages, relations := learningFixture()
-	plan, err := PlanLearningRoute(pages, relations, PlanOptions{Targets: []string{"rag"}, ModuleLimit: 2})
-	if err != nil {
-		t.Fatalf("PlanLearningRoute: %v", err)
-	}
-	if got, want := strings.Join(modulePages(plan), " | "), "retrieval | rag"; got != want {
-		t.Errorf("modules %s, want %s", got, want)
-	}
-	// Reranking is held to RAG by one sure edge and by nothing else, so it
-	// ranks below embeddings, which a chain of two holds.
-	if got, want := strings.Join(plan.Omitted, ","), "tokens,vectors,rerank,embeddings"; got != want {
-		t.Errorf("omitted %s, want %s", got, want)
-	}
-	modules, err := MaterializePlan("path-1", plan, pageIndex(pages), nil)
-	if err != nil {
-		t.Fatalf("MaterializePlan: %v", err)
-	}
-	target := modules[1].KnowledgePoints[0]
-	if len(target.PrerequisiteIDs) != 3 {
-		t.Errorf("the target depends on %v, want the three objectives of retrieval", target.PrerequisiteIDs)
 	}
 }
 
@@ -553,16 +558,17 @@ func TestAPageChangesNothingUntilThereIsOne(t *testing.T) {
 func plannedProgress(t *testing.T) *LearningProgress {
 	t.Helper()
 	pages, relations := learningFixture()
-	plan, err := PlanLearningRoute(pages, relations, PlanOptions{Targets: []string{"rag"}})
+	// Without the page after RAG, so that the route is the mainline alone: a
+	// module to a stop, every objective asked for mastery.
+	plan, err := PlanGraphRoute(t.Context(), GraphPlanRequest{
+		PathID: "path-1", Goal: "learn RAG", Graph: &LearningGraph{Pages: pages[:7], Relations: relations},
+		Candidates: []string{"rag"},
+	})
 	if err != nil {
-		t.Fatalf("PlanLearningRoute: %v", err)
-	}
-	modules, err := MaterializePlan("path-1", plan, pageIndex(pages), nil)
-	if err != nil {
-		t.Fatalf("MaterializePlan: %v", err)
+		t.Fatalf("PlanGraphRoute: %v", err)
 	}
 	progress := NewLearningProgress("path-1", 0)
-	ReplaceModules(progress, modules)
+	ReplaceModules(progress, plan.Modules)
 	return progress
 }
 
@@ -815,18 +821,20 @@ func TestLearningPromptsKeepTheirMaterialInside(t *testing.T) {
 	if !strings.Contains(relations, `"candidates":[{"A":"tokens","B":"vectors","Hints":["order"]}]`) {
 		t.Errorf("the candidates are not shown as they are:\n%s", relations)
 	}
-	targets := TargetsPrompt("en", "learn RAG", "add reranking", pages)
+	targets := TargetsPrompt("en", "learn RAG", "add reranking", pages, nil)
 	if !strings.Contains(targets, `"request":"add reranking"`) || !strings.Contains(targets, "their words") {
 		t.Errorf("the revision is not shown:\n%s", targets)
 	}
-	if strings.Contains(TargetsPrompt("en", "learn RAG", "", pages), "This is a revision") {
+	if strings.Contains(TargetsPrompt("en", "learn RAG", "", pages, nil), "This is a revision") {
 		t.Errorf("a first design is told it is a revision")
 	}
-	plan, err := PlanLearningRoute(pages, relationsOf(), PlanOptions{Targets: []string{"rag"}})
+	cut, err := PlanGraphRoute(t.Context(), GraphPlanRequest{
+		PathID: "path-1", Graph: &LearningGraph{Pages: pages, Relations: relationsOf()}, Candidates: []string{"rag"},
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	naming := RouteNamingPrompt("zh-CN", "learn RAG", plan, pageIndex(pages))
+	naming := RouteNamingPrompt("zh-CN", "learn RAG", cut.Plan, pageIndex(pages), nil)
 	if !strings.Contains(naming, `"pages":["词元"]`) || !strings.Contains(naming, "中文（简体）") {
 		t.Errorf("the route is not shown by its pages:\n%s", naming)
 	}
@@ -867,8 +875,8 @@ func (a *graphAsk) ask(_ context.Context, prompt string) (string, error) {
 }
 
 // The model's one say about a route is which pages the goal is met by; the
-// order, the modules and the objectives are read off the graph, and the
-// route and its modules are then named.
+// order, the modules and the objectives are read off the graph, and the route
+// and its modules are then named.
 func TestPlanGraphRouteAsksOnlyWhichPages(t *testing.T) {
 	pages, relations := learningFixture()
 	graph := &LearningGraph{Pages: pages, Relations: relations}
@@ -877,16 +885,18 @@ func TestPlanGraphRouteAsksOnlyWhichPages(t *testing.T) {
 			`"modules":[{"name":"起步","objective":"能切分词元"}]}`}
 	plan, err := PlanGraphRoute(t.Context(), GraphPlanRequest{
 		PathID: "path-1", Goal: "learn RAG", Language: "en", Graph: graph,
-		Candidates: []string{"rag"}, AskTargets: ask.ask, AskNaming: ask.ask,
+		Candidates: []string{"rag"}, AskTargets: ask.ask,
 	})
 	if err != nil {
 		t.Fatalf("PlanGraphRoute: %v", err)
 	}
-	if strings.Join(plan.Targets, ",") != "rag" || plan.Name != "检索增强生成" ||
-		plan.Description != "把检索接进生成" || plan.Replies != 2 {
+	// The route is for the mainline, which is where it is going, and for the
+	// page the goal is met by.
+	if got := strings.Join(plan.Targets, ","); got != "tokens,vectors,embeddings,retrieval,rerank,rag" ||
+		plan.Name != "检索增强生成" || plan.Description != "把检索接进生成" || plan.Replies != 2 {
 		t.Errorf("plan %v %q %q in %d replies", plan.Targets, plan.Name, plan.Description, plan.Replies)
 	}
-	if len(plan.Modules) != 6 || plan.Modules[0].Name != "起步" || plan.Modules[0].Layer != 0 ||
+	if len(plan.Modules) != 7 || plan.Modules[0].Name != "起步" || plan.Modules[0].Layer != 0 ||
 		plan.Modules[5].Layer != 5 || plan.Modules[1].Name != "词向量" {
 		t.Errorf("modules %+v", plan.Modules)
 	}
@@ -916,16 +926,17 @@ func TestPlanGraphRouteWithoutAnAnswer(t *testing.T) {
 	if err != nil {
 		t.Fatalf("PlanGraphRoute: %v", err)
 	}
-	// Three of what the search found stand for the goal, and what they need
-	// first is followed to the end.
-	if strings.Join(plan.Targets, ",") != "retrieval,rerank,tokens" {
+	// Three of what the search found stand for the goal. Reranking is the one
+	// the others are the way to, so it is where the mainline leads — through
+	// every one of them; then the rest, the most stood on first.
+	if got := strings.Join(plan.Targets, ","); got != "tokens,vectors,embeddings,retrieval,rerank" {
 		t.Errorf("targets %v", plan.Targets)
 	}
 	if got, want := strings.Join(modulePages(plan.Plan), " | "),
-		"tokens | vectors | embeddings | retrieval | rerank"; got != want {
+		"tokens | vectors | embeddings | retrieval | rerank | rag+founder"; got != want {
 		t.Errorf("modules %s, want %s", got, want)
 	}
-	if plan.Name != "" || plan.Replies != 1 {
+	if plan.Name != "" || plan.Replies != 2 {
 		t.Errorf("an unanswered plan is named %q in %d replies", plan.Name, plan.Replies)
 	}
 	silent := &graphAsk{targets: `{"targets":[]}`}
@@ -935,14 +946,16 @@ func TestPlanGraphRouteWithoutAnAnswer(t *testing.T) {
 		t.Errorf("a goal no page is on: %v", err)
 	}
 	// A wiki with one page to learn is the route, and the model is not asked
-	// which page the goal is met by.
+	// which page the goal is met by — only what to call it.
 	one := &LearningGraph{Pages: []*LearningPage{{Slug: "only", Title: "唯一的页面", Teachable: true}}}
 	if plan, err := PlanGraphRoute(t.Context(), GraphPlanRequest{
 		PathID: "path-1", Goal: "anything", Graph: one, AskTargets: silent.ask,
 	}); err != nil || len(plan.Modules) != 1 || plan.Modules[0].KnowledgePoints[0].Page.Slug != "only" {
 		t.Errorf("one page: %v %+v", err, plan)
 	}
-	if len(silent.asked) != 1 {
-		t.Errorf("asked %d times about the pages of a one-page wiki", len(silent.asked))
+	for _, prompt := range silent.asked {
+		if strings.Contains(prompt, "Decide which pages") && strings.Contains(prompt, `"slug":"only"`) {
+			t.Errorf("asked which page a one-page wiki is on:\n%s", prompt)
+		}
 	}
 }

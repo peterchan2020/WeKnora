@@ -135,6 +135,21 @@ test('where nothing can be done from the card, the notice explains and offers no
   }
 })
 
+test('a route with nothing after it to go on to is no failure: said as information, with a way to adjust the route', (t) => {
+  const view = host()
+  const notice = mount(t,
+    failureOf(failed('nothing_to_continue', { action: 'continue', continue_route: true, path_id: 'path-1' })),
+    { host: view, request: '跳过这条路线已经讲到的内容，从它结束的地方继续向后设计' })
+  assert.equal(notice.tone, 'info')
+  assert.equal(notice.key, 'agentStream.mastery.route.notice.nothingToContinue')
+  assert.deepEqual(Array.from(notice.offers, (offer: { label: string }) => offer.label), ['agentStream.mastery.route.adjust'])
+  notice.offers[0].run()
+  assert.deepEqual(view.calls, [['refill', 'agentStream.mastery.route.adjustPrefix']])
+  // A view with no composer to put words in explains and stops there.
+  const bare = mount(t, failureOf(failed('nothing_to_continue', { action: 'continue', path_id: 'path-1' })), { host: null })
+  assert.equal(bare.offers.length, 0)
+})
+
 test('a view that offers nothing explains and stops there', (t) => {
   const notice = mount(t, failureOf(failed('sources_missing', { goal: 'g' })), { host: null })
   assert.equal(notice.host, undefined)

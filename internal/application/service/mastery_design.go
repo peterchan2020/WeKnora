@@ -80,10 +80,21 @@ func (s *masteryService) DesignPath(ctx context.Context, tenantID uint64, userID
 	if current != nil {
 		userID = current.UserID
 	}
+	// A route goes on from the one the session is on; with none, there is
+	// nowhere to go on from.
+	if request.Continue && current == nil {
+		return nil, interfaces.ErrMasteryNothingToContinue
+	}
 	instructions := strings.TrimSpace(request.Instructions)
+	if request.Continue && instructions == "" {
+		// Asked from a card's button, there are no words of the learner's: the
+		// design is told what the button asked.
+		instructions = mastery.ContinueRequest(types.LanguageFromContextOrDefault(ctx))
+	}
 	revise := current != nil && !request.Restart && instructions != ""
-	// A draft has its outline replaced in place: nothing was studied on it.
-	inPlace := current != nil && current.Status == types.MasteryPathDraft
+	// A draft has its outline replaced in place: nothing was studied on it. A
+	// route that goes on from it is a route of its own, draft or not.
+	inPlace := current != nil && current.Status == types.MasteryPathDraft && !request.Continue
 
 	goal := strings.TrimSpace(request.Goal)
 	if current != nil && goal == "" {
@@ -95,6 +106,47 @@ func (s *masteryService) DesignPath(ctx context.Context, tenantID uint64, userID
 	name := strings.TrimSpace(request.Name)
 	if current != nil && name == "" && inPlace {
 		name = current.Name
+	}
+
+	// The route the session is on and the routes before it, as this design is
+	// told of them and leaves their pages out. A route designed again goes on
+	// from where its last design did — from the routes before it, not from its
+	// own pages, which it designs again.
+	var progress *mastery.LearningProgress
+	var before *mastery.RouteBefore
+	if current != nil {
+		var err error
+		if progress, err = s.LoadState(ctx, tenantID, current.ID); err != nil {
+			logger.Warnf(ctx, "[Mastery] the route of path %s could not be read for the design that goes on "+
+				"from it: %v", current.ID, err)
+			progress = nil
+		}
+		if !request.Restart || len(progressCoveredBefore(progress)) > 0 {
+			// A change asked in the learner's words is not going on by itself:
+			// that is for the model the words are put to to read. Designed
+			// again, a route still goes on from the routes before it — and
+			// is laid out again: what comes next is put to the model to
+			// choose from, where a route that simply goes on takes the next
+			// stretch of the same program.
+			goOn := request.Continue || request.Restart
+			before = &mastery.RouteBefore{Name: current.Name, Progress: progress, Continue: goOn,
+				Redesign: request.Restart, Revised: inPlace}
+			if progress != nil {
+				before.Plan = progress.RoutePlan
+			}
+			before.Covered = mastery.RouteCoverage(progress)
+			switch {
+			case request.Restart:
+				// Only what the routes before it covered: its own pages are
+				// this design's to lay out again.
+				before.Covered, before.Progress = progressCoveredBefore(progress), nil
+			case inPlace:
+				// A draft revised in place was never studied: its own pages are
+				// this design's to lay out again too, and only what the routes
+				// before it covered is had.
+				before.Covered = progressCoveredBefore(progress)
+			}
+		}
 	}
 
 	// A session on no path has nothing to fall back on: what the turn bound is
@@ -143,7 +195,8 @@ func (s *masteryService) DesignPath(ctx context.Context, tenantID uint64, userID
 	// A knowledge base whose wiki has a learning graph has its route cut from
 	// the graph; whatever else is bound, or a graph not there to cut from,
 	// has the route designed from a skeleton as before.
-	design, learningGraph, err := s.designFromLearning(ctx, model, request.Models, pathID, goal, instructions, materials)
+	design, learningGraph, onGraph, err := s.designFromLearning(ctx, model, request.Models, pathID, goal,
+		instructions, materials, before, request.NotRequired)
 	if err != nil {
 		return nil, err
 	}
@@ -152,6 +205,10 @@ func (s *masteryService) DesignPath(ctx context.Context, tenantID uint64, userID
 		if name == "" && design.Name != "" {
 			name = design.Name
 		}
+	} else if request.Continue && onGraph {
+		// The graph was there to cut from, and nothing was left after the routes
+		// before: a skeleton would only lay their beginning out again.
+		return nil, interfaces.ErrMasteryNothingToContinue
 	} else {
 		outline := s.groundMaterials(ctx, tenantID, materials, goal)
 		if len(outline.Documents) == 0 && len(outline.Themes) == 0 && len(outline.Excerpts) == 0 {
@@ -177,6 +234,7 @@ func (s *masteryService) DesignPath(ctx context.Context, tenantID uint64, userID
 		if revise {
 			designRequest.Revision = &mastery.OutlineRevision{
 				Request: instructions, Route: s.routeBrief(ctx, tenantID, current.ID),
+				Continue: request.Continue,
 			}
 		}
 		design, err = mastery.DesignOutline(ctx, pathID, designRequest)
@@ -187,14 +245,47 @@ func (s *masteryService) DesignPath(ctx context.Context, tenantID uint64, userID
 				sessionID, model.GetModelID(), err)
 			return nil, fmt.Errorf("%w: %w", interfaces.ErrMasteryOutlineUnavailable, err)
 		}
+		design.Continued = design.Continued || request.Continue
 	}
 
+	// A route of its own goes on from the one the session is on: asked for as
+	// such, or read as going on by the model the learner's words were put to.
+	// The latter was designed under the draft's id before that was read, and is
+	// given the ids of the path it is filed at instead.
+	own := design.Continued && !request.Restart
+	// A draft the learner asked, in their own words, to leave behind was never
+	// studied; the route that goes on from it leaves its pages out as though it
+	// had been, so the routes that go on from that one leave them out too.
+	skippedDraft := own && inPlace
+	if own && inPlace {
+		pathID = s.newID()
+		mastery.ReidentifyModules(design.Modules, pathID)
+		inPlace = false
+	}
 	var path *types.MasteryPath
 	if inPlace {
 		path, err = s.replaceOutline(ctx, tenantID, current.ID, goal, instructions, materials, design)
 	} else {
+		lineage := routeLineage{}
+		if current != nil {
+			switch {
+			case own:
+				covered := before.Covered
+				if skippedDraft {
+					covered = mastery.RouteCoverage(progress)
+				}
+				lineage = routeLineage{continuedFrom: current.ID, coveredBefore: covered}
+			default:
+				// Designed again, or revised beside the one studied: it goes on
+				// from where that one did.
+				lineage = progressLineage(progress)
+			}
+		}
+		// A route cut from a learning graph was cut for a program of its own,
+		// which its routes go on from.
+		lineage.plan = design.Route
 		path, err = s.createPath(ctx, tenantID, userID, materials, name, goal, design,
-			func() string { return pathID })
+			func() string { return pathID }, lineage)
 		if err == nil {
 			s.recordOutline(ctx, tenantID, path.ID, design)
 		}
@@ -225,46 +316,82 @@ func (s *masteryService) DesignPath(ctx context.Context, tenantID uint64, userID
 // a route is never designed from a base's files because its graph was not
 // ready. The design is nil — with no error — when the route is to be designed
 // from a skeleton instead: other material is bound, the wiki holds no page to
-// learn, or no route came off the graph.
+// learn, or no route came off the graph. onGraph says whether a graph was
+// there to cut from at all. before is the route the conversation is on and the
+// routes before it, whose pages the route leaves out (see PlanGraphRoute);
+// notRequired names pages the learner said they do not need.
 func (s *masteryService) designFromLearning(ctx context.Context, model chat.Chat, models types.MasteryModels,
-	pathID, goal, instructions string, materials *designMaterials,
-) (design *mastery.DesignedOutline, learningGraph string, err error) {
+	pathID, goal, instructions string, materials *designMaterials, before *mastery.RouteBefore, notRequired []string,
+) (design *mastery.DesignedOutline, learningGraph string, onGraph bool, err error) {
 	if s.learning == nil || len(materials.Bases) != 1 || len(materials.Sources) != 1 {
-		return nil, "", nil
+		return nil, "", false, nil
 	}
 	base := materials.Bases[0]
 	graph, standing, err := s.learning.RouteGraph(ctx, base.ID)
 	if err != nil {
 		logger.Warnf(ctx, "[Mastery] the learning graph of knowledge base %s could not be read, so the route "+
 			"will be designed from its skeleton: %v", base.ID, err)
-		return nil, "", nil
+		return nil, "", false, nil
 	}
 	if graph == nil {
-		return nil, standing, nil
+		return nil, standing, false, nil
 	}
 	candidates, _ := s.learning.Candidates(ctx, base.ID, goal, graph, masteryLearningCandidates)
-	ask := learningAsk(model, models)
-	plan, err := mastery.PlanGraphRoute(ctx, mastery.GraphPlanRequest{
-		PathID: pathID, Goal: goal, Request: instructions,
-		Language: types.LanguageFromContextOrDefault(ctx), Graph: graph, Candidates: candidates,
-		AskTargets: ask, AskNaming: ask,
-	})
-	if err != nil {
-		if ctx.Err() != nil {
-			return nil, "", ctx.Err()
-		}
-		logger.Warnf(ctx, "[Mastery] no route could be cut from the learning graph of knowledge base %s, "+
-			"model %s: %v", base.ID, model.GetModelID(), err)
-		return nil, "", nil
-	}
 	pages := map[string]*mastery.LearningPage{}
 	for _, page := range graph.Teachable() {
 		pages[page.Slug] = page
 	}
+	language := types.LanguageFromContextOrDefault(ctx)
+	plan, err := mastery.PlanGraphRoute(ctx, mastery.GraphPlanRequest{
+		PathID: pathID, Goal: goal, Request: instructions,
+		Language: language, Graph: graph, Candidates: candidates,
+		NotRequired: notRequired, AskTargets: learningAsk(model, models), Before: before,
+		// Where the turn's web search is on, the pages are weighed against the
+		// syllabus of the goal, looked up on the web once for it.
+		Weigh: s.syllabusWeigher(ctx, base, goal, language, pages, masteryAsk(model, models), models.Search),
+	})
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, "", true, ctx.Err()
+		}
+		logger.Warnf(ctx, "[Mastery] no route could be cut from the learning graph of knowledge base %s, "+
+			"model %s: %v", base.ID, model.GetModelID(), err)
+		return nil, "", true, nil
+	}
 	return &mastery.DesignedOutline{
 		Modules: plan.Modules, Name: plan.Name, Description: plan.Description, Replies: plan.Replies,
-		Learning: plan.Plan, Pages: pages,
-	}, standing, nil
+		Learning: plan.Plan, Pages: pages, Continued: plan.SkipCovered,
+		Route: plan.Route, LeadsTo: plan.LeadsTo, Reaches: plan.Reaches, LeftOut: plan.LeftOut,
+		Weighed: plan.Weighed,
+	}, standing, true, nil
+}
+
+// routeLineage is where a new route stands to the routes before it: what a
+// route designed on from another carries, empty on every other.
+type routeLineage struct {
+	continuedFrom string
+	coveredBefore []string
+	// plan is what the routes of a program were cut for, on a route cut from a
+	// learning graph.
+	plan *mastery.RoutePlan
+}
+
+// progressCoveredBefore is the pages the routes before a route covered, as its
+// progress keeps them; none on a route that could not be read.
+func progressCoveredBefore(progress *mastery.LearningProgress) []string {
+	if progress == nil {
+		return nil
+	}
+	return progress.CoveredBefore
+}
+
+// progressLineage is a route's standing to the routes before it, for the route
+// designed again or revised beside it to carry on.
+func progressLineage(progress *mastery.LearningProgress) routeLineage {
+	if progress == nil {
+		return routeLineage{}
+	}
+	return routeLineage{continuedFrom: progress.ContinuedFrom, coveredBefore: progress.CoveredBefore, plan: progress.RoutePlan}
 }
 
 // learningAsk is how the replies that plan a route cut from a learning graph
@@ -272,10 +399,9 @@ func (s *masteryService) designFromLearning(ctx context.Context, model chat.Chat
 // and — on a route that covers a great deal — its milestones and the series of
 // each, a few of the last at the same time.
 func learningAsk(model chat.Chat, models types.MasteryModels) func(context.Context, string) (string, error) {
-	call := models.OutlineCall(masteryOutlineCall)
+	ask := masteryAsk(model, models)
 	return func(ctx context.Context, prompt string) (string, error) {
-		return completeJSON(ctx, model, masteryOutlinePurpose, call,
-			[]chat.Message{{Role: "user", Content: prompt}})
+		return ask(ctx, masteryOutlinePurpose, prompt)
 	}
 }
 
@@ -831,6 +957,8 @@ func (s *masteryService) replaceOutline(ctx context.Context, tenantID uint64, pa
 		mastery.ReplaceModules(tx.Progress(), design.Modules)
 		tx.Progress().CurrentModuleID, tx.Progress().CurrentKpIndex = design.Modules[0].ID, 0
 		tx.Progress().PrerequisiteGating = design.Learning != nil
+		// Laid out again, the route is cut for a program of its own again.
+		tx.Progress().RoutePlan = design.Route
 		if design.Opening != "" {
 			tx.Progress().Opening = design.Opening
 		}
@@ -896,7 +1024,25 @@ func (s *masteryService) pathDesign(ctx context.Context, tenantID uint64, userID
 		DiscardedModules: discarded, Coverage: masteryCoverage(design.Coverage),
 		UnavailableSources: unavailable, Learning: masteryLearning(design),
 		LearningGraph: learningGraph,
+		Continuation:  s.continuationOf(ctx, tenantID, path.ID),
 	}, nil
+}
+
+// continuationOf is how a path stands to the route it goes on from, as its
+// card tells of it: nil on a route that goes on from none.
+func (s *masteryService) continuationOf(ctx context.Context, tenantID uint64, pathID string,
+) *types.MasteryContinuation {
+	progress, err := s.LoadState(ctx, tenantID, pathID)
+	if err != nil || progress == nil || progress.ContinuedFrom == "" {
+		return nil
+	}
+	continuation := &types.MasteryContinuation{
+		FromPathID: progress.ContinuedFrom, CoveredPages: len(progress.CoveredBefore),
+	}
+	if from, err := s.paths.GetPath(ctx, tenantID, progress.ContinuedFrom); err == nil && from != nil {
+		continuation.FromName = from.Name
+	}
+	return continuation
 }
 
 // masteryLearning is a route's learning graph as its card reads it: nil for a
@@ -924,6 +1070,16 @@ func masteryLearning(design *mastery.DesignedOutline) *types.MasteryLearningRout
 	for _, slug := range plan.Omitted {
 		route.Omitted = append(route.Omitted, page(slug))
 	}
+	// Where the route is going: the page the path leads to, the stops of the
+	// mainline it reaches, and the pages the learner said they do not need.
+	route.LeadsTo = design.LeadsTo
+	for _, stop := range design.Reaches {
+		route.Stops = append(route.Stops, types.MasteryPageRef{Slug: stop.Slug, Title: stop.Title})
+	}
+	for _, left := range design.LeftOut {
+		route.LeftOut = append(route.LeftOut, types.MasteryPageRef{Slug: left.Slug, Title: left.Title})
+	}
+	route.Weighed = design.Weighed
 	return route
 }
 

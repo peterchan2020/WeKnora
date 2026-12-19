@@ -1444,6 +1444,8 @@ export default {
         adjustPrefix: '调整路线：',
         redesign: '重新设计',
         redesignMessage: '重新设计学习路线',
+        continue: '继续向后设计',
+        continueMessage: '跳过这条路线已经讲到的内容，从它结束的地方继续向后设计',
         progress: '查看进度',
         progressQuestion: '看一下学习进度',
         current: '当前：{where}',
@@ -1461,6 +1463,8 @@ export default {
         version: '第 {version} 版',
         changed: '这一版按你的要求调整：{request}',
         superseded: '学习路线 · 第 {version} 版，已被第 {by} 版替代',
+        continues: '承接「{name}」之后，跳过 {count} 个已覆盖页面',
+        continued: '学习路线「{name}」· 后面接着「{next}」',
         dock: '学习路线待确认',
         bindMention: '知识库或文件',
         bindAttachment: '上传附件',
@@ -1501,6 +1505,10 @@ export default {
           failed: {
             title: '这次没能完成操作',
             body: '路线没有变化。可以再试一次；如果仍然不行，就重新设计一条。'
+          },
+          nothingToContinue: {
+            title: '这条路线之后没有可以继续的内容',
+            body: '资料里能学的页面都已经排进这条路线或之前的路线了，后面没有新的内容可排。想换一种学法，可以调整这条路线。'
           }
         }
       }

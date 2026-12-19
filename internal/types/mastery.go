@@ -1,6 +1,7 @@
 package types
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"math"
@@ -42,6 +43,10 @@ const (
 	// MasteryPathActionCover designs the route the card showed again, so that
 	// the documents it left out are given a place.
 	MasteryPathActionCover = "cover"
+	// MasteryPathActionContinue designs the route that goes on from where the
+	// one the card showed ends, as a route of its own: what that one covered
+	// is left as it is.
+	MasteryPathActionContinue = "continue"
 )
 
 // MasterySource is one of the materials a path was designed from, named as
@@ -128,7 +133,7 @@ func (a *MasteryPathAction) Normalize() *MasteryPathAction {
 	}
 	action := &MasteryPathAction{Action: strings.TrimSpace(a.Action), PathID: strings.TrimSpace(a.PathID)}
 	switch action.Action {
-	case MasteryPathActionStart, MasteryPathActionRedesign:
+	case MasteryPathActionStart, MasteryPathActionRedesign, MasteryPathActionContinue:
 	case MasteryPathActionCover:
 		// Asking for files to be covered names them: an action that names
 		// none asks nothing. The first forty are taken, as a design is told.
@@ -229,10 +234,19 @@ func (c *MasteryConfig) Validate() error {
 // the model tutoring the turn; Settings is what its agent holds, nil for an
 // agent that holds nothing. A call made with neither — a route drafted over
 // REST, from no conversation — falls back to the workspace's utility model.
+// Search looks the syllabus of a route's goal up on the web, where the turn's
+// web search is on; nil where it is off.
 type MasteryModels struct {
 	Chat     string
 	Settings *MasteryConfig
+	Search   MasterySearch
 }
+
+// MasterySearch is one web search: what the web has on a query, the max results
+// most. It is how the pages of a route are weighed against the syllabus of its
+// goal (see mastery.Syllabus); nil is nowhere to look, and the route is cut by
+// its knowledge base's graph alone.
+type MasterySearch func(ctx context.Context, query string, max int) ([]*WebSearchResult, error)
 
 // Outline is the model that designs a route, and reads an image for it: the
 // agent's own choice, else the tutor's model.
@@ -320,6 +334,15 @@ type MasteryDesignRequest struct {
 	// to give a region to: that route's coverage, sent when the learner asks
 	// for them to be covered. Forty at most are named.
 	MustCover []string
+	// Continue designs a new route that goes on from where the route the
+	// session is on ends: the pages that route and the routes before it
+	// covered are left out, and the route is designed from what comes after
+	// them. That route stands as it is.
+	Continue bool
+	// NotRequired names wiki pages the learner said they do not need, by title
+	// or by slug: no route goes on to them, and the route designed shows them
+	// as not required.
+	NotRequired []string
 	// Materials is what the turn bound. A revision of a route the session is
 	// already on falls back to that route's own sources when it bound nothing.
 	Materials *MasteryMaterials
@@ -582,6 +605,19 @@ type MasteryPathDesign struct {
 	// when the route does not come from a wiki: MasteryLearningGraphStale or
 	// MasteryLearningGraphPending.
 	LearningGraph string `json:"learning_graph,omitempty"`
+	// Continuation says the route goes on from one the learner already has:
+	// which, and what its pages left out. Nil on every other route.
+	Continuation *MasteryContinuation `json:"continuation,omitempty"`
+}
+
+// MasteryContinuation is a route's standing to the route it goes on from.
+type MasteryContinuation struct {
+	// FromPathID and FromName are that route.
+	FromPathID string `json:"from_path_id"`
+	FromName   string `json:"from_name"`
+	// CoveredPages is how many wiki pages the routes before this one already
+	// put on a route, and this one leaves out.
+	CoveredPages int `json:"covered_pages"`
 }
 
 // How a knowledge base's learning graph stood when a route was designed from
@@ -610,6 +646,18 @@ type MasteryLearningRoute struct {
 	// Omitted are pages the targets need first that the route had no room for,
 	// weakest first.
 	Omitted []MasteryPageRef `json:"omitted"`
+	// LeadsTo is the page the path this route is a stretch of leads to, and
+	// Stops the stops of the mainline the route reaches, in their order: where
+	// the route is going. Empty where it leads to no page.
+	LeadsTo string           `json:"leads_to,omitempty"`
+	Stops   []MasteryPageRef `json:"stops,omitempty"`
+	// LeftOut are the pages the learner said they do not need, which the route
+	// shows at its end as not required.
+	LeftOut []MasteryPageRef `json:"left_out,omitempty"`
+	// Weighed is how many pages the route's path was ordered by a syllabus of
+	// the goal weighs — looked up on the web where the learner's search is on;
+	// 0 where the graph alone ordered it.
+	Weighed int `json:"weighed,omitempty"`
 }
 
 // MasteryPageRelation is one requires edge of a route, between wiki pages.

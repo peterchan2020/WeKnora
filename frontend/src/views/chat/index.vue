@@ -2080,6 +2080,11 @@ const startMasteryRoute = (pathId: string) => (masteryBusy.value || !pathId)
 const redesignMasteryRoute = (pathId: string) => (masteryBusy.value || !pathId)
     ? false
     : sendMasteryTurn(t('agentStream.mastery.route.redesignMessage'), { action: 'redesign', path_id: pathId });
+// Going on from the route skips what it covers: the engine designs what comes
+// after it as a route of its own, and the one on the card stands as it is.
+const continueMasteryRoute = (pathId: string) => (masteryBusy.value || !pathId)
+    ? false
+    : sendMasteryTurn(t('agentStream.mastery.route.continueMessage'), { action: 'continue', path_id: pathId });
 // The files a route left out are asked for by the card's own names: the turn
 // the engine opens by designing the route again with them in mind. The line
 // names the first few; the request carries them all.
@@ -2122,6 +2127,7 @@ provide(masteryCardHostKey, {
     start: startMasteryRoute,
     redesign: redesignMasteryRoute,
     cover: coverMasteryRoute,
+    continueRoute: continueMasteryRoute,
     openPage: openMasteryPage,
     say: (text) => (masteryBusy.value || !text?.trim()) ? false : sendMasteryTurn(text, undefined),
     refill: (text) => {

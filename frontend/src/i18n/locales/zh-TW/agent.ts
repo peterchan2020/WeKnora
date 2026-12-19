@@ -1444,6 +1444,8 @@ export default {
         adjustPrefix: '調整路線：',
         redesign: '重新設計',
         redesignMessage: '重新設計學習路線',
+        continue: '繼續向後設計',
+        continueMessage: '跳過這條路線已經講到的內容，從它結束的地方繼續向後設計',
         progress: '查看進度',
         progressQuestion: '看一下學習進度',
         current: '目前：{where}',
@@ -1461,6 +1463,8 @@ export default {
         version: '第 {version} 版',
         changed: '這一版按你的要求調整：{request}',
         superseded: '學習路線 · 第 {version} 版，已被第 {by} 版替代',
+        continues: '承接「{name}」之後，跳過 {count} 個已涵蓋頁面',
+        continued: '學習路線「{name}」· 後面接著「{next}」',
         dock: '學習路線待確認',
         bindMention: '知識庫或檔案',
         bindAttachment: '上傳附件',
@@ -1501,6 +1505,10 @@ export default {
           failed: {
             title: '這次沒能完成操作',
             body: '路線沒有變化。可以再試一次；如果仍然不行，就重新設計一條。'
+          },
+          nothingToContinue: {
+            title: '這條路線之後沒有可以繼續的內容',
+            body: '資料裡能學的頁面都已經排進這條路線或之前的路線了，後面沒有新的內容可排。想換一種學法，可以調整這條路線。'
           }
         }
       }

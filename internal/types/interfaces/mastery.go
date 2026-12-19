@@ -32,6 +32,9 @@ var (
 	// ErrMasteryOutlineUnavailable is material no route could be designed for:
 	// the model was asked, and never answered a valid one.
 	ErrMasteryOutlineUnavailable = errors.New("no learning route could be designed from the material")
+	// ErrMasteryNothingToContinue is a route asked to go on from one the
+	// learner already has, with no page left after it to design from.
+	ErrMasteryNothingToContinue = errors.New("nothing is left after the route to go on to")
 )
 
 // MasteryPathTx is one unit of work over a mastery path, and the engine's

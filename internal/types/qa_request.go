@@ -25,11 +25,13 @@ func MasteryRouteActionQuestion(action, locale string) string {
 		MasteryPathActionStart:    `I pressed "Start learning" on the route's card.`,
 		MasteryPathActionRedesign: `I pressed "Redesign the route" on the route's card.`,
 		MasteryPathActionCover:    `I pressed "Cover these files too" on the route's card.`,
+		MasteryPathActionContinue: `I pressed "Go on from this route" on the route's card.`,
 	}
 	if strings.HasPrefix(locale, "zh") {
 		pressed[MasteryPathActionStart] = "我在路线卡片上点了「开始学习」。"
 		pressed[MasteryPathActionRedesign] = "我在路线卡片上点了「重新设计」。"
 		pressed[MasteryPathActionCover] = "我在路线卡片上点了「把这些文件也覆盖」。"
+		pressed[MasteryPathActionContinue] = "我在路线卡片上点了「继续向后设计」。"
 	}
 	return pressed[action]
 }

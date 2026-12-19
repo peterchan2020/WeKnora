@@ -53,10 +53,6 @@ const (
 // ErrNoLearningTargets is a plan asked for pages the graph does not hold.
 var ErrNoLearningTargets = errors.New("the learning graph holds none of the pages asked for")
 
-// ErrLearningRouteEmpty is a plan that came to no objective: nothing the
-// targets need is something to learn.
-var ErrLearningRouteEmpty = errors.New("no learning objective could be planned from the learning graph")
-
 // PageRef is the wiki page an objective teaches, and the idea of it the
 // objective is.
 type PageRef struct {
@@ -389,19 +385,6 @@ func LearningFingerprint(pages []*LearningPage) string {
 	return hex.EncodeToString(digest.Sum(nil))
 }
 
-// PlanOptions is what a route is cut for.
-type PlanOptions struct {
-	// Targets are the slugs of the pages the learner asked to learn.
-	Targets []string
-	// ModuleLimit and ObjectiveLimit bound the route; 0 is the engine's
-	// ceiling for each.
-	ModuleLimit, ObjectiveLimit int
-	// MaterialOrder says the learner asked to follow the material's own order
-	// (a book from its first page): the route then runs in that order, and
-	// what a page needs first is not put before it.
-	MaterialOrder bool
-}
-
 // PlannedIdea is one objective of a planned route: an idea, and the page it is
 // from.
 type PlannedIdea struct {
@@ -437,157 +420,14 @@ type LearningPlan struct {
 	// for: weakest first. Empty when every page of the closure is on the
 	// route.
 	Omitted []string
-}
-
-// PlanLearningRoute cuts a route from a learning graph for a set of target
-// pages. The pages the targets need first are followed to the end, the
-// weakest of them dropped only when the route has no room for every one, and
-// the rest is read off the graph without a model: pages by layer, modules
-// within a layer, one objective per idea.
-func PlanLearningRoute(pages []*LearningPage, relations []LearningRelation, options PlanOptions,
-) (*LearningPlan, error) {
-	graph := map[string]*LearningPage{}
-	slugs := make([]string, 0, len(pages))
-	for _, page := range pages {
-		if page == nil || !page.Teachable || page.Slug == "" {
-			continue
-		}
-		if graph[page.Slug] == nil {
-			slugs = append(slugs, page.Slug)
-		}
-		graph[page.Slug] = page
-	}
-	sort.Strings(slugs)
-	targets := []string{}
-	for _, slug := range options.Targets {
-		if graph[slug] == nil {
-			continue
-		}
-		targets = append(targets, slug)
-	}
-	if len(targets) == 0 {
-		return nil, ErrNoLearningTargets
-	}
-	moduleLimit, objectiveLimit := options.ModuleLimit, options.ObjectiveLimit
-	if moduleLimit <= 0 {
-		moduleLimit = MaxModuleLimit
-	}
-	if objectiveLimit <= 0 {
-		objectiveLimit = MaxObjectivesPerModule
-	}
-	needs, _ := RemoveRequiresCycles(slugs, RequiresEdges(graph, relations))
-	layers := LearningLayers(slugs, needs)
-	closure, reach := PrerequisiteClosure(targets, needs)
-
-	// A target comes first, then what holds most firmly to one, then what is
-	// nearest to it; the material's own order and the slug settle the rest. A
-	// learner who asked for the material's order gets it before any of that.
-	rank := map[string]int{}
-	for index, slug := range targets {
-		rank[slug] = index
-	}
-	isTarget := func(slug string) bool {
-		_, asked := rank[slug]
-		return asked
-	}
-	ordered := append([]string{}, closure...)
-	byPriority := func(a, b string) bool {
-		if options.MaterialOrder && graph[a].Order != graph[b].Order {
-			return graph[a].Order < graph[b].Order
-		}
-		if isTarget(a) != isTarget(b) {
-			return isTarget(a)
-		}
-		if reach[a] != reach[b] {
-			return reach[a] > reach[b]
-		}
-		if layers[a] != layers[b] {
-			return layers[a] > layers[b]
-		}
-		if graph[a].Order != graph[b].Order {
-			return graph[a].Order < graph[b].Order
-		}
-		return a < b
-	}
-	sort.SliceStable(ordered, func(i, j int) bool { return byPriority(ordered[i], ordered[j]) })
-
-	// Every page of the closure is on the route while the route has the ideas
-	// for it; what comes after the room ran out is left out.
-	budget := moduleLimit * objectiveLimit
-	selected := []string{}
-	ideas := 0
-	for _, slug := range ordered {
-		count := len(pageIdeas(graph[slug]))
-		if !isTarget(slug) && ideas+count > budget {
-			continue
-		}
-		selected = append(selected, slug)
-		ideas += count
-	}
-
-	// Modules are cut inside a layer, so none teaches across a step the
-	// learner has yet to take — unless the material's order was asked for, and
-	// then the material says what comes first. A route with more modules than
-	// it may hold gives up the page held least firmly, and whatever only it
-	// still needed.
-	if options.MaterialOrder {
-		layers = map[string]int{}
-		for _, slug := range selected {
-			layers[slug] = 0
-		}
-	}
-	var modules []PlannedModule
-	for {
-		modules = groupLearningPages(selected, graph, layers, objectiveLimit)
-		if len(modules) <= moduleLimit {
-			break
-		}
-		gave := ""
-		for _, slug := range selected {
-			if !isTarget(slug) && (gave == "" || byPriority(gave, slug)) {
-				gave = slug
-			}
-		}
-		if gave == "" {
-			break
-		}
-		kept := make([]string, 0, len(selected))
-		for _, slug := range selected {
-			if slug != gave {
-				kept = append(kept, slug)
-			}
-		}
-		selected = pruneToTargets(targets, kept, needs)
-	}
-	if len(selected) == 0 {
-		return nil, ErrLearningRouteEmpty
-	}
-
-	// What the targets need and the route left out reads weakest first.
-	onRoute := map[string]bool{}
-	omitted := []string{}
-	for _, slug := range selected {
-		onRoute[slug] = true
-	}
-	for _, slug := range closure {
-		if !onRoute[slug] {
-			omitted = append(omitted, slug)
-		}
-	}
-	sort.SliceStable(omitted, func(i, j int) bool { return reach[omitted[i]] < reach[omitted[j]] })
-	plan := &LearningPlan{
-		Modules: modules, Layers: map[string]int{}, Targets: targets,
-		Relations: []LearningRelation{}, Omitted: omitted,
-	}
-	for _, slug := range selected {
-		plan.Layers[slug] = layers[slug]
-		for _, edge := range needs[slug] {
-			if onRoute[edge.Target] {
-				plan.Relations = append(plan.Relations, edge)
-			}
-		}
-	}
-	return plan, nil
+	// Roles says of each page on the route what it is in the program the route
+	// is a stretch of (RoleMainline, RoleBranch, RoleRest, RoleNone), which is
+	// what its objectives ask of the learner (see roleRequirement). Empty on a
+	// route cut before there were programs: every objective asks for mastery.
+	Roles map[string]string
+	// Names are the modules as a model named them, in their order; a module
+	// the list does not reach, or that was left blank, is named after its pages.
+	Names []ModuleNaming
 }
 
 // pageIdeas is what a page is cut into: its ideas, or the page itself for one
@@ -599,79 +439,6 @@ func pageIdeas(page *LearningPage) []LearningIdea {
 	return page.Ideas
 }
 
-// groupLearningPages cuts pages into modules: by layer, then by the material's
-// order, a module closing before it would hold more than objectiveLimit ideas.
-// A page is never split; one with more ideas than a module holds is cut to
-// them.
-func groupLearningPages(selected []string, graph map[string]*LearningPage, layers map[string]int,
-	objectiveLimit int,
-) []PlannedModule {
-	order := append([]string{}, selected...)
-	sort.SliceStable(order, func(i, j int) bool {
-		a, b := order[i], order[j]
-		if layers[a] != layers[b] {
-			return layers[a] < layers[b]
-		}
-		if graph[a].Order != graph[b].Order {
-			return graph[a].Order < graph[b].Order
-		}
-		return a < b
-	})
-	modules := []PlannedModule{}
-	current := PlannedModule{Pages: []string{}, Ideas: []PlannedIdea{}}
-	for _, slug := range order {
-		ideas := pageIdeas(graph[slug])
-		if len(ideas) > objectiveLimit {
-			ideas = ideas[:objectiveLimit]
-		}
-		if len(current.Ideas) > 0 &&
-			(len(current.Ideas)+len(ideas) > objectiveLimit || layers[current.Pages[0]] != layers[slug]) {
-			modules = append(modules, current)
-			current = PlannedModule{Pages: []string{}, Ideas: []PlannedIdea{}}
-		}
-		current.Pages = append(current.Pages, slug)
-		for _, idea := range ideas {
-			current.Ideas = append(current.Ideas, PlannedIdea{Page: slug, Idea: idea})
-		}
-	}
-	if len(current.Ideas) > 0 {
-		modules = append(modules, current)
-	}
-	return modules
-}
-
-// pruneToTargets is the pages of kept that a target still needs: a page let go
-// takes with it whatever was on the route only for its sake.
-func pruneToTargets(targets, kept []string, needs map[string][]LearningRelation) []string {
-	allowed := map[string]bool{}
-	for _, slug := range kept {
-		allowed[slug] = true
-	}
-	reached := map[string]bool{}
-	queue := []string{}
-	for _, target := range targets {
-		if allowed[target] && !reached[target] {
-			reached[target] = true
-			queue = append(queue, target)
-		}
-	}
-	for index := 0; index < len(queue); index++ {
-		for _, edge := range needs[queue[index]] {
-			if allowed[edge.Target] && !reached[edge.Target] {
-				reached[edge.Target] = true
-				queue = append(queue, edge.Target)
-			}
-		}
-	}
-	pruned := []string{}
-	for _, slug := range kept {
-		if reached[slug] {
-			pruned = append(pruned, slug)
-		}
-	}
-	return pruned
-}
-
 // ModuleNaming is what a module of a planned route is called when a model
 // named it: empty where it did not, and the pages name it.
 type ModuleNaming struct {
@@ -681,9 +448,11 @@ type ModuleNaming struct {
 
 // MaterializePlan is a plan as the engine's modules and knowledge points: one
 // objective per idea, pointing at its page, and depending on the objectives of
-// the pages its page needs first. names names the modules a model gave a name
-// to, in order; the rest are named after their pages. pathID is the path the
-// ids are made from.
+// the pages its page needs first. What each objective asks of the learner is
+// what its page is in the program (see LearningPlan.Roles); a page of no role
+// asks for mastery. names names the modules a model gave a name to, in order;
+// the rest are named after their pages. pathID is the path the ids are made
+// from.
 func MaterializePlan(pathID string, plan *LearningPlan, pages map[string]*LearningPage,
 	names []ModuleNaming,
 ) ([]*LearningModule, error) {
@@ -726,6 +495,9 @@ func MaterializePlan(pathID string, plan *LearningPlan, pages map[string]*Learni
 			if allowedKnowledgeType(string(item.Idea.Type)) {
 				knowledge.Type = item.Idea.Type
 			}
+			if requirement, asks := roleRequirement(plan.Roles[item.Page]); asks {
+				knowledge.MasteryRequirement = requirement
+			}
 			module.KnowledgePoints = append(module.KnowledgePoints, knowledge)
 		}
 		modules = append(modules, module)
@@ -755,16 +527,29 @@ func MaterializePlan(pathID string, plan *LearningPlan, pages map[string]*Learni
 	return modules, nil
 }
 
+// planNamePages is how many pages name a module no model gave a name to.
+const planNamePages = 3
+
 // planModuleName is a module's name when no model gave it one: its pages, by
-// title.
+// title — the first planNamePages where there are more, and an ellipsis for the
+// rest, so that the name stays a name.
 func planModuleName(planned PlannedModule, pages map[string]*LearningPage) string {
-	titles := make([]string, 0, len(planned.Pages))
+	titles, more := []string{}, 0
 	for _, slug := range planned.Pages {
-		if pages[slug] != nil {
-			titles = append(titles, clampRunes(PyStrip(pages[slug].Title), planTitleRunes))
+		if pages[slug] == nil {
+			continue
 		}
+		if len(titles) == planNamePages {
+			more++
+			continue
+		}
+		titles = append(titles, clampRunes(PyStrip(pages[slug].Title), planTitleRunes))
 	}
-	return clampRunes(strings.Join(titles, " · "), planNameRunes)
+	name := strings.Join(titles, " · ")
+	if more > 0 {
+		name += " …"
+	}
+	return clampRunes(name, planNameRunes)
 }
 
 // planModuleObjective is a module's objective when no model gave it one: what

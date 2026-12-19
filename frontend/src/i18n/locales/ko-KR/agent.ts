@@ -1444,6 +1444,8 @@ export default {
         adjustPrefix: '경로 조정: ',
         redesign: '다시 설계',
         redesignMessage: '학습 경로를 다시 설계해 줘',
+        continue: '이어서 설계하기',
+        continueMessage: '이 경로에서 다루는 내용은 건너뛰고, 끝나는 곳부터 이어서 설계해 줘',
         progress: '진도 보기',
         progressQuestion: '학습 진도를 보여 줘',
         current: '현재: {where}',
@@ -1461,6 +1463,8 @@ export default {
         version: '{version}판',
         changed: '이 판은 요청대로 조정했습니다: {request}',
         superseded: '학습 경로 · {version}판, {by}판으로 대체됨',
+        continues: '"{name}" 뒤를 이어감 · 이미 다룬 페이지 {count}개는 건너뜀',
+        continued: '학습 경로 "{name}" · 뒤에 "{next}"가 이어짐',
         dock: '학습 경로 확인 대기',
         bindMention: '지식 베이스 또는 파일',
         bindAttachment: '첨부 파일 업로드',
@@ -1501,6 +1505,10 @@ export default {
           failed: {
             title: '이번에는 작업을 완료하지 못했습니다',
             body: '경로는 바뀌지 않았습니다. 다시 시도하거나, 그래도 안 되면 새로 설계하세요.'
+          },
+          nothingToContinue: {
+            title: '이 경로 뒤에 이어질 내용이 없습니다',
+            body: '자료에서 배울 수 있는 페이지가 이 경로나 앞선 경로에 모두 들어 있어, 뒤에 새로 설계할 내용이 없습니다. 다르게 배우고 싶다면 이 경로를 조정할 수 있습니다.'
           }
         }
       }

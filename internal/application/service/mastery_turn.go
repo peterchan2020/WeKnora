@@ -37,16 +37,19 @@ func (s *agentService) openMasteryTurn(ctx context.Context, engine interfaces.Ag
 	}
 	// Designing a route takes as long as the model does, and it is done before
 	// the engine runs: the learner sees it being made, under the call the
-	// engine's result will arrive on. Covering the files a route left out is
-	// a design too.
+	// engine's result will arrive on. Covering the files a route left out is a
+	// design too, and so is going on from where it ends.
 	if action := config.MasteryPathAction; action != nil &&
-		(action.Action == types.MasteryPathActionRedesign || action.Action == types.MasteryPathActionCover) {
+		(action.Action == types.MasteryPathActionRedesign || action.Action == types.MasteryPathActionCover ||
+			action.Action == types.MasteryPathActionContinue) {
 		args := map[string]any{"action": action.Action}
 		switch action.Action {
 		case types.MasteryPathActionRedesign:
 			args["restart"] = true
 		case types.MasteryPathActionCover:
 			args["must_cover"] = action.Documents
+		case types.MasteryPathActionContinue:
+			args["continue_route"] = true
 		}
 		if action.PathID != "" {
 			args["path_id"] = action.PathID
@@ -73,7 +76,7 @@ func (s *agentService) openMasteryTurn(ctx context.Context, engine interfaces.Ag
 	// The tutor's own model judges what the stored key cannot settle, and
 	// designs a route — unless the agent chose another for either.
 	opening, err := s.masteryService.OpenTurn(ctx, tenantID, sessionID, messageID,
-		config.MasteryAnswer, config.MasterySkip, masteryModelsOf(config, chatModel), config.MasteryPathAction)
+		config.MasteryAnswer, config.MasterySkip, masteryModelsOf(config, chatModel, nil), config.MasteryPathAction)
 	if err != nil {
 		// A path that cannot be read never sinks the turn, as it does not
 		// upstream: the loop goes on without a snapshot and the tutor falls
@@ -159,11 +162,25 @@ func chatModelID(model chat.Chat) string {
 }
 
 // masteryModelsOf is how a run's mastery side calls reach a model: the agent's
-// settings over the tutor's own model.
-func masteryModelsOf(config *types.AgentConfig, model chat.Chat) types.MasteryModels {
-	models := types.MasteryModels{Chat: chatModelID(model)}
+// settings over the tutor's own model. search is the run's web search, where it
+// is on, for the syllabus of a route's goal to be looked up by; nil where it is
+// off.
+func masteryModelsOf(config *types.AgentConfig, model chat.Chat, search types.MasterySearch) types.MasteryModels {
+	models := types.MasteryModels{Chat: chatModelID(model), Search: search}
 	if config != nil {
 		models.Settings = config.Mastery
 	}
 	return models
+}
+
+// masterySearchOf is the run's web search as a mastery design looks a syllabus
+// up by: nil where the search is off or its provider is unavailable, and
+// nothing is looked up.
+func masterySearchOf(client interfaces.WebClient) types.MasterySearch {
+	if client == nil {
+		return nil
+	}
+	return func(ctx context.Context, query string, max int) ([]*types.WebSearchResult, error) {
+		return client.Search(ctx, types.WebSearchRequest{Query: query, MaxResults: max})
+	}
 }

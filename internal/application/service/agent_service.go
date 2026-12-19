@@ -1609,13 +1609,16 @@ func (s *agentService) registerTools(
 			tools.ToolMasterySkipQuestion, tools.ToolMasteryDeferObjective,
 			tools.ToolMasteryRepairQuestion:
 			// Each one finds the path from the session's own binding, and the
-			// tutor's model is the one that judges what a stored key cannot
-			// settle and designs a route — unless the agent chose another.
+			// tutor's model is the one that judges what the stored key cannot
+			// settle and designs a route — unless the agent chose another. A
+			// route designed where the web search is on is weighed against the
+			// syllabus of its goal looked up by the run's provider.
 			if s.masteryService == nil {
 				logger.Warnf(ctx, "Mastery tool %s not registered: this build has no mastery service", toolName)
 				continue
 			}
-			toolToRegister = tools.NewMasteryTool(toolName, s.masteryService, masteryModelsOf(config, chatModel))
+			toolToRegister = tools.NewMasteryTool(toolName, s.masteryService,
+				masteryModelsOf(config, chatModel, masterySearchOf(webClient)))
 
 		case tools.ToolShellExec, tools.ToolReadFile, tools.LegacyToolReadSkill, tools.LegacyToolExecuteSkillScript,
 			tools.ToolListSandboxFiles, tools.LegacyToolReadSandboxFile, tools.ToolWriteSandboxFile,

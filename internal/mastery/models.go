@@ -995,9 +995,25 @@ type LearningProgress struct {
 	// LastQuestion is, by objective id, the question that objective was asked
 	// last. One asked again has to be a new situation (see SameQuestion).
 	LastQuestion map[string]string `json:"last_question,omitempty"`
-	Version      int               `json:"version"`
-	CreatedAt    float64           `json:"created_at"`
-	UpdatedAt    float64           `json:"updated_at"`
+	// ContinuedFrom is the route this one goes on from: the path id of the
+	// route the learner asked to leave behind and have what comes after it
+	// designed — a route of its own, which stands as it was. Empty on every
+	// other route.
+	ContinuedFrom string `json:"continued_from,omitempty"`
+	// CoveredBefore are the wiki pages the routes before this one already put
+	// on a route, each once: what this one's design left out, and what a route
+	// designed on from this one leaves out as well — so asking to go on again
+	// and again keeps moving forward. Empty on a first route.
+	CoveredBefore []string `json:"covered_before,omitempty"`
+	// RoutePlan is what the routes of a program were cut for — the pages the
+	// goal is met by, the one of them the mainline leads to, and whether the
+	// learner asked for the material's own order — on a route cut from a
+	// learning graph: the route designed on from this one is the next stretch
+	// of the same program. Nil on every other route.
+	RoutePlan *RoutePlan `json:"route_plan,omitempty"`
+	Version   int        `json:"version"`
+	CreatedAt float64    `json:"created_at"`
+	UpdatedAt float64    `json:"updated_at"`
 }
 
 // NewLearningProgress builds an aggregate with the upstream defaults; now

@@ -63,3 +63,9 @@ miniprogram/project.private.config.json
 
 # Locally built BrowserSkill runtime and extension bundles
 /artifacts/browserskill/
+
+# 本地部署定制：不跟踪，防 merge 冲突（skip-worktree 已启用）
+docker-compose.yml
+docker-compose.searxng-dual.yml
+frontend/Dockerfile
+.bsk-cache/

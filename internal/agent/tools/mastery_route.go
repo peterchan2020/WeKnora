@@ -24,7 +24,12 @@ const masteryDesignDescription = "Design a learning route for what the learner w
 	"knowledge base, a file, an uploaded attachment or an image — and from nothing else: with nothing " +
 	"bound there is no route. Call it when the learner states what they want to master, with their words " +
 	"copied into goal; when, on a route already on their card, they ask to change it, with what they asked " +
-	"in instructions; or to design that route again from scratch, with restart. THE TURN ENDS HERE once a " +
+	"in instructions; to design that route again from scratch, with restart; or — when they ask to skip " +
+	"what that route covers and go on from where it ends — with continue_route, which designs what comes " +
+	"after it as a route of its own and leaves that one as it is. From a knowledge base the route is one " +
+	"stretch of everything there is to learn for the goal: design the next stretch only when the learner " +
+	"asks for it, with continue_route — never on your own. When the learner says they do not need some " +
+	"page, name it in not_required. THE TURN ENDS HERE once a " +
 	"route is on the card: what you wrote before the call is all the learner reads, and the route waits " +
 	"for them to confirm it or ask for a change."
 
@@ -50,18 +55,29 @@ var masteryDesignSchema = json.RawMessage(`{
       "type": "boolean",
       "description": "Design the route again from its goal and material, as it was never designed before. Default false."
     },
+    "continue_route": {
+      "type": "boolean",
+      "description": "The learner asked to skip what the route on their card covers and go on from where it ends: a new route is designed from what comes after it, and the one on the card stands as it is. Their words still go in instructions. Default false."
+    },
     "must_cover": {
       "type": "array",
       "items": { "type": "string" },
       "maxItems": 40,
       "description": "Names of documents the learner asked to see covered in the route, copied exactly as written — the files the previous route's card says it left out. Omit on a first design, and when they asked for nothing of the kind."
+    },
+    "not_required": {
+      "type": "array",
+      "items": { "type": "string" },
+      "maxItems": 40,
+      "description": "Wiki pages the learner said they do not need to learn, copied by the title the route's card shows for each. They are left out of this route and of every route that goes on from it, and the card shows them as not required. Omit when they asked for nothing of the kind."
     }
   }
 }`)
 
 // masteryDesignTimeout is how long designing a route may take: it reads the
 // material and waits on the model — asked twice for a route cut in one pass,
-// and once more per milestone for a large one, a few of those at a time.
+// and for a large one once to name it and its milestones, then once more per
+// milestone, a few of those at a time.
 const masteryDesignTimeout = 5 * time.Minute
 
 // ExecutionTimeout is how long this tool may run. Designing a route takes
@@ -84,14 +100,16 @@ func (t *MasteryTool) design(ctx context.Context, tenantID uint64, userID string
 		Goal:         strings.TrimSpace(masteryArgText(args, "goal")),
 		Instructions: strings.TrimSpace(masteryArgText(args, "instructions")),
 		Restart:      args["restart"] == true,
+		Continue:     args["continue_route"] == true,
 		MustCover:    masteryArgList(args, "must_cover"),
+		NotRequired:  masteryArgList(args, "not_required"),
 		Materials:    exec.MasteryMaterials,
 		Models:       t.models,
 		// The learner's own words, beside the tutor's summary of them: a route
 		// cut from a problem is cut from the attempt they wrote.
 		LearnerMessage: exec.UserQuery,
 	}
-	if request.Goal == "" {
+	if request.Goal == "" && !request.Continue {
 		// A first design is named by its goal; only a route already on the
 		// card can be revised or designed again without one.
 		binding, err := t.service.SessionPath(ctx, tenantID, exec.SessionID)
@@ -183,6 +201,12 @@ func MasteryDesignResult(design *types.MasteryPathDesign) *types.ToolResult {
 		"status": design.Status, "path_id": design.ID, "path_name": design.Name, "goal": design.Goal,
 		"module_count": len(design.Modules), "unplaced_themes": design.UnplacedThemes,
 	}
+	if continuation := design.Continuation; continuation != nil {
+		summary["goes_on_from"] = map[string]any{
+			"path_id": continuation.FromPathID, "path_name": continuation.FromName,
+			"pages_left_out": continuation.CoveredPages,
+		}
+	}
 	if notes := masteryDesignNotes(design); len(notes) > 0 {
 		summary["design_notes"] = notes
 	}
@@ -205,6 +229,13 @@ func MasteryDesignResult(design *types.MasteryPathDesign) *types.ToolResult {
 // a later turn reads the same of it. Empty when the design leaves nothing to say.
 func masteryDesignNotes(design *types.MasteryPathDesign) []string {
 	var notes []string
+	if continuation := design.Continuation; continuation != nil {
+		note := fmt.Sprintf("This route goes on from where the learner's route %q ends: it leaves out the %d page(s) "+
+			"that route and the routes before it already covered, and those stand as they are — any progress on them "+
+			"stays there. Say in a sentence where this route picks up.", continuation.FromName,
+			continuation.CoveredPages)
+		notes = append(notes, note)
+	}
 	if coverage := design.Coverage; coverage != nil && coverage.Reported && len(coverage.Missing) > 0 {
 		shown := make([]string, 0, min(len(coverage.Missing), masteryNamedLimit))
 		for _, missing := range coverage.Missing[:min(len(coverage.Missing), masteryNamedLimit)] {
@@ -235,9 +266,34 @@ func masteryDesignNotes(design *types.MasteryPathDesign) []string {
 		notes = append(notes, "This route was cut from the knowledge base's learning graph: each objective is one "+
 			"idea of a wiki page, the card names the pages, and what a page needs first comes before it. Say so "+
 			"in a sentence when you present the route.")
+		if route.LeadsTo != "" || len(route.Stops) > 0 {
+			note := "The route is one stretch of a longer path through the wiki, which runs from what is needed " +
+				"first to what needs it"
+			if stops := pageTitles(route.Stops, masteryNamedLimit); stops != "" {
+				note += ": this stretch reaches " + stops
+			}
+			if route.LeadsTo != "" {
+				note += fmt.Sprintf(", on the way to %q", route.LeadsTo)
+			}
+			note += ". The card marks what each page asks for: the stops of the path are to be mastered, the pages " +
+				"learned for their sake understood, the rest only heard of. Design the stretch that goes on from " +
+				"this one only when the learner asks for it — mastery_design_path with continue_route — and never " +
+				"on your own."
+			notes = append(notes, note)
+		}
+		if len(route.LeftOut) > 0 {
+			notes = append(notes, fmt.Sprintf("%d page(s) the learner said they do not need are on the card as not "+
+				"required, and no route goes on to them: %s. Do not teach them.", len(route.LeftOut),
+				pageTitles(route.LeftOut, masteryNamedLimit)))
+		}
 		if len(route.Omitted) > 0 {
 			notes = append(notes, fmt.Sprintf("%d page(s) the goal needs first had no room in this route — the card "+
 				"lists them: do not teach them as though they were on it.", len(route.Omitted)))
+		}
+		if route.Weighed > 0 {
+			notes = append(notes, "The pages of the path were weighed against the syllabus of the goal, looked up on "+
+				"the web as the learner's search is on: the path runs through what the syllabus treats as the core of "+
+				"the goal first, and the rest follows by how much it bears on it. Say so in a sentence.")
 		}
 		switch design.LearningGraph {
 		case types.MasteryLearningGraphStale:
@@ -250,6 +306,18 @@ func masteryDesignNotes(design *types.MasteryPathDesign) []string {
 		}
 	}
 	return notes
+}
+
+// pageTitles is pages by their titles, as many as limit names, the rest counted.
+func pageTitles(pages []types.MasteryPageRef, limit int) string {
+	titles := make([]string, 0, min(len(pages), limit))
+	for _, page := range pages[:min(len(pages), limit)] {
+		titles = append(titles, page.Title)
+	}
+	if more := len(pages) - len(titles); more > 0 {
+		return fmt.Sprintf("%s … and %d more", strings.Join(titles, ", "), more)
+	}
+	return strings.Join(titles, ", ")
 }
 
 // MasteryDesignFailure is a route that could not be designed, as
@@ -277,6 +345,8 @@ func masteryDesignFailureReason(err error) string {
 		return mastery.DesignNoModel
 	case errors.Is(err, interfaces.ErrMasteryOutlineUnavailable):
 		return mastery.DesignUnavailable
+	case errors.Is(err, interfaces.ErrMasteryNothingToContinue):
+		return mastery.DesignNothingToContinue
 	}
 	return ""
 }

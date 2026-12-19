@@ -72,7 +72,8 @@ COPY nginx-http.conf /etc/nginx/conf.d/00-weknora-http.conf
 COPY docker-entrypoint.sh /docker-entrypoint.sh
 RUN chmod +x /docker-entrypoint.sh
 
-ENV MAX_FILE_SIZE_MB=50
+# 设置默认环境变量（MB）
+ENV MAX_FILE_SIZE_MB=200
 
 EXPOSE 80
 

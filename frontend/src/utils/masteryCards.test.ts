@@ -53,6 +53,24 @@ test('a posed question is read off the card its result carries', () => {
   })
 })
 
+test('the card names the route it was posed on, where the server said so', () => {
+  const event = call('mastery_quiz', { display_type: 'mastery_question', mastery_question: card({ path_id: ' path-9 ' }) })
+  assert.equal(readMasteryQuestion(event)?.pathId, 'path-9')
+  // A card from a server that says nothing of the route carries nothing.
+  assert.equal(Object.hasOwn(parseMasteryQuestion(card())!, 'pathId'), false)
+})
+
+test('a rejection says why, where the server said a reason the card knows', () => {
+  const rejected = (reason: unknown) => call('mastery_grade', {
+    mastery_answer_rejected: { question_id: 'q-1', reason, message: 'm' },
+  }, { success: false, error: '' })
+  for (const reason of ['stale_card', 'choice_confirmation_required', 'invalid_choice', 'save_failed', 'grade_unavailable']) {
+    assert.equal(readMasteryRejection(rejected(reason))?.reason, reason, String(reason))
+  }
+  assert.equal(readMasteryRejection(rejected('something_new'))?.reason, '', 'a reason it does not know is no reason')
+  assert.equal(readMasteryRejection(rejected(undefined))?.reason, '')
+})
+
 test('a call still running, a failed call or another tool poses nothing', () => {
   const data = { display_type: 'mastery_question', mastery_question: card() }
   assert.equal(readMasteryQuestion(call('mastery_quiz', data, { pending: true })), null)
@@ -82,6 +100,10 @@ test('a grade carries its verdict and where the objective stands', () => {
     },
     knowledgePointId: 'path-1_m0_kp0', mastery: 0.25, threshold: 0.8, gate: 'quantitative', mastered: false,
   })
+  // A ruling the engine had already made — the card sent the answer again —
+  // says so: nothing was graded a second time.
+  assert.equal(parseMasteryGrade(gradePayload({ replayed: true }))?.replayed, true)
+  assert.equal(Object.hasOwn(parseMasteryGrade(gradePayload())!, 'replayed'), false)
 })
 
 test('a gate that issued no verdict says so, and an ungraded attempt names itself', () => {
@@ -152,7 +174,10 @@ test('a repair is the latest word on its question: voided shows no verdict, corr
   assert.deepEqual([...voided.voided], ['q-1'])
   assert.equal(voided.grades.has('q-1'), false)
 
-  // A correction keeps the card's verdict, under the corrected key.
+  // A correction keeps the card's verdict, under the corrected key: what the
+  // key decides is the re-grade's, and what was written for the old key —
+  // its explanation, and what the old verdict made of the reasoning — is not
+  // kept beside it. A correction that brought no explanation leaves none.
   const corrected = collectMasteryRulings([
     { agentEventStream: [graded] },
     { agentEventStream: [repair({ action: 'correct', is_correct: true, result: 'correct', feedback: 'It does hold.' })] },
@@ -162,7 +187,30 @@ test('a repair is the latest word on its question: voided shows no verdict, corr
   if (!verdict) throw new Error('the fixture is a grade')
   assert.deepEqual(corrected.grades.get('q-1')?.result, {
     ...verdict.result, isCorrect: true, result: 'correct', feedback: 'It does hold.',
+    explanation: '', verificationRequired: undefined, verificationReason: undefined,
+    reasoning: undefined, reasoningFeedback: undefined,
   })
+  assert.equal(corrected.grades.get('q-1')?.mastery, 0.5, 'the objective stands where the correction left it')
+  assert.equal(corrected.grades.get('q-1')?.mastered, false)
+
+  // The standard a correction brings is the one the card shows.
+  const restated = collectMasteryRulings([
+    { agentEventStream: [graded] },
+    { agentEventStream: [repair({
+      action: 'correct', is_correct: true, result: 'correct', feedback: 'It does hold.',
+      explanation: 'Independence is what makes it a basis.',
+    })] },
+  ])
+  assert.equal(restated.grades.get('q-1')?.result.explanation, 'Independence is what makes it a basis.')
+
+  // A grade given after the key was corrected is its own verdict, and shows
+  // the standard the correction brought — not the one the card was posed with.
+  const gradedLater = collectMasteryRulings([
+    { agentEventStream: [repair({ action: 'correct', is_correct: null })] },
+    { agentEventStream: [graded] },
+  ])
+  assert.equal(gradedLater.grades.get('q-1')?.result.isCorrect, false, "the verdict is the grade's own")
+  assert.equal(gradedLater.grades.get('q-1')?.result.explanation, '')
 
   // A refused repair, one that names no question, or one that repairs nothing is no repair.
   assert.equal(readMasteryRepair(repair({ question_id: ' ' })), null)
@@ -221,8 +269,108 @@ test('a view that offers no rulings leaves every card unanswered', () => {
   assert.equal(rulings.skipped.size, 0)
   assert.equal(rulings.rejections.size, 0)
   assert.equal(rulings.voided.size, 0)
-  assert.deepEqual(collectMasteryRulings([{ agentEventStream: 'not a list' }, {}]),
-    { grades: new Map(), skipped: new Set(), voided: new Set(), rejections: new Map() })
+  assert.equal(rulings.questions.size, 0)
+  assert.equal(rulings.openQuestionId, '')
+  assert.deepEqual(collectMasteryRulings([{ agentEventStream: 'not a list' }, {}]), {
+    grades: new Map(), skipped: new Set(), voided: new Set(), rejections: new Map(),
+    questions: new Map(), openQuestionId: '', repeatedQuestionCalls: new Set(),
+  })
+})
+
+// One question is one card. A call that shows again a question the learner
+// still has open is not a second card to answer; a question that was closed
+// and put again is a new card, not a repeat.
+test('a card shown again for a question still open is no second card', () => {
+  const posed = (callId: string) => call('mastery_quiz', { mastery_question: card() }, { tool_call_id: callId })
+  const graded = call('mastery_grade', { display_type: 'mastery_grade', mastery_grade: gradePayload() })
+
+  const repeated = collectMasteryRulings([
+    { agentEventStream: [posed('call-1')] },
+    { agentEventStream: [posed('call-2')] },
+  ])
+  assert.deepEqual([...repeated.repeatedQuestionCalls], ['call-2'])
+  assert.equal(repeated.openQuestionId, 'q-1')
+
+  const reopened = collectMasteryRulings([
+    { agentEventStream: [posed('call-1')] },
+    { agentEventStream: [graded] },
+    { agentEventStream: [posed('call-3')] },
+  ])
+  assert.equal(reopened.repeatedQuestionCalls.size, 0)
+})
+
+// The question the learner can still answer is the newest one nothing has
+// closed: a final ruling, a skip, a repair or a card completed elsewhere
+// closes its question; a ruling that is not final hands the card back.
+test('the question still open is named, whatever closed the ones before it', () => {
+  const posed = (questionId: string) => call('mastery_quiz', { mastery_question: card({ question_id: questionId }) })
+  const graded = (questionId: string, final = true) => call('mastery_grade', {
+    display_type: 'mastery_grade', mastery_grade: gradePayload({
+      question_id: questionId, result: { ...gradePayload().result, question_id: questionId, final },
+    }),
+  })
+  const rejected = (questionId: string, reason: string) => call('mastery_grade', {
+    mastery_answer_rejected: { question_id: questionId, reason, message: 'm' },
+  }, { success: false, error: 'm' })
+  const open = (messages: { agentEventStream?: unknown }[]) => collectMasteryRulings(messages).openQuestionId
+
+  // Posed and unanswered; a reply sent back for an option leaves it open.
+  assert.equal(open([{ agentEventStream: [posed('q-1')] }]), 'q-1')
+  assert.equal(open([{ agentEventStream: [posed('q-1'), rejected('q-1', 'choice_confirmation_required')] }]), 'q-1')
+  // A ruling that is not final hands the card back; a final one closes it.
+  assert.equal(open([{ agentEventStream: [posed('q-1')] }, { agentEventStream: [graded('q-1', false)] }]), 'q-1')
+  assert.equal(open([{ agentEventStream: [posed('q-1')] }, { agentEventStream: [graded('q-1')] }]), '')
+  // Skipped, voided, or completed somewhere the card was not.
+  assert.equal(open([{ agentEventStream: [posed('q-1'), call('mastery_skip_question', {
+    mastery_skip_question: { skipped: true, question_id: 'q-1' },
+  })] }]), '')
+  assert.equal(open([{ agentEventStream: [posed('q-1')] }, { agentEventStream: [call('mastery_repair_question', {
+    mastery_repair_question: { action: 'void', question_id: 'q-1' },
+  })] }]), '')
+  assert.equal(open([{ agentEventStream: [posed('q-1'), rejected('q-1', 'stale_card')] }]), '')
+  // The newest open question is the one named, an earlier one still open behind it.
+  const two = collectMasteryRulings([
+    { agentEventStream: [posed('q-1')] },
+    { agentEventStream: [posed('q-2')] },
+  ])
+  assert.equal(two.openQuestionId, 'q-2')
+  assert.deepEqual([...two.questions.keys()], ['q-1', 'q-2'])
+  assert.equal(two.questions.get('q-2')?.questionId, 'q-2')
+  // An older question that opens again after the newer one was closed.
+  assert.equal(open([
+    { agentEventStream: [posed('q-1')] },
+    { agentEventStream: [posed('q-2')] },
+    { agentEventStream: [graded('q-2')] },
+  ]), 'q-1')
+})
+
+// A right answer that did not show independent understanding says so on its
+// verdict: the reason the judge made of the learner's words, and what clears it.
+test('a verdict carries what the judge made of the reason, and what clears the objective', () => {
+  const verified = parseMasteryGrade(gradePayload({
+    is_correct: true, mastered: false,
+    result: {
+      ...gradePayload().result, is_correct: true, reasoning: 'contradicted',
+      reasoning_feedback: 'A rollback never undoes a committed debit.',
+      verification_required: true, verification_reason: 'contradicted_reasoning',
+    },
+  }))
+  assert.equal(verified?.result.reasoning, 'contradicted')
+  assert.equal(verified?.result.reasoningFeedback, 'A rollback never undoes a committed debit.')
+  assert.equal(verified?.result.verificationRequired, true)
+  assert.equal(verified?.result.verificationReason, 'contradicted_reasoning')
+  assert.equal(verified?.mastered, false, 'the score stands and the gate stays shut')
+
+  // A verdict that says nothing of either carries neither.
+  const plain = parseMasteryGrade(gradePayload())!
+  assert.equal(Object.hasOwn(plain.result, 'reasoning'), false)
+  assert.equal(Object.hasOwn(plain.result, 'verificationRequired'), false)
+  // Words the card does not know are not read as a standing or a reason.
+  const unknown = parseMasteryGrade(gradePayload({
+    result: { ...gradePayload().result, reasoning: 'probably', verification_reason: 'something_new' },
+  }))!
+  assert.equal(Object.hasOwn(unknown.result, 'reasoning'), false)
+  assert.equal(Object.hasOwn(unknown.result, 'verificationReason'), false)
 })
 
 // The shape is the service's own (types.MasteryPathDesign, as
@@ -693,4 +841,42 @@ test('the chat\'s heading follows the route it is on: in progress, then finished
   assert.equal(masteryTagStateOf(collected([call('mastery_status', {
     mastery_status: { status: 'empty', path_id: 'path-1' },
   })])), '')
+})
+
+test('a status says what it says of the open question until something moves the route on', () => {
+  const pendingStatus = call('mastery_status', {
+    display_type: 'mastery_status',
+    mastery_status: {
+      status: 'active', path_id: 'path-1', path_name: 'Linear algebra',
+      next: {
+        action: 'answer_pending', knowledge_point_id: 'path-1_m0_kp0', pending_prompt: 'What is a basis?',
+        pending_question: { question_id: 'q-4', prompt: 'What is a basis?' },
+      },
+      map: { counts: { mastered: 1, learning: 0, new: 0, total: 1 }, complete: true },
+    },
+  })
+  const read = readMasteryStatus(pendingStatus)
+  assert.equal(read?.next.action, 'answer_pending')
+  assert.equal(read?.next.pendingQuestionId, 'q-4')
+  // A status that says nothing of the question's id carries none.
+  assert.equal(parseMasteryStatus({
+    status: 'active', path_id: 'path-1', next: { action: 'answer_pending' },
+  })?.next.pendingQuestionId, undefined)
+
+  const collected = (events: unknown[]) => collectMasteryRoutes([{ agentEventStream: events }])
+  // The turn that finished the route closes with its status, after the question it posed.
+  assert.equal(collected([call('mastery_quiz', { mastery_question: card() }), pendingStatus]).statusSuperseded, false)
+  // A question posed, ruled on or dropped after the status makes it no longer the latest word.
+  assert.equal(collected([pendingStatus, call('mastery_quiz', { mastery_question: card() })]).statusSuperseded, true)
+  assert.equal(collected([pendingStatus, call('mastery_grade', { mastery_grade: gradePayload() })]).statusSuperseded, true)
+  assert.equal(collected([pendingStatus, call('mastery_skip_question', {
+    mastery_skip_question: { skipped: true, question_id: 'q-4' },
+  })]).statusSuperseded, true)
+  assert.equal(collected([pendingStatus, confirmed()]).statusSuperseded, true, 'a route started is a route moved on')
+  // A call that failed, or one still running, did nothing yet.
+  assert.equal(collected([pendingStatus, call('mastery_grade', { mastery_grade: gradePayload() }, { success: false })]).statusSuperseded, false)
+  assert.equal(collected([pendingStatus, call('mastery_quiz', { mastery_question: card() }, { pending: true })]).statusSuperseded, false)
+  // A later status is the latest word again.
+  assert.equal(collected([pendingStatus, call('mastery_grade', { mastery_grade: gradePayload() }), activeStatus()]).statusSuperseded, false)
+  assert.equal(masteryRoutesOf(undefined).statusSuperseded, false)
 })

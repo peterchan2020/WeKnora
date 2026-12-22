@@ -4,6 +4,7 @@ import { generateRandomString } from '@/utils/index';
 import i18n from '@/i18n';
 import { getApiBaseUrl } from '@/utils/api-base';
 import type { AssistantAccessLevel } from '@/api/assistant';
+import type { MasteryAnswerPayload } from '@/utils/questionOrigin';
 export type {
   BackendStreamResponseType,
   ExtraWireStreamResponseType,
@@ -101,7 +102,7 @@ export interface StreamStartParams {
   embed_session_sig?: string
   embed_visitor_id?: string
   /** 精通之路：答题卡作答 / 跳过 / 卡片动作，随回合请求一起走 */
-  mastery_answer?: { question_id: string; text: string }
+  mastery_answer?: MasteryAnswerPayload
   mastery_skip?: { question_id: string }
   mastery_path_action?: { action: string; path_id?: string }
 }

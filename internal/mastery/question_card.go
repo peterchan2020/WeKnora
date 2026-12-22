@@ -97,6 +97,15 @@ type GradeResultParams struct {
 	NeedsClarification bool
 	Feedback           string
 	Confidence         *float64
+	// Reasoning is what the judge made of the reason the learner gave with
+	// the option they confirmed: sound, contradicted or unclear; empty when
+	// no reason was read. ReasoningFeedback says what does not hold.
+	Reasoning         string
+	ReasoningFeedback string
+	// VerificationRequired marks a right answer that left the objective
+	// waiting to be verified, VerificationReason why (see verification.go).
+	VerificationRequired bool
+	VerificationReason   string
 }
 
 // BuildGradeResult is safe to send now and only now: the expected answer and
@@ -134,6 +143,18 @@ func BuildGradeResult(params GradeResultParams) map[string]any {
 	}
 	if params.Independent != nil {
 		payload["independent"] = *params.Independent
+	}
+	if params.Reasoning != "" {
+		payload["reasoning"] = params.Reasoning
+	}
+	if params.ReasoningFeedback != "" {
+		payload["reasoning_feedback"] = params.ReasoningFeedback
+	}
+	if params.VerificationRequired {
+		payload["verification_required"] = true
+		if params.VerificationReason != "" {
+			payload["verification_reason"] = params.VerificationReason
+		}
 	}
 	return payload
 }

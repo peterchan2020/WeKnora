@@ -113,7 +113,9 @@ const masteryDeferDescription = "Temporarily defer the current (or named) object
 // wrong-answer set: this build has no question bank to remove an attempt from.
 const masteryRepairDescription = "Repair an invalid mastery question or an incorrect answer key. " +
 	"action='void' removes the attempt from mastery, errors, and review. " +
-	"action='correct' writes the true expected answer and re-grades the stored reply. " +
+	"action='correct' writes the true expected answer and re-grades the stored reply; pass the " +
+	"corrected explanation as well — the one written for the old key is dropped, so the card shows " +
+	"no standard that the corrected key does not hold to. " +
 	"Use this when the learner reports a bad question; do not keep " +
 	"quizzing the same objective on a known-wrong key."
 
@@ -255,6 +257,10 @@ var masteryRepairSchema = json.RawMessage(`{
     "expected_answer": {
       "type": "string",
       "description": "The corrected answer key. Required when action is correct. For choice questions, pass the exact full body text of the correct option, never its letter."
+    },
+    "explanation": {
+      "type": "string",
+      "description": "The corrected standard explanation shown on the card, for action correct. The one written for the old key is replaced by this, or by nothing when it is not given."
     }
   },
   "required": ["action", "reason"]
@@ -340,6 +346,17 @@ func (t *MasteryTool) Execute(ctx context.Context, raw json.RawMessage) (*types.
 	delete(args, "_learner_message")
 	if t.readsLearnerMessage() {
 		args["_learner_message"] = exec.UserQuery
+	}
+	if t.Name() == ToolMasteryQuiz {
+		// What the tutor taught in this turn before posing the question: kept
+		// on the question for the ruling to read (see mastery/verification.go),
+		// never shown to the learner and never a model-authored substitute
+		// for the learner's own words. Nothing is handed in where the tutor
+		// wrote nothing before the call.
+		delete(args, "_teaching")
+		if exec.TutorText != "" {
+			args["_teaching"] = exec.TutorText
+		}
 	}
 
 	pathID := binding.PathID

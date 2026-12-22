@@ -93,11 +93,12 @@ func (s *agentService) openMasteryTurn(ctx context.Context, engine interfaces.Ag
 	}
 	// An objective that only asks to be taught is recorded by the turn's own
 	// lesson; nothing the tutor calls says it was given.
-	engine.SetMasteryLesson(func(ctx context.Context, taught bool) error {
+	models := masteryModelsOf(config, chatModel, nil)
+	engine.SetMasteryLesson(func(ctx context.Context, reply, asked, learner string) error {
 		if opening == nil {
 			return nil
 		}
-		return s.masteryService.RecordLesson(ctx, tenantID, opening.TeachOnly, sessionID, messageID, taught)
+		return s.masteryService.RecordLessons(ctx, tenantID, reply, asked, learner, sessionID, messageID, models)
 	})
 	// The turn that leaves the route whole, or no longer whole, says so
 	// itself once the tutor is done: the tutor is not asked, and nothing else

@@ -195,11 +195,12 @@ func interactionToGrade(tx InteractionTx, questionID string) *Interaction {
 }
 
 // judgedFailure is a judge failure as the lifecycle reports it: an assessment
-// that could not be made is an interaction error carrying its reason.
+// that could not be made is an interaction error carrying its reason, and the
+// card that sent the answer reads it as one that could not be graded.
 func judgedFailure(err error) error {
 	var unavailable *AssessmentUnavailableError
 	if errors.As(err, &unavailable) {
-		return &InteractionError{Message: err.Error()}
+		return &InteractionError{Message: err.Error(), Rejection: RejectionGradeUnavailable}
 	}
 	return err
 }
@@ -212,6 +213,18 @@ func judgedFailure(err error) error {
 func GradeInteractionSemantic(ctx context.Context, store SemanticStore,
 	params GradeInteractionParams, judge Judge,
 ) (*Interaction, bool, error) {
+	return GradeInteractionSemanticJudged(ctx, store, params, judge, nil)
+}
+
+// GradeInteractionSemanticJudged is GradeInteractionSemantic with the judge
+// that rules on whether a right answer showed independent understanding (see
+// verification.go). That ruling is asked for only of a final, correct answer
+// that carries a reason of the learner's or teaching of the tutor's beside
+// it; a judge that cannot be reached rules nothing, and the answer keeps the
+// grade the gate gave it.
+func GradeInteractionSemanticJudged(ctx context.Context, store SemanticStore,
+	params GradeInteractionParams, judge Judge, reasoningJudge ReasoningJudge,
+) (*Interaction, bool, error) {
 	var (
 		// settled is set when there was nothing to judge.
 		settled   *Interaction
@@ -221,6 +234,10 @@ func GradeInteractionSemantic(ctx context.Context, store SemanticStore,
 		objective string
 		verdicts  map[string]map[string]any
 		items     []JudgeItem
+		question  *PendingQuestion
+		// reasonItem is the right answer whose independence is to be ruled on,
+		// nil when nothing about it needs a ruling.
+		reasonItem JudgeItem
 	)
 	err := store.Mutate(func(tx InteractionTx) error {
 		interaction := interactionToGrade(tx, params.QuestionID)
@@ -246,7 +263,7 @@ func GradeInteractionSemantic(ctx context.Context, store SemanticStore,
 		if state, err = Fingerprint(interaction); err != nil {
 			return err
 		}
-		question := interaction.Question
+		question = interaction.Question
 		// An answer already committed is the one judged.
 		answer := params.Answer
 		if interaction.Status == InteractionAnswered {
@@ -271,6 +288,9 @@ func GradeInteractionSemantic(ctx context.Context, store SemanticStore,
 		} else {
 			items = []JudgeItem{NewJudgeItem(question, answer)}
 		}
+		if reasoningJudge != nil && NeedsReasoningCheck(question, params.Rationale) {
+			reasonItem = NewReasoningItem(question, answer, params.Rationale)
+		}
 		return nil
 	})
 	if err != nil {
@@ -289,9 +309,19 @@ func GradeInteractionSemantic(ctx context.Context, store SemanticStore,
 			verdicts[questionID] = decision.Receipt()
 		}
 	}
+	var reasoning *ReasoningVerdict
+	if reasonItem != nil {
+		if receipt, ok := verdicts[question.QuestionID]; ok &&
+			receipt["result"] == string(VerdictCorrect) && receipt["final"] != false {
+			if decision, err := reasoningJudge(ctx, reasonItem); err == nil {
+				reasoning = decision
+			}
+		}
+	}
 	assessed := params
 	assessed.Assessment = &Assessment{
 		State: state, Objectives: map[string]string{kpID: objective}, Verdicts: verdicts,
+		Reasoning: reasoning,
 	}
 	var graded *Interaction
 	err = store.Mutate(func(tx InteractionTx) error {
@@ -440,6 +470,7 @@ func AssessQualitativeSemantic(ctx context.Context, store SemanticStore,
 		moduleID   string
 		replayed   map[string]any
 		pending    string
+		prior      string
 		objective  string
 		outOfScope = []string{}
 	)
@@ -466,6 +497,13 @@ func AssessQualitativeSemantic(ctx context.Context, store SemanticStore,
 		// mark a full answer partial.
 		if params.SessionID != "" {
 			pending = PendingExplanation(tx, params.KnowledgePointID, params.SessionID, params.TurnID)
+		}
+		// What the learner said about this objective before, for the judge to
+		// read a correction against: a later explanation that says the
+		// earlier claim does not hold is the correction, and is not asked to
+		// restate the whole thing.
+		if earlier := PyStrip(progress.FeynmanExplanations[params.KnowledgePointID]); earlier != "" {
+			prior = earlier
 		}
 		var err error
 		if objective, err = ObjectiveFingerprint(progress, params.KnowledgePointID); err != nil {
@@ -506,7 +544,7 @@ func AssessQualitativeSemantic(ctx context.Context, store SemanticStore,
 		pending = ""
 	}
 
-	decisions, err := judge(ctx, []JudgeItem{{
+	item := JudgeItem{
 		"question_id":     params.KnowledgePointID,
 		"assessment_type": "qualitative",
 		"prompt":          "Explain this objective in your own words: " + kp.Name,
@@ -516,7 +554,13 @@ func AssessQualitativeSemantic(ctx context.Context, store SemanticStore,
 		"module_id":       moduleID,
 		"answer":          answer,
 		"source_evidence": map[string]any{},
-	}})
+	}
+	// Only where there was something before: a first explanation is graded
+	// as it stands.
+	if prior != "" {
+		item["prior_explanation"] = prior
+	}
+	decisions, err := judge(ctx, []JudgeItem{item})
 	if err != nil {
 		// An infrastructure failure is not a learner verdict. Keep the actual
 		// explanation for a later clarification or retry.

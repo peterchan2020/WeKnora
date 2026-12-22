@@ -90,7 +90,7 @@ func TestACardIsIntroducedOnlyWhenTheWordsAreNotInTheLearnersLanguage(t *testing
 	line := mastery.QuestionPresentedLine("en")
 	require.Equal(t, line, state.FinalAnswer)
 	require.Equal(t, line, trace.answer())
-	require.Equal(t, []string{said}, trace.retractedText(), "what was written leaves the answer area")
+	require.Equal(t, []string{said}, trace.progressText(), "what was written reaches the learner as progress")
 	require.Equal(t, 1, countTotalToolCalls(state.RoundSteps), "the question was posed all the same")
 
 	_, engine, trace, _ = openingTutorEngine(t, &types.MasteryTurnOpening{

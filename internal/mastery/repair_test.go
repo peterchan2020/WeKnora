@@ -222,6 +222,95 @@ func TestCorrectedKeyDoesNotInheritOldAliases(t *testing.T) {
 	require.Empty(t, question.AcceptedAnswers)
 }
 
+// A correction leaves one verdict on the question: the re-grade's. What the
+// old key's verdict said — the gap it found, the feedback it wrote — is gone,
+// what was said of the learner's own answer is kept, and the standard on the
+// card is the corrected one.
+func TestACorrectionLeavesTheRegradeAloneOnTheQuestion(t *testing.T) {
+	question := repairQuestion()
+	question.Explanation = "The answer is four, and the card says so."
+	store := repairStore(t, question, "四个左右", true)
+	old := store.store.interactions[0].Result
+	require.Equal(t, "incorrect", old["result"])
+	old["missing"] = "仍需重新摆出并保留敏感候选。"
+	old["independent"] = true
+
+	judge := func(_ context.Context, _ []JudgeItem) (map[string]*Verdict, error) {
+		return map[string]*Verdict{"q-1": {
+			Result: VerdictCorrect, Confidence: 0.96, Feedback: "合格。", ReferenceAnswer: "4",
+		}}, nil
+	}
+	outcome, err := RepairTool(context.Background(), store, repairArgs(ToolArgs{
+		"action": "correct", "expected_answer": "four", "reason": "The key was right all along.",
+		"explanation": "成批操作同生共死；对方否认后尊重其说法同样合格。",
+	}), judge, ToolSource{})
+	require.NoError(t, err)
+	require.True(t, outcome.Success, outcome.Content)
+
+	result := store.store.interactions[0].Result
+	require.Equal(t, "correct", result["result"])
+	require.Equal(t, true, result["is_correct"])
+	require.Equal(t, "合格。", result["feedback"])
+	require.NotContains(t, result, "missing", "a gap that is no longer a gap does not stand beside the verdict")
+	require.Equal(t, true, result["independent"], "what was said of the answer itself is kept")
+	require.Equal(t, true, result["corrected"])
+	require.Equal(t, "成批操作同生共死；对方否认后尊重其说法同样合格。", store.store.interactions[0].Question.Explanation)
+	payload := outcome.Metadata["mastery_repair_question"].(map[string]any)
+	require.Equal(t, true, payload["regraded"])
+	require.Equal(t, "成批操作同生共死；对方否认后尊重其说法同样合格。", payload["explanation"])
+	require.Contains(t, payload["instruction"], "re-graded")
+}
+
+// A correction of a question nobody answered re-keys it and says so: no
+// verdict is written on an answer that was never given, none is reported, and
+// the standard written for the old key is not left on the card.
+func TestACorrectionOfAnUnansweredQuestionLeavesNoVerdict(t *testing.T) {
+	question := repairQuestion()
+	question.Explanation = "Written for the old key."
+	store := repairStore(t, question, "", false)
+	outcome, err := RepairTool(context.Background(), store, repairArgs(ToolArgs{
+		"action": "correct", "expected_answer": "four", "reason": "Re-key it.",
+	}), noticeJudge(VerdictCorrect), ToolSource{})
+	require.NoError(t, err)
+	require.True(t, outcome.Success, outcome.Content)
+
+	result := store.store.interactions[0].Result
+	require.NotContains(t, result, "result", "a question nobody answered has no verdict")
+	require.NotContains(t, result, "feedback")
+	require.Equal(t, true, result["corrected"])
+	require.Equal(t, "four", store.store.interactions[0].Question.ExpectedAnswer)
+	require.Empty(t, store.store.interactions[0].Question.Explanation)
+	payload := outcome.Metadata["mastery_repair_question"].(map[string]any)
+	require.Equal(t, false, payload["regraded"])
+	require.Equal(t, "", payload["result"])
+	require.Nil(t, payload["is_correct"])
+	require.Contains(t, payload["instruction"], "still open")
+}
+
+// An exact re-grade reads its feedback off the corrected standard: the
+// explanation the correction brought, or a plain line where it brought none.
+// It is never the explanation written for the key that was corrected.
+func TestAnExactRegradeIsReadOffTheCorrectedStandard(t *testing.T) {
+	question := repairQuestion()
+	question.Explanation = "Written for the old key."
+	store := repairStore(t, question, "4", false)
+	outcome, err := RepairTool(context.Background(), store, repairArgs(ToolArgs{
+		"action": "correct", "expected_answer": "4", "reason": "The key was right.",
+		"explanation": "Two and two make four.",
+	}), noticeJudge(VerdictCorrect), ToolSource{})
+	require.NoError(t, err)
+	require.True(t, outcome.Success, outcome.Content)
+	require.Equal(t, "Two and two make four.", store.store.interactions[0].Result["feedback"])
+
+	store = repairStore(t, question, "4", false)
+	outcome, err = RepairTool(context.Background(), store, repairArgs(ToolArgs{
+		"action": "correct", "expected_answer": "4", "reason": "The key was right.",
+	}), noticeJudge(VerdictCorrect), ToolSource{})
+	require.NoError(t, err)
+	require.True(t, outcome.Success, outcome.Content)
+	require.Equal(t, "Matches the stored answer.", store.store.interactions[0].Result["feedback"])
+}
+
 // The evidence a quiz attempt leaves follows the attempt: a row that names
 // the question by that id, and an older row that does not by its objective
 // and a narrow window. When fewer rows name a question than there are

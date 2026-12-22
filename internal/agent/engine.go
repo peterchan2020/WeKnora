@@ -128,6 +128,10 @@ type AgentEngine struct {
 	holdAnswer          bool
 	answersRead         bool
 	masteryAnswerReader types.MasteryAnswerReader
+	// teaching is what the tutor wrote in this turn before its tool calls,
+	// round by round: the lesson a question posed in the turn is put beside
+	// (see noteTeaching).
+	teaching []string
 }
 
 // maxSteerOverruns caps loop-end injects past MaxIterations. One extra round
@@ -199,6 +203,7 @@ func (e *AgentEngine) SetQuestionOrigin(origin *QuestionOriginInfo) {
 func (e *AgentEngine) SetMasteryTurn(turn *types.MasteryTurnOpening) {
 	e.masteryTurn = turn
 	e.hiddenAnswers, e.owed = nil, nil
+	e.teaching = nil
 	if turn != nil {
 		e.hiddenAnswers = append([]string(nil), turn.HiddenAnswers...)
 	}
@@ -212,9 +217,8 @@ func (e *AgentEngine) SetMasteryClosing(closing types.MasteryClosing) {
 }
 
 // SetMasteryLesson records how a turn on a mastery path reports its lesson:
-// asked once the tutor is done, and only of a turn that opened on an
-// objective nothing but teaching records (see MasteryTurnOpening.TeachOnly);
-// nil clears it.
+// asked once the tutor is done, of a turn whose reply explains enough to
+// stand as teaching (see types.MasteryLesson); nil clears it.
 func (e *AgentEngine) SetMasteryLesson(lesson types.MasteryLesson) {
 	e.masteryLesson = lesson
 }
@@ -581,10 +585,15 @@ func (e *AgentEngine) recordOpeningRulings(ctx context.Context, state *types.Age
 // the route, or reopened it, and publishes it as the status tool's result —
 // after everything the tutor said, as the turn's last word on the route. Only
 // a turn that touched the path can have left it other than it opened, so only
-// such a turn is asked. Whatever goes wrong reading the status leaves the
-// turn as the tutor made it.
-func (e *AgentEngine) recordClosingStatus(ctx context.Context, state *types.AgentState, sessionID string) {
-	if e.masteryClosing == nil || !touchedMasteryPath(state.RoundSteps) {
+// such a turn is asked: one that ran a tool on it, or one whose lesson was
+// reported — a lesson is recorded by the turn itself, and the turn that
+// teaches the last objective of a route is the one that finishes it.
+// Whatever goes wrong reading the status leaves the turn as the tutor made
+// it.
+func (e *AgentEngine) recordClosingStatus(ctx context.Context, state *types.AgentState, sessionID string,
+	lessonReported bool,
+) {
+	if e.masteryClosing == nil || !(lessonReported || touchedMasteryPath(state.RoundSteps)) {
 		return
 	}
 	step, err := e.masteryClosing(ctx, e.masteryTurn != nil && e.masteryTurn.Complete)
@@ -602,48 +611,78 @@ func (e *AgentEngine) recordClosingStatus(ctx context.Context, state *types.Agen
 }
 
 // recordMasteryLesson reports the turn's lesson to the path, before the
-// status is read as the turn leaves it. Only a turn that opened on an
-// objective nothing but teaching records is asked (see
-// MasteryTurnOpening.TeachOnly), and whether it taught is lessonGiven's.
-func (e *AgentEngine) recordMasteryLesson(ctx context.Context, state *types.AgentState) {
-	if e.masteryLesson == nil || e.masteryTurn == nil || e.masteryTurn.TeachOnly == "" {
-		return
+// status is read as the turn leaves it: the reply the learner read, the
+// objective the learner asked the turn to teach (see lessonAsked), and the
+// message the learner opened the turn with. It reports whether the path was
+// told.
+func (e *AgentEngine) recordMasteryLesson(ctx context.Context, state *types.AgentState) bool {
+	if e.masteryLesson == nil || e.masteryTurn == nil || !e.lessonGiven(state) {
+		return false
 	}
-	taught := e.lessonGiven(state)
-	if err := e.masteryLesson(ctx, taught); err != nil {
-		logger.Warnf(ctx, "[Mastery] the lesson on objective %s could not be recorded, session %s: %v",
-			e.masteryTurn.TeachOnly, e.sessionID, err)
+	reply := agenttools.StripThinkBlocks(state.FinalAnswer)
+	if err := e.masteryLesson(ctx, reply, e.lessonAsked(state), e.turnQuery()); err != nil {
+		logger.Warnf(ctx, "[Mastery] the lesson of the turn could not be recorded, session %s: %v",
+			e.sessionID, err)
+		return false
 	}
+	return true
 }
 
-// lessonGiven reports a turn that taught the objective it opened on. The turn
-// ended whole with an explanation standing as its answer — a turn cut short,
-// or one that answered something else in a line, taught nothing — it did not
-// move the route on from that objective, and the learner asked for the lesson
-// rather than for something else (see mastery.ContinuesLesson): a long reply
-// to "看一下学习进度" is a progress report, not a lesson. The route's own card
-// asks for the turn that starts it in its own words, which are the learner's
-// "go on".
+// lessonGiven reports a turn that may be read for the lessons it gave. The
+// turn ended whole, and either the tutor's answer or the learner's own
+// message says enough to have settled something — a turn cut short, or one
+// that answered in a line, settled nothing — and it did not lay the route
+// out again, for a route's own outline names every objective on it and
+// explains none. Every other turn is read for what it settled, which the
+// path rules on from the turn itself: a tutor teaches in the turn the
+// learner asked their question in, not only in the turn that opened on an
+// objective to teach, and a learner who states what they know in their own
+// words has shown it, whatever the turn opened on.
 func (e *AgentEngine) lessonGiven(state *types.AgentState) bool {
-	if !state.IsComplete || lessonSetAside(state.RoundSteps) {
+	if !state.IsComplete || routeDesigned(state.RoundSteps) {
 		return false
 	}
-	if !mastery.Teaches(agenttools.StripThinkBlocks(state.FinalAnswer)) {
-		return false
-	}
-	return e.masteryTurn.Seed == mastery.ConfirmSeed || mastery.ContinuesLesson(e.turnQuery())
+	return mastery.Teaches(agenttools.StripThinkBlocks(state.FinalAnswer)) || mastery.Teaches(e.turnQuery())
 }
 
-// lessonSetAside reports a turn that ran one of the tutor's tools that moves
-// the route on from the objective it opened on: a question declined, an
-// objective deferred, the route designed again. What the tutor taught after
-// that was the next objective, and is not the lesson this turn opened for.
-func lessonSetAside(steps types.AgentSteps) bool {
+// lessonAsked is the objective the learner asked this turn to be taught, and
+// nothing else: the turn opened on an objective that asks for nothing but
+// teaching, the learner asked for that lesson — the route's own card asks
+// for the turn that starts it in its own words, which are the learner's "go
+// on" — and the turn did not set that objective aside. Any other turn names
+// nothing, however long its reply: a reply to "看一下学习进度" is a progress
+// report, and only what a reply itself explains is taught.
+func (e *AgentEngine) lessonAsked(state *types.AgentState) string {
+	if e.masteryTurn.TeachOnly == "" || objectiveSetAside(state.RoundSteps) {
+		return ""
+	}
+	if e.masteryTurn.Seed == mastery.ConfirmSeed || mastery.ContinuesLesson(e.turnQuery()) {
+		return e.masteryTurn.TeachOnly
+	}
+	return ""
+}
+
+// objectiveSetAside reports a turn that ran one of the tutor's tools that
+// moves the route on from the objective it opened on: a question declined, an
+// objective deferred. What the tutor taught after that was something else,
+// and is not the lesson this turn opened for.
+func objectiveSetAside(steps types.AgentSteps) bool {
 	for _, step := range steps {
 		for _, call := range step.ToolCalls {
 			switch call.Name {
-			case agenttools.ToolMasterySkipQuestion, agenttools.ToolMasteryDeferObjective,
-				agenttools.ToolMasteryDesignPath:
+			case agenttools.ToolMasterySkipQuestion, agenttools.ToolMasteryDeferObjective:
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// routeDesigned reports a turn that laid the route out again.
+func routeDesigned(steps types.AgentSteps) bool {
+	for _, step := range steps {
+		for _, call := range step.ToolCalls {
+			if call.Name == agenttools.ToolMasteryDesignPath {
 				return true
 			}
 		}
@@ -1661,6 +1700,7 @@ func (e *AgentEngine) runReActIteration(
 		buttonsRan = true
 		guards.noteMasteryDelivery(step.ToolCalls)
 		e.noteDesignedRoute(ctx, step.ToolCalls)
+		e.notePosedQuestion(step.ToolCalls)
 		if toolCallsSucceeded(step.ToolCalls) || masteryCardPosted(step.ToolCalls) {
 			answer := *response
 			answer.ToolCalls, answer.FinishReason = nil, "stop"
@@ -1776,6 +1816,10 @@ func (e *AgentEngine) runReActIteration(
 		// the answer reaches anyone (see answer_guard.go).
 		e.settleCardLanguage(ctx, &verdict, response, state, sessionID, besideCard, step.ToolCalls)
 		e.settleAnswerLeak(ctx, &verdict, response)
+		// The round may have posed its question after its words were written:
+		// what the record of the step keeps of them is read against the key
+		// now that it is known (see notePosedQuestion).
+		e.withholdStepText(&verdict.step, response.Content)
 		// Loop-end inject: a user message queued while this finishing round
 		// ran, or background work this run started that is still running,
 		// keeps the agent going instead of emitting a final answer.
@@ -1932,6 +1976,7 @@ func (e *AgentEngine) runReActIteration(
 		}
 		guards.noteMasteryDelivery(step.ToolCalls)
 		e.noteDesignedRoute(ctx, step.ToolCalls)
+		e.notePosedQuestion(step.ToolCalls)
 	}
 	toolCallCount = len(step.ToolCalls)
 

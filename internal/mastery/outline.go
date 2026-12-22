@@ -237,10 +237,16 @@ func MaterializeModules(pathID string, rawModules []any, options MaterializeOpti
 			default:
 				objectiveID = allocateEntityID(fmt.Sprintf("%s_kp", moduleID), reservedObjectives, options.NewID)
 			}
+			// What a question on this objective comes to, and what makes an
+			// answer right, are the server's alone (see route_guard.go): read
+			// off the design when it kept them, and kept off every text the
+			// learner reads.
 			knowledgePoints = append(knowledgePoints, &KnowledgePoint{
 				ID: objectiveID, Name: name, Type: KnowledgeType(kpType), ModuleID: moduleID,
 				PrerequisiteIDs: []string{}, TopicSourceIDs: []string{}, RequiredVisualTasks: []string{},
 				MasteryRequirement: requirement,
+				KeyAnswer:          clampRunes(PyStrip(pyStr(rawPoint["key_answer"])), KeyAnswerRunes),
+				GradingBasis:       clampRunes(PyStrip(pyStr(rawPoint["grading_basis"])), GradingBasisRunes),
 			})
 		}
 		if len(knowledgePoints) > 0 {

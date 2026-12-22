@@ -44,6 +44,13 @@ func (e *AgentEngine) designsRoutes() bool {
 // route designs it in the same breath as its first words, and those are the
 // ones that gave the answer away. Once the turn designed its route, or has
 // none to design, its text streams as any other.
+//
+// So is every round of a tutor's: a round may pose a question, and the words
+// before the call are written before anyone — the engine included — knows it
+// will. What the dialogues showed was the answer in those very words, over the
+// card that asked for it. The round's text is read against the key of the
+// question once it is posed (see notePosedQuestion), and what states nothing
+// is shown as the tutor wrote it.
 func (e *AgentEngine) holdsAnswer() bool {
 	if e.holdCollaborationAnswer {
 		return false
@@ -57,7 +64,68 @@ func (e *AgentEngine) holdsAnswer() bool {
 	if len(e.hiddenAnswers) > 0 {
 		return true
 	}
-	return !e.answersRead && e.masteryTurn == nil && e.masteryTutor() && e.designsRoutes()
+	if e.masteryTutor() {
+		return true
+	}
+	// A run that can design a route and pose no question: only the turn that
+	// may design one is read.
+	return !e.answersRead && e.masteryTurn == nil && e.designsRoutes()
+}
+
+// learnerStream reports a run whose every output to the learner is read
+// before it reaches them: the tutor's. Such a run mounts the tool that poses a
+// question, so any round of it may come to pose one, and what the model
+// reasons on the way — its thinking, a thinking tool's thought — is where the
+// question and its answer are designed first. None of that is the learner's
+// to read: the tools it runs are shown by name, and its text arrives read
+// (see holdsAnswer). Another agent's stream is its own.
+func (e *AgentEngine) learnerStream() bool {
+	return e.masteryTutor()
+}
+
+// shownCallArgs is a call's arguments, already without what no learner may
+// see, as this run's learner may see them: on a tutor's run without what the
+// thinking tool was asked — its argument is the model's reasoning, which is
+// not a step of the work shown.
+func (e *AgentEngine) shownCallArgs(toolName string, args map[string]any) map[string]any {
+	if e.learnerStream() && toolName == agenttools.ToolThinking {
+		return nil
+	}
+	return args
+}
+
+// shownToolData is a tool result's data as the learner may see them: on a
+// tutor's run, what the thinking tool recorded of the model's thought is
+// taken out and the rest of the record — how many thoughts, whether more are
+// coming — stays, so the step still reads as the work it was.
+func (e *AgentEngine) shownToolData(toolName string, data map[string]any) map[string]any {
+	if !e.learnerStream() || toolName != agenttools.ToolThinking || data == nil {
+		return data
+	}
+	shown := make(map[string]any, len(data))
+	for key, value := range data {
+		if key != "thought" {
+			shown[key] = value
+		}
+	}
+	return shown
+}
+
+// notePosedQuestion reads the key of each question a round's mastery_quiz
+// calls posed, once the calls have run: the round's text was held while it was
+// written against the answers already known, and the question it posed has a
+// key of its own that the words beside it may state. A call that posed nothing
+// — refused, or one that only showed the open card again — adds none.
+func (e *AgentEngine) notePosedQuestion(calls []types.ToolCall) {
+	for _, call := range calls {
+		if !agenttools.IsMasteryQuizTool(call.Name) || call.Result == nil || !call.Result.Success {
+			continue
+		}
+		if keys := mastery.PosedAnswerKeys(call.Args); len(keys) > 0 {
+			e.hiddenAnswers = append(e.hiddenAnswers, keys...)
+			e.owed = nil
+		}
+	}
 }
 
 // noteDesignedRoute reads the answers of a route this turn designed, once the

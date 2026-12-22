@@ -86,6 +86,10 @@ export interface MasteryQuestion {
   attempt: number
   options: MasteryQuestionOption[]
   allowFreeText: boolean
+  /** The route the question was posed on, where the server said so. It goes
+   * back with the answer, so the card of a route the conversation has left is
+   * refused rather than graded on the wrong one. */
+  pathId?: string
 }
 
 export interface MasteryGradeResult {
@@ -105,7 +109,23 @@ export interface MasteryGradeResult {
   feedback: string
   confidence: number | null
   independent?: boolean
+  /** What the judge made of the reason the learner gave with the option they
+   * confirmed: 'sound', 'contradicted' or 'unclear'; absent when no reason
+   * was read. reasoningFeedback says what does not hold. */
+  reasoning?: 'sound' | 'contradicted' | 'unclear'
+  reasoningFeedback?: string
+  /** A right answer that did not show independent understanding: the score
+   * stands and the objective is not mastered until an independent right
+   * answer clears it. verificationReason says why. */
+  verificationRequired?: boolean
+  verificationReason?: MasteryVerificationReason
 }
+
+/** Why a right answer left the objective waiting to be verified. */
+export type MasteryVerificationReason =
+  | 'contradicted_reasoning'
+  | 'guided_question'
+  | 'answer_seen'
 
 /**
  * What a route asks of the learner for one objective, where it is not mastery.
@@ -125,6 +145,10 @@ export interface MasteryGrade {
   /** "quantitative" or "qualitative": which gate the mastery is read against. */
   gate: string
   mastered: boolean
+  /** The engine had already ruled on this answer: the card sent it again — a
+   * second tab, a double tap, a retry — and the result shown is the one it
+   * already had. Nothing was graded a second time. */
+  replayed?: boolean
   /** What the objective asked, where it was not mastery: a cleared objective
    * is named by what cleared it. */
   requirement?: MasteryRequirement
@@ -153,6 +177,8 @@ export interface MasteryNext {
   requirement?: MasteryRequirement
   reason: string
   pendingPrompt: string
+  /** The id of the question the route holds open, where the status says so. */
+  pendingQuestionId?: string
   /** The wiki page the objective teaches, and the idea of it the objective is;
    * on a route cut from a learning graph only. */
   page?: MasteryRoutePointPage
@@ -174,11 +200,52 @@ export interface MasteryStatus {
   next: MasteryNext
 }
 
+/**
+ * Why a card's reply was not graded, as the server says. A rejection is not a
+ * verdict: nothing reached the gate, the attempt count and mastery stand as
+ * they were.
+ */
+export type MasteryRejectionReason =
+  /** The question was completed before this reply came: nothing is left to answer. */
+  | 'stale_card'
+  /** Words on a choice that named no single option. Nothing was read as a
+   * pick; the learner confirms one on the same card, their words kept. */
+  | 'choice_confirmation_required'
+  /** The option confirmed is not one the question offers. */
+  | 'invalid_choice'
+  /** The reply could not be written on the question; it may be sent again. */
+  | 'save_failed'
+  /** The reply was written but could not be ruled on just now; it may be sent again. */
+  | 'grade_unavailable'
+
+const REJECTION_REASONS: ReadonlySet<string> = new Set([
+  'stale_card', 'choice_confirmation_required', 'invalid_choice', 'save_failed', 'grade_unavailable',
+])
+
 export interface MasteryAnswerRejection {
   questionId: string
   message: string
-  /** "stale_card" when the question was already completed; "" otherwise. */
-  reason: string
+  /** Why the reply was not graded, "" when the server said no reason it knows. */
+  reason: MasteryRejectionReason | ''
+}
+
+/**
+ * What a card sends as its answer. On a choice the option the learner
+ * confirmed is what is graded — never a letter inferred from their words —
+ * and the words are their reason. A server that knows only `text` still reads
+ * a choice off it, so `text` carries the confirmed label.
+ */
+export interface MasteryCardSubmission {
+  /** The confirmed option's label, as the card shows it. */
+  choiceLabel?: string
+  /** The learner's own words: the answer where there are no options, the
+   * reason beside a confirmed choice. */
+  text: string
+  /** The route the card was read on (see MasteryQuestion.pathId). */
+  pathId?: string
+  /** What the chat shows as the learner's message: their words, with the
+   * option they confirmed named where there is one. */
+  shown?: string
 }
 
 export type MasterySourceKind = 'knowledge_base' | 'knowledge' | 'attachment' | 'image'
@@ -371,6 +438,10 @@ export interface MasteryRoutes {
   /** The newest status the conversation holds, whichever route it told of:
    * the tutor's own read, or the one a turn closed with. */
   latest: MasteryStatus | null
+  /** Whether something that moves the route on — a question posed or ruled
+   * on, a route designed or started — came after that status, so what it
+   * says of the open question is no longer the latest word. */
+  statusSuperseded: boolean
 }
 
 /** Every ruling the conversation holds on a mastery card, by question id. */
@@ -380,6 +451,15 @@ export interface MasteryRulings {
   /** The questions a repair voided: whatever was ruled on them no longer counts. */
   voided: Set<string>
   rejections: Map<string, MasteryAnswerRejection>
+  /** Every question the conversation posed, by id, as its card was posed. */
+  questions: Map<string, MasteryQuestion>
+  /** The question the learner can still answer, "" when none of the posed
+   * questions is open: the newest one nothing has closed. */
+  openQuestionId: string
+  /** The question cards that only repeat one the learner already has open,
+   * by the tool call that carried them: one question is one card, and a
+   * second card for it is a second thing to answer. */
+  repeatedQuestionCalls: Set<string>
 }
 
 /** What a mastery_repair_question call did to one question. */
@@ -392,6 +472,13 @@ export interface MasteryRepair {
   /** The engine's own word for the re-graded attempt, such as "partial". */
   result: string
   feedback: string
+  /** The standard the card shows after the correction: what the corrected key
+   * holds to. A correction replaces the explanation written for the old key,
+   * so one that says nothing of the corrected key leaves the card with none. */
+  explanation: string
+  /** Where the objective stands after the correction. */
+  mastery: number
+  mastered: boolean
 }
 
 /** What a chat view offers its mastery cards: what was ruled, and how to answer. */
@@ -401,7 +488,12 @@ export interface MasteryCardHost {
   busy: Ref<boolean> | ComputedRef<boolean>
   /** The card the running turn answers, if any: its question and how. */
   pending: Ref<{ questionId: string; kind: 'answer' | 'skip' } | null>
-  submit: (questionId: string, text: string) => boolean
+  /**
+   * Sends the card's answer as a turn. A choice is answered by the option the
+   * learner confirmed (see MasteryCardSubmission); a bare string is the
+   * learner's words, as a view with no options to confirm sends.
+   */
+  submit: (questionId: string, answer: MasteryCardSubmission | string) => boolean
   skip: (questionId: string) => boolean
   /** The routes the conversation holds, read across all of its messages. */
   routes?: Ref<MasteryRoutes> | ComputedRef<MasteryRoutes>
@@ -442,9 +534,10 @@ export interface MasteryEventLike {
 
 const EMPTY_RULINGS: MasteryRulings = {
   grades: new Map(), skipped: new Set(), voided: new Set(), rejections: new Map(),
+  questions: new Map(), openQuestionId: '', repeatedQuestionCalls: new Set(),
 }
 const EMPTY_ROUTES: MasteryRoutes = {
-  byCall: new Map(), cards: [], pending: null, designing: false, latest: null,
+  byCall: new Map(), cards: [], pending: null, designing: false, latest: null, statusSuperseded: false,
 }
 const ROUTE_FAILURE_REASONS: ReadonlySet<string> = new Set([
   'sources_missing',
@@ -504,6 +597,7 @@ export function parseMasteryQuestion(value: unknown): MasteryQuestion | null {
   const objective = asRecord(raw.objective)
   const attempt = Number(raw.attempt)
   const type = text(raw.question_type)
+  const pathId = text(raw.path_id).trim()
   return {
     questionId,
     prompt: text(raw.prompt),
@@ -516,6 +610,7 @@ export function parseMasteryQuestion(value: unknown): MasteryQuestion | null {
       .map(parseOption)
       .filter((option): option is MasteryQuestionOption => option !== null),
     allowFreeText: raw.allow_free_text !== false,
+    ...(pathId ? { pathId } : {}),
   }
 }
 
@@ -525,6 +620,9 @@ export function parseMasteryVerdict(value: unknown): MasteryGradeResult | null {
   const questionId = text(raw.question_id).trim()
   if (!questionId) return null
   const result = text(raw.result)
+  const reasoning = text(raw.reasoning).trim()
+  const reasoningFeedback = text(raw.reasoning_feedback).trim()
+  const verificationReason = text(raw.verification_reason).trim()
   return {
     questionId,
     isCorrect: typeof raw.is_correct === 'boolean' ? raw.is_correct : null,
@@ -539,8 +637,18 @@ export function parseMasteryVerdict(value: unknown): MasteryGradeResult | null {
     feedback: text(raw.feedback),
     confidence: typeof raw.confidence === 'number' ? raw.confidence : null,
     ...(typeof raw.independent === 'boolean' ? { independent: raw.independent } : {}),
+    ...(reasoning === 'sound' || reasoning === 'contradicted' || reasoning === 'unclear' ? { reasoning } : {}),
+    ...(reasoningFeedback ? { reasoningFeedback } : {}),
+    ...(raw.verification_required === true ? { verificationRequired: true } : {}),
+    ...(VERIFICATION_REASONS.has(verificationReason)
+      ? { verificationReason: verificationReason as MasteryVerificationReason }
+      : {}),
   }
 }
+
+const VERIFICATION_REASONS: ReadonlySet<string> = new Set([
+  'contradicted_reasoning', 'guided_question', 'answer_seen',
+])
 
 /** A mastery_grade payload: its verdict, and the objective it was ruled against. */
 export function parseMasteryGrade(value: unknown): MasteryGrade | null {
@@ -556,6 +664,7 @@ export function parseMasteryGrade(value: unknown): MasteryGrade | null {
     threshold: count(raw.threshold),
     gate: text(raw.gate),
     mastered: raw.mastered === true,
+    ...(raw.replayed === true ? { replayed: true } : {}),
     ...(requirement ? { requirement } : {}),
   }
 }
@@ -573,6 +682,7 @@ export function parseMasteryStatus(value: unknown): MasteryStatus | null {
   const unblocks = aimed && text(aimed.name).trim() ? { id: text(aimed.id).trim(), name: text(aimed.name).trim() } : null
   const nextRequirement = requirementOf(next?.requirement)
   const notRequired = count(counts?.not_required)
+  const pendingQuestionId = text(asRecord(next?.pending_question)?.question_id).trim()
   return {
     status: raw.status === 'active' ? 'active' : 'empty',
     pathId: text(raw.path_id),
@@ -600,6 +710,7 @@ export function parseMasteryStatus(value: unknown): MasteryStatus | null {
       ...(nextRequirement ? { requirement: nextRequirement } : {}),
       reason: text(next?.reason),
       pendingPrompt: text(next?.pending_prompt),
+      ...(pendingQuestionId ? { pendingQuestionId } : {}),
       ...(page ? { page } : {}),
       ...(unblocks ? { unblocks } : {}),
     },
@@ -641,6 +752,9 @@ export function readMasteryRepair(event: MasteryEventLike | null | undefined): M
     isCorrect: typeof raw.is_correct === 'boolean' ? raw.is_correct : null,
     result: text(raw.result),
     feedback: text(raw.feedback),
+    explanation: text(raw.explanation),
+    mastery: count(raw.mastery),
+    mastered: raw.mastered === true,
   }
 }
 
@@ -655,10 +769,11 @@ export function readMasteryRejection(event: MasteryEventLike | null | undefined)
   const detail = asRecord(asRecord(event.tool_data)?.[MASTERY_REJECTED_KEY])
   const questionId = text(detail?.question_id).trim()
   if (!questionId) return null
+  const stated = text(detail?.reason)
   return {
     questionId,
     message: text(event.error) || text(detail?.message),
-    reason: text(detail?.reason),
+    reason: REJECTION_REASONS.has(stated) ? (stated as MasteryRejectionReason) : '',
   }
 }
 
@@ -877,18 +992,38 @@ export function parseMasteryRoute(value: unknown): MasteryRoute | null {
  * rejection is kept: the card reads the latest word on it. A repair is a
  * later word too: a voided question shows no verdict at all, and a corrected
  * one the verdict the corrected key gave.
+ *
+ * The questions themselves are collected beside the rulings, and the one the
+ * learner can still answer is named: the newest posed question that no final
+ * grade, skip, repair or completed-elsewhere rejection has closed. That is
+ * the card a reloaded conversation has to keep in front of the learner,
+ * whichever turn posed it and whatever became of that turn's steps.
  */
 export function collectMasteryRulings(
   messages: ReadonlyArray<{ agentEventStream?: unknown }>,
 ): MasteryRulings {
   const rulings: MasteryRulings = {
     grades: new Map(), skipped: new Set(), voided: new Set(), rejections: new Map(),
+    questions: new Map(), openQuestionId: '', repeatedQuestionCalls: new Set(),
   }
+  const posed: string[] = []
+  // The corrections the conversation made, by question id: a grade given
+  // after one shows the standard the correction brought, not the one the
+  // card was posed with.
+  const corrections = new Map<string, MasteryRepair>()
   for (const message of messages) {
     const events = message?.agentEventStream
     if (!Array.isArray(events)) continue
     for (const event of events as MasteryEventLike[]) {
       if (!event || typeof event !== 'object' || !MASTERY_TOOLS.has(String(event.tool_name ?? ''))) continue
+      const question = readMasteryQuestion(event)
+      if (question && !rulings.questions.has(question.questionId)) {
+        rulings.questions.set(question.questionId, question)
+        posed.push(question.questionId)
+      } else if (question && !closedQuestion(rulings, question.questionId)) {
+        // The learner already has this question open on an earlier card.
+        rulings.repeatedQuestionCalls.add(text(event.tool_call_id).trim())
+      }
       const repair = readMasteryRepair(event)
       if (repair?.action === 'void') {
         rulings.voided.add(repair.questionId)
@@ -898,23 +1033,15 @@ export function collectMasteryRulings(
       }
       if (repair) {
         rulings.voided.delete(repair.questionId)
+        corrections.set(repair.questionId, repair)
         const graded = rulings.grades.get(repair.questionId)
-        if (graded) {
-          rulings.grades.set(repair.questionId, {
-            ...graded,
-            result: {
-              ...graded.result,
-              isCorrect: repair.isCorrect,
-              ...(repair.result ? { result: repair.result } : {}),
-              feedback: repair.feedback || graded.result.feedback,
-            },
-          })
-        }
+        if (graded) rulings.grades.set(repair.questionId, underCorrectedKey(graded, repair))
         continue
       }
       const grade = readMasteryGrade(event)
       if (grade) {
-        rulings.grades.set(grade.result.questionId, grade)
+        const correction = corrections.get(grade.result.questionId)
+        rulings.grades.set(grade.result.questionId, correction ? underCorrectedStandard(grade, correction) : grade)
         rulings.rejections.delete(grade.result.questionId)
         continue
       }
@@ -924,7 +1051,59 @@ export function collectMasteryRulings(
       if (rejection) rulings.rejections.set(rejection.questionId, rejection)
     }
   }
+  for (let index = posed.length - 1; index >= 0; index--) {
+    const questionId = posed[index]
+    if (!closedQuestion(rulings, questionId)) {
+      rulings.openQuestionId = questionId
+      break
+    }
+  }
   return rulings
+}
+
+/**
+ * A verdict a correction re-graded. What the key decides is the re-grade's:
+ * its result, its feedback, where the objective stands. The standard the
+ * card shows is the corrected one, and what the old verdict said under the
+ * key that was corrected — its explanation, and what it made of the
+ * learner's reasoning — does not stand beside the new one.
+ */
+function underCorrectedKey(graded: MasteryGrade, repair: MasteryRepair): MasteryGrade {
+  return {
+    ...graded,
+    mastery: repair.mastery,
+    mastered: repair.mastered,
+    result: {
+      ...graded.result,
+      isCorrect: repair.isCorrect,
+      ...(repair.result ? { result: repair.result } : {}),
+      feedback: repair.feedback || graded.result.feedback,
+      explanation: repair.explanation,
+      verificationRequired: undefined,
+      verificationReason: undefined,
+      reasoning: undefined,
+      reasoningFeedback: undefined,
+    },
+  }
+}
+
+/**
+ * A verdict given under a key that was corrected before it. The verdict is
+ * its own; the standard it shows is the one the correction brought, so a
+ * card posed with the explanation of the key that was corrected does not
+ * keep showing it.
+ */
+function underCorrectedStandard(graded: MasteryGrade, repair: MasteryRepair): MasteryGrade {
+  return { ...graded, result: { ...graded.result, explanation: repair.explanation } }
+}
+
+/** Whether nothing is left to answer on a posed question: it was ruled on
+ * finally, skipped, voided, or completed somewhere the card was not. */
+function closedQuestion(rulings: MasteryRulings, questionId: string): boolean {
+  if (rulings.voided.has(questionId) || rulings.skipped.has(questionId)) return true
+  const grade = rulings.grades.get(questionId)
+  if (grade && grade.result.final) return true
+  return rulings.rejections.get(questionId)?.reason === 'stale_card'
 }
 
 /** The rulings of a host that offers none: every card reads as unanswered. */
@@ -954,6 +1133,7 @@ export function collectMasteryRoutes(
   const started = new Set<string>()
   const statuses = new Map<string, MasteryStatus>()
   let latest: MasteryStatus | null = null
+  let statusSuperseded = false
   // Whether the conversation's last message is still designing a route.
   let designing = false
   for (const message of messages) {
@@ -964,6 +1144,12 @@ export function collectMasteryRoutes(
     if (!Array.isArray(events)) continue
     for (const event of events as MasteryEventLike[]) {
       if (!event || typeof event !== 'object') continue
+      // A call that moved the route on makes whatever status came before it
+      // no longer the latest word on what is open.
+      if (event.pending !== true && event.success !== false &&
+        MOVES_THE_ROUTE_ON.has(String(event.tool_name ?? ''))) {
+        statusSuperseded = true
+      }
       const route = readMasteryRoute(event)
       if (route) {
         const callId = text(event.tool_call_id).trim() || `route-${cards.length + 1}`
@@ -991,6 +1177,7 @@ export function collectMasteryRoutes(
       if (status?.status === 'active' && status.pathId) {
         statuses.set(status.pathId, status)
         latest = status
+        statusSuperseded = false
       }
       if (event.tool_name === 'mastery_design_path' && event.pending === true) designing = true
     }
@@ -1037,8 +1224,17 @@ export function collectMasteryRoutes(
     pending: newest && !newest.started ? newest : null,
     designing,
     latest,
+    statusSuperseded,
   }
 }
+
+/** The calls after which a status read no longer says what is open: a
+ * question posed, ruled on, dropped or repaired, and a route designed or
+ * started. */
+const MOVES_THE_ROUTE_ON: ReadonlySet<string> = new Set([
+  'mastery_quiz', 'mastery_grade', 'mastery_skip_question', 'mastery_repair_question',
+  'mastery_design_path', 'mastery_confirm_path',
+])
 
 /** The routes of a host that offers none: no route was replaced or started. */
 export function masteryRoutesOf(host: MasteryCardHost | undefined): MasteryRoutes {

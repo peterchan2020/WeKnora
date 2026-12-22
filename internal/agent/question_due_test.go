@@ -79,7 +79,7 @@ func TestAReplyThatPosesNoDueQuestionIsSentBack(t *testing.T) {
 
 	require.Equal(t, leadIn, state.FinalAnswer)
 	require.Equal(t, leadIn, trace.answer(), "the words over no card leave the answer area")
-	require.Equal(t, []string{orasNewSituation}, trace.retractedText(), "and stay on the record")
+	require.Equal(t, []string{orasNewSituation}, trace.progressText(), "and reach the learner as progress")
 }
 
 // The round is sent back twice, and the second sending says it is the last. A
@@ -105,7 +105,7 @@ func TestADueQuestionIsUrgedTwiceThenSaidToBePending(t *testing.T) {
 	answer := third + "\n\n" + mastery.QuestionPendingNotice("en")
 	require.Equal(t, answer, state.FinalAnswer)
 	require.Equal(t, answer, trace.answer(), "the line is shown once, after the reply")
-	require.Equal(t, []string{orasNewSituation, orasHereItIs}, trace.retractedText())
+	require.Equal(t, []string{orasNewSituation, orasHereItIs}, trace.progressText())
 }
 
 // A tutor that ends its reply on the line itself says it once: it copies the
@@ -156,7 +156,7 @@ func TestAQuestionUrgedAgainIsPostedInTheSameTurn(t *testing.T) {
 	require.Equal(t, 1, *posed)
 	require.Equal(t, leadIn, state.FinalAnswer)
 	require.Equal(t, leadIn, trace.answer())
-	require.Equal(t, []string{orasNewSituation, orasHereItIs}, trace.retractedText())
+	require.Equal(t, []string{orasNewSituation, orasHereItIs}, trace.progressText())
 	require.NotContains(t, state.FinalAnswer, mastery.QuestionPendingNotice("en"))
 }
 
@@ -180,7 +180,7 @@ func TestAnAnnouncedCardOnAStepWorkedByAskingIsSentBackForTheRoutesQuestion(t *t
 	require.Equal(t, 1, *posed, "the question is posted once the round is sent back")
 	require.Equal(t, leadIn, state.FinalAnswer)
 	require.Equal(t, leadIn, trace.answer())
-	require.Equal(t, []string{announced}, trace.retractedText())
+	require.Equal(t, []string{announced}, trace.progressText())
 }
 
 // The learner's own line, in their language as the route recorded it. The

@@ -286,6 +286,9 @@ func designOutline(ctx context.Context, pathID string, request OutlineRequest, w
 		themes = nil
 	}
 	var kept *DesignedOutline
+	// cleaned is a route that stated a private key, with the sentences that
+	// stated it taken out: it stands if no retry arrives with a better one.
+	var cleaned *DesignedOutline
 	replies := 0
 	reply, problem := "", ""
 	for attempt := 0; attempt < 2; attempt++ {
@@ -294,18 +297,28 @@ func designOutline(ctx context.Context, pathID string, request OutlineRequest, w
 			System: system, User: user, Reply: reply, Retry: outlineRetry(request.Language, problem),
 		})
 		if err != nil {
+			if kept == nil && cleaned != nil {
+				kept = cleaned
+			}
 			if kept == nil {
 				return nil, err
 			}
 			break // what validated stands; the retry never arrived
 		}
 		replies++
-		design, err := readOutline(pathID, themes, request.Materials, text)
+		design, err := readOutline(pathID, themes, request.Materials, text, request.Language)
 		if err != nil {
+			if design != nil && (cleaned == nil || standsInFor(design, cleaned)) {
+				cleaned = design
+			}
 			if kept != nil {
 				break // the retry undid a route that had validated
 			}
 			if attempt == 1 {
+				if cleaned != nil {
+					kept = cleaned
+					break
+				}
 				return nil, err
 			}
 			reply, problem = text, retryProblem(err)
@@ -361,7 +374,7 @@ func taught(design *DesignedOutline) int {
 // malformed region among useful content costs that region alone and is
 // reported — its objective graph consistent, the themes it says it is built
 // from read off its regions, and which documents it left out computed.
-func readOutline(pathID string, themes []OutlineTheme, materials OutlineMaterials, reply string,
+func readOutline(pathID string, themes []OutlineTheme, materials OutlineMaterials, reply, language string,
 ) (*DesignedOutline, error) {
 	value, ok := FirstJSONValue(reply)
 	if !ok {
@@ -397,13 +410,21 @@ func readOutline(pathID string, themes []OutlineTheme, materials OutlineMaterial
 	if discarded == nil {
 		discarded = []DiscardedModule{}
 	}
-	design := assembled(modules, discarded, materials, rawModules, asString(data["description"]))
+	// What the learner reads of the route is taken out of what states an
+	// objective's private key (see route_guard.go). The route with those
+	// sentences gone is returned beside the error, so that a retry that never
+	// arrives still leaves a route that says nothing of the answer.
+	description, leaks := CleanRoute(modules, asString(data["description"]), nil, language)
+	design := assembled(modules, discarded, materials, rawModules, description)
 	placed := placedThemes(rawModules)
 	for _, theme := range themes {
 		if placed[outlineKey(theme.Landmark)] {
 			continue
 		}
 		design.UnplacedThemes = append(design.UnplacedThemes, theme.Landmark)
+	}
+	if len(leaks) > 0 {
+		return design, &OutlineError{Message: LeakMessage(leaks)}
 	}
 	return design, nil
 }
@@ -895,6 +916,10 @@ When the topic is itself a language being learned (an English course, Japanese g
 Give every module an "objective": one sentence saying what the learner will be able to do once this module is cleared. Write it as an ability, not as a list of topics ("Read a proof by induction and say where the inductive step is used", not "Induction, base cases, and inductive steps"). This sentence is shown to the learner beside the module, and it is also the contract the module's knowledge points may later be reshaped against — so it must be specific enough that someone could tell whether a proposed knowledge point still serves it.
 
 Give every objective a "requirement": how well the learner has to know it. Four values only. "master" is a core ability of the goal — once taught, the learner must be able to do it or explain it on their own, and the engine keeps asking until several answers in a row are right. "understand" is what they must make sense of and tell apart from what it is not, without fluency — one right answer clears it. "familiar" is background, an overview, a convention: being taught it is enough, and no question is asked. "none" is in the material but not needed for this goal — on the route so the learner sees it was left out on purpose, and neither taught nor examined. Classify by the learner's goal: what they must do or explain unprompted is "master", what they must be able to follow and judge is "understand", what only sets the scene or gives the big picture is "familiar", what the goal does not need is "none". Do not mark every objective "master": an overview examined as a core ability has the learner quizzed again and again on what they only needed to hear about. Do not mark a core ability "familiar" to ask fewer questions either.
+
+Every learner-facing text on this route — the description, a module's name and objective, an objective's name — is read by the learner before they answer anything. It says what the learner has to be able to do or judge, never what it comes to: no final values, no chosen handling, no outcome, no answer to a question the route will ask. Write "Judge how a transfer that fails halfway is handled, and explain how the two balances end", not "Roll the whole transfer back; the balances end at A=500, B=300". The numbers a question starts from may appear; what it comes to may not.
+
+Beside every objective give two fields the learner never sees. "key_answer" is what a question on this objective comes to — the specific conclusion with its values, in a short phrase. "grading_basis" is what makes an answer on it right, in one clause. They are the server's alone, and nothing the learner reads may state them.
 `
 
 const outlineThemesEN = `
@@ -912,7 +937,7 @@ const outlineExcerptsEN = `
 const outlineUserEN = `Create a mastery route for this topic.
 Topic name: %s
 Learner destination: %s
-%sReturn: {"description":"one inviting sentence","modules":[{"name":"region name","objective":"what the learner can do after this module",%s"knowledge_points":[{"name":"specific objective","type":"concept","requirement":"master"}]}]}
+%sReturn: {"description":"one inviting sentence","modules":[{"name":"region name","objective":"what the learner can do after this module",%s"knowledge_points":[{"name":"specific objective","type":"concept","requirement":"master","key_answer":"what a question on it comes to","grading_basis":"what makes an answer on it right"}]}]}
 
 <learning_materials>
 %s
@@ -926,6 +951,10 @@ const outlineBaseZH = `你是精通式学习的课程架构师。请设计一条
 每个模块都要给一个 "objective"：一句话说明学完这个模块之后学习者能做什么。要写成一种能力，不要写成话题清单（写「读一个归纳法证明，并指出归纳步用在哪里」，不要写「归纳法、基例、归纳步」）。这句话会展示在模块旁边给学习者看，也是日后重塑这个模块知识点时要遵守的契约——所以必须具体到能据此判断某个知识点还算不算服务于它。
 
 每个目标都要给一个 "requirement"，说明学习者要对它掌握到什么程度。取值只有四种。"master"（掌握）是这个目标的核心能力：学完之后学习者必须能独立做出来或讲清楚，引擎会一直出题，直到连续几题都答对才算过。"understand"（理解）是要弄懂、能跟得上、能分辨对错，但不要求熟练：答对一道题就算过。"familiar"（了解、知道）是背景、概览、约定俗成的说明这类内容：听过讲解就算过，不出题。"none"（不要求）是材料里有、但这个学习目标用不上的内容：写进路线只是为了让学习者看到它是有意略过的，既不讲也不考。以学习者的目标来分：学完必须能独立做出来或讲清楚的，标 "master"；要能看懂、能分辨对错的，标 "understand"；只是铺垫、概览、了解即可的，标 "familiar"；目标用不上的，标 "none"。不要把所有目标都标成 "master"——概览和背景被当成核心能力去考核，学习者会被一而再再而三地考他只需要了解的东西。也不要为了少出题，把核心能力标成 "familiar"。
+
+这条路线上每一处面向学习者的文字——description、模块的 name 和 objective、目标的 name——学习者都会在任何作答之前读到。它们只写学习者要能做到什么、要能判断什么，绝不写结果：不写最终数值、不写该选的处理方式、不写结论、不写路线会出的题目的答案。写「能判断转账中途失败时该怎么处理，并解释两个账户的余额如何变化」，不要写「整笔转账回退，余额恢复为 A=500、B=300」。题目给出的初始数字可以出现，结果不可以。
+
+每个目标另外给两个学习者看不到的字段。"key_answer" 是这个目标上的题目会得出什么结论——带上具体数值的简短短语。"grading_basis" 用一个分句写明什么样的回答算对。它们只归服务端所有，学习者读到的任何文字都不得写出它们。
 `
 
 const outlineThemesZH = `
@@ -957,7 +986,7 @@ Such a route is classified honestly above all: a preface, the book's structure, 
 const outlineUserZH = `为下面的主题设计精通路线。
 主题名称：%s
 学习目的地：%s
-%s返回：{"description":"一句有吸引力的路线描述","modules":[{"name":"区域名称","objective":"学完这个模块后学习者能做什么",%s"knowledge_points":[{"name":"具体学习目标","type":"concept","requirement":"master"}]}]}
+%s返回：{"description":"一句有吸引力的路线描述","modules":[{"name":"区域名称","objective":"学完这个模块后学习者能做什么",%s"knowledge_points":[{"name":"具体学习目标","type":"concept","requirement":"master","key_answer":"这个目标上的题目会得出什么结论","grading_basis":"什么样的回答算对"}]}]}
 
 <learning_materials>
 %s

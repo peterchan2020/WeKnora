@@ -31,11 +31,9 @@ const (
 	masteryDesignTool  = tools.ToolMasteryDesignPath
 	masteryConfirmTool = tools.ToolMasteryConfirmPath
 	// masteryAnswerRejected is where a card reads why its reply was not
-	// graded.
+	// graded, and the reason is one of mastery's Rejection constants: a reply
+	// to a card that was already completed is "stale_card".
 	masteryAnswerRejected = "mastery_answer_rejected"
-	// staleCard is the rejection reason of a reply to a card that was already
-	// completed.
-	staleCard = "stale_card"
 )
 
 // Status is mastery_status: the path's map, the objective to work on now and
@@ -80,10 +78,19 @@ func (s *masteryService) Pose(ctx context.Context, tenantID uint64, pathID strin
 	if refused, err := s.refuseDraft(ctx, tenantID, pathID, tools.ToolMasteryQuiz); refused != nil || err != nil {
 		return refused, err
 	}
-	return mastery.QuizTool(s.store(ctx, tenantID, pathID), args, mastery.ToolSource{
+	outcome, err := mastery.QuizTool(s.store(ctx, tenantID, pathID), args, mastery.ToolSource{
 		NewQuestionID: func() string { return strings.ReplaceAll(uuid.NewString(), "-", "") },
 		Randbelow:     rand.Intn,
 	})
+	if err != nil || outcome == nil {
+		return outcome, err
+	}
+	if card, ok := outcome.Metadata[mastery.QuestionCardKey].(map[string]any); ok {
+		// The card names the route it was posed on, so the answer sent from it
+		// can be checked against the route the conversation is on by then.
+		card["path_id"] = pathID
+	}
+	return outcome, nil
 }
 
 // Grade is mastery_grade: the learner's answer to the open question — or the
@@ -96,7 +103,8 @@ func (s *masteryService) Grade(ctx context.Context, tenantID uint64, pathID stri
 	if refused, err := s.refuseDraft(ctx, tenantID, pathID, tools.ToolMasteryGrade); refused != nil || err != nil {
 		return refused, err
 	}
-	return mastery.GradeTool(ctx, s.store(ctx, tenantID, pathID), args, s.judge(models))
+	return mastery.GradeToolWithReasoning(ctx, s.store(ctx, tenantID, pathID), args, s.judge(models),
+		s.reasoningJudge(models))
 }
 
 // Assess is mastery_assess: the learner's explanation of a concept-type
@@ -211,10 +219,14 @@ func (s *masteryService) OpenTurn(ctx context.Context, tenantID uint64, sessionI
 	}
 	var grade map[string]any
 	stale, skipped := false, false
+	// rejection is why the card's reply was not graded, "" when it was or
+	// none was sent.
+	rejection := ""
 	if replied != nil {
 		var ruled types.AgentSteps
 		grade, ruled = s.gradeCardAnswer(ctx, tenantID, openedOn, sessionID, turnID, replied, models)
-		stale = grade == nil && rejectedAs(ruled, staleCard)
+		rejection = rejectionReason(ruled)
+		stale = grade == nil && rejection == mastery.RejectionStaleCard
 		opening.Steps = append(opening.Steps, ruled...)
 	}
 	if declined != nil {
@@ -231,6 +243,26 @@ func (s *masteryService) OpenTurn(ctx context.Context, tenantID uint64, sessionI
 	}
 	if opening.Seed == "" {
 		opening.Seed = mastery.OpeningSeed(stale, skipped, grade)
+		if grade == nil && rejection != "" && !stale {
+			// A reply the card sent back to the learner: said to the tutor as
+			// such, so no verdict is spoken over the card asking for one.
+			opening.Seed = mastery.RejectionSeed(rejection)
+		}
+		// A reply the engine had already ruled on is the result the card
+		// already showed — a second tab, a double tap, a retry. The tutor is
+		// told so beside that ruling, rather than left to read the stored
+		// verdict as a fresh one and teach the question again.
+		replayed := grade != nil && grade["replayed"] == true
+		if replayed {
+			opening.Seed = strings.Join([]string{opening.Seed, mastery.ReplayedGradeSeed(grade)}, "\n\n")
+		}
+		// The reason the learner gave with a confirmed choice is the tutor's
+		// to read, never the gate's.
+		if grade != nil && replied != nil && !replayed {
+			if reason := mastery.RationaleSeed(replied.Rationale); reason != "" {
+				opening.Seed = strings.Join([]string{opening.Seed, reason}, "\n\n")
+			}
+		}
 	}
 	// Which objectives a question has to wait for the tutor to teach, as the
 	// rulings above left the route — and which objective this turn is only to
@@ -245,8 +277,9 @@ func (s *masteryService) OpenTurn(ctx context.Context, tenantID uint64, sessionI
 	opening.TeachFirst, opening.TeachOnly, opening.LearnerLanguage = facts.teachFirst, facts.teachOnly, facts.language
 	opening.NextAction, opening.NextObjective, opening.NextGate = facts.nextAction, facts.nextObjective, facts.nextGate
 	// What the route's problems come to that the learner has yet to work out
-	// themselves: the tutor's reply is read for it before it reaches them.
-	opening.HiddenAnswers = s.unearnedAnswers(ctx, tenantID, pathID)
+	// themselves, and the key of the question still awaiting their answer: the
+	// tutor's reply is read for both before it reaches them.
+	opening.HiddenAnswers = s.heldAnswers(ctx, tenantID, pathID)
 	return opening, nil
 }
 
@@ -270,6 +303,27 @@ func (s *masteryService) unearnedAnswers(ctx context.Context, tenantID uint64, p
 	var answers []string
 	if err := s.store(ctx, tenantID, pathID).Mutate(func(tx mastery.InteractionTx) error {
 		answers = mastery.UnearnedAnswers(tx)
+		return nil
+	}); err != nil {
+		logger.Warnf(ctx, "[Mastery] the route could not be read for the answers it holds back, path %s: %v",
+			pathID, err)
+		return nil
+	}
+	return answers
+}
+
+// heldAnswers is what a turn on the path reads its every text against before
+// it reaches the learner: the answers of the route's problems the learner has
+// yet to produce themselves (see unearnedAnswers), and the key of the question
+// the path holds open while it still awaits their answer. A question asked
+// over that card — why an option is wrong, where the route stands — may be
+// hinted at in the reply, not answered: the dialogues showed the key written
+// in the words that followed the card. None when the route cannot be read: a
+// reply refused on an answer nobody knows of would be refused blind.
+func (s *masteryService) heldAnswers(ctx context.Context, tenantID uint64, pathID string) []string {
+	var answers []string
+	if err := s.store(ctx, tenantID, pathID).Mutate(func(tx mastery.InteractionTx) error {
+		answers = append(mastery.UnearnedAnswers(tx), mastery.PendingAnswerKeys(tx)...)
 		return nil
 	}); err != nil {
 		logger.Warnf(ctx, "[Mastery] the route could not be read for the answers it holds back, path %s: %v",
@@ -319,29 +373,77 @@ func (s *masteryService) openingFacts(ctx context.Context, tenantID uint64, path
 	}, nil
 }
 
-// RecordLesson keeps that the objective was taught, when the turn reported a
-// lesson: the gate of an objective that asks only for familiarity (see
-// mastery.RecordTaught). Nothing is kept for an objective that is not one of
-// those — an examined one is opened by its answers, not by a lesson — nor for
-// one already recorded.
-func (s *masteryService) RecordLesson(ctx context.Context, tenantID uint64, kpID, sessionID, turnID string,
-	taught bool,
+// RecordLessons keeps that the objectives a turn settled were taught: the
+// gate of an objective that asks only for familiarity (see
+// mastery.RecordTaught). asked is the objective the learner asked the turn to
+// teach: its reply is the lesson, and nothing is asked of a model about it.
+// Every other objective of the route that asks for nothing but teaching and
+// is not taught yet is read by the judge, wherever on the route it stands:
+// the reply teaching it settles it, and so does the learner stating it
+// correctly in their own words with the reply not correcting them. A judge
+// that cannot be reached records none of them, and the next turn teaches
+// them again. Nothing is kept for an objective that is not one of those, nor
+// for one already recorded.
+func (s *masteryService) RecordLessons(ctx context.Context, tenantID uint64, reply, asked, learner, sessionID,
+	turnID string, models types.MasteryModels,
 ) error {
-	if !taught || kpID == "" {
+	if strings.TrimSpace(reply) == "" && strings.TrimSpace(learner) == "" {
 		return nil
 	}
 	binding, err := s.paths.GetSessionBinding(ctx, tenantID, sessionID)
 	if err != nil || binding == nil {
 		return err
 	}
+	progress, err := s.LoadState(ctx, tenantID, binding.PathID)
+	if err != nil || progress == nil {
+		return err
+	}
+	taught := []string{}
+	if asked != "" {
+		taught = append(taught, asked)
+	}
+	// What the turn may have settled beside the one the learner asked for:
+	// every objective of the route that asks for nothing but teaching and is
+	// not taught yet. A reply teaches what it explains, wherever the
+	// objective stands — a learner who asks for the rest of the background is
+	// given it in one reply — and a learner states what they know in their
+	// own words; an objective neither speaks of is not worth a ruling.
+	said := reply + "\n" + learner
+	uncertain := []mastery.LessonObjective{}
+	for _, objective := range mastery.UntaughtFamiliar(progress) {
+		if objective.ID == asked || !mastery.SpeaksOf(said, objective.Name) {
+			continue
+		}
+		kp, _, _ := mastery.FindKnowledgePoint(progress, objective.ID)
+		uncertain = append(uncertain, mastery.LessonObjective{
+			ID: objective.ID, Name: objective.Name, Key: kp.KeyAnswer, Basis: kp.GradingBasis,
+		})
+	}
+	if len(uncertain) > 0 {
+		judge, _ := s.judgeRequest(models)
+		ids, err := mastery.JudgeLesson(ctx, judge, reply, learner, uncertain)
+		if err != nil {
+			logger.Warnf(ctx, "[Mastery] what the turn settled could not be read, session %s: %v", sessionID, err)
+		}
+		taught = append(taught, ids...)
+	}
+	if len(taught) == 0 {
+		return nil
+	}
 	return s.paths.Mutate(ctx, tenantID, binding.PathID, func(tx interfaces.MasteryPathTx) error {
 		progress := tx.Progress()
-		kp, _, _ := mastery.FindKnowledgePoint(progress, kpID)
-		if kp == nil || kp.Requirement() != mastery.RequirementFamiliar || mastery.IsTaught(progress, kpID) {
-			return nil
+		recorded := false
+		for _, kpID := range taught {
+			kp, _, _ := mastery.FindKnowledgePoint(progress, kpID)
+			if kp == nil || kp.Requirement() != mastery.RequirementFamiliar || mastery.IsTaught(progress, kpID) {
+				continue
+			}
+			mastery.RecordTaught(progress, kpID, sessionID, turnID, tx.Now())
+			recorded = true
 		}
-		mastery.RecordTaught(progress, kpID, sessionID, turnID, tx.Now())
-		tx.Touch()
+		if recorded {
+			tx.Touch()
+		}
 		return nil
 	})
 }
@@ -501,10 +603,13 @@ func masteryConfirmFailureReason(err error) string {
 }
 
 // gradeCardAnswer rules on the answer the learner submitted on their card, by
-// the tool the tutor would call. The reply is recorded on its question first.
-// The ruling is the mastery_grade payload, and the step it is published as. A
-// card that was already completed rejects the reply rather than showing it an
-// earlier attempt's verdict.
+// the tool the tutor would call. The reply is written on its question first,
+// where the question is read; what cannot be written is rejected, with the
+// reason the card reads. The ruling is the mastery_grade payload, and the step
+// it is published as. A card that was already completed rejects the reply
+// rather than showing it an earlier attempt's verdict. On a choice the option
+// the learner confirmed is what is graded; their words go to the tutor as
+// their reason (see RationaleSeed).
 func (s *masteryService) gradeCardAnswer(ctx context.Context, tenantID uint64, pathID,
 	sessionID, turnID string, answer *types.MasteryCardAnswer, models types.MasteryModels,
 ) (map[string]any, types.AgentSteps) {
@@ -512,8 +617,18 @@ func (s *masteryService) gradeCardAnswer(ctx context.Context, tenantID uint64, p
 		"question_id": answer.QuestionID, "answer": answer.Text,
 		"_session_id": sessionID, "_turn_id": turnID,
 	}
+	if answer.ChoiceLabel != "" {
+		args["answer"] = answer.ChoiceLabel
+	}
+	// What the learner wrote beside the option they confirmed is their reason:
+	// never graded as the answer, read for whether a right answer showed
+	// understanding (see mastery/verification.go).
+	if answer.ChoiceLabel != "" && answer.Rationale != "" {
+		args["_rationale"] = answer.Rationale
+	}
 	callID := types.MasteryToolCallIDPrefix + "grade-" + turnID + "-" + answer.QuestionID
-	rejected := func(reason, message string) types.AgentSteps {
+	rejected := func(reason string) types.AgentSteps {
+		message := mastery.RejectionMessage(reason)
 		detail := map[string]any{"question_id": answer.QuestionID, "message": message}
 		if reason != "" {
 			detail["reason"] = reason
@@ -523,19 +638,27 @@ func (s *masteryService) gradeCardAnswer(ctx context.Context, tenantID uint64, p
 			Data:  map[string]any{masteryAnswerRejected: detail},
 		})}
 	}
-	s.commitCardAnswer(ctx, tenantID, pathID, sessionID, turnID, answer)
+	// The card names the route it was read on. A reply to the card of a route
+	// the conversation has left is stale whatever it says; the path the turn
+	// is on is the session's own binding, never this field.
+	if answer.PathID != "" && answer.PathID != pathID {
+		return nil, rejected(mastery.RejectionStaleCard)
+	}
+	if reason := s.commitCardAnswer(ctx, tenantID, pathID, sessionID, turnID, answer); reason != "" {
+		return nil, rejected(reason)
+	}
 	outcome, err := s.Grade(ctx, tenantID, pathID, args, models)
 	if err != nil {
 		logger.Warnf(ctx, "[Mastery] card answer could not be graded, path %s question %s: %v",
 			pathID, answer.QuestionID, err)
-		return nil, rejected("", mastery.UnsubmittedAnswerRejection)
+		return nil, rejected(mastery.RejectionGradeUnavailable)
 	}
 	if !outcome.Success {
-		return nil, rejected("", mastery.UnsubmittedAnswerRejection)
+		return nil, rejected(outcome.Rejection)
 	}
 	grade, _ := outcome.Metadata[masteryGradeTool].(map[string]any)
 	if mastery.MismatchedCardReplay(grade, s.question(ctx, tenantID, pathID, answer.QuestionID), answer.Text) {
-		return nil, rejected(staleCard, mastery.StaleCardRejection)
+		return nil, rejected(mastery.RejectionStaleCard)
 	}
 	return grade, types.AgentSteps{rulingStep(callID, masteryGradeTool, args, &types.ToolResult{
 		Success: true, Output: outcome.Content, Data: tools.MasteryToolData(masteryGradeTool, outcome.Metadata),
@@ -543,23 +666,29 @@ func (s *masteryService) gradeCardAnswer(ctx context.Context, tenantID uint64, p
 }
 
 // commitCardAnswer records the reply on its question before anything rules on
-// it. A question whose last ruling was not final still awaits an answer, and
-// the reply to it is the learner's revised attempt: stored first, the ruling
-// judges what they wrote now instead of the attempt it replaces, and the
-// tutor's first status read already reports it as answered. Best-effort: the
-// answer is also the message the learner sent, so a card that is stale or a
-// record that cannot be written is logged and the ruling goes on.
+// it, in the unit of work the question is read in (see
+// mastery.CommitCardReply): a question whose last ruling was not final still
+// awaits an answer, and the reply to it is the learner's revised attempt,
+// stored first, so the ruling judges what they wrote now and the tutor's first
+// status read already reports it as answered. The reason of a rejection is
+// returned, "" once the reply is written — or kept in the chat by a question
+// that still waits (see RecordQuestionAnswer). A record that cannot be written
+// is the reply's rejection too: nothing is graded off a reply nobody stored.
 func (s *masteryService) commitCardAnswer(ctx context.Context, tenantID uint64, pathID,
 	sessionID, turnID string, answer *types.MasteryCardAnswer,
-) {
+) string {
 	err := s.paths.Mutate(ctx, tenantID, pathID, func(tx interfaces.MasteryPathTx) error {
-		_, err := mastery.RecordQuestionAnswer(tx, answer.Text, answer.QuestionID, sessionID, turnID)
-		return err
+		return mastery.CommitCardReply(tx, answer.QuestionID, answer.Text, answer.ChoiceLabel, sessionID, turnID)
 	})
-	if err != nil {
-		logger.Warnf(ctx, "[Mastery] card answer could not be recorded, path %s question %s: %v",
-			pathID, answer.QuestionID, err)
+	if err == nil {
+		return ""
 	}
+	if reason := mastery.AsCardReplyRejection(err); reason != "" {
+		return reason
+	}
+	logger.Warnf(ctx, "[Mastery] card answer could not be recorded, path %s question %s: %v",
+		pathID, answer.QuestionID, err)
+	return mastery.RejectionSaveFailed
 }
 
 // dropCardQuestion abandons the question the learner declined, and reports
@@ -604,14 +733,15 @@ func (s *masteryService) dropCardQuestion(ctx context.Context, tenantID uint64, 
 	}
 }
 
-// rejectedAs reports whether a ruling's single step is a rejection for the
-// given reason.
-func rejectedAs(steps types.AgentSteps, reason string) bool {
+// rejectionReason is the reason a ruling's single step was a rejection for,
+// "" when the ruling is no rejection or names none.
+func rejectionReason(steps types.AgentSteps) string {
 	if len(steps) != 1 || len(steps[0].ToolCalls) != 1 || steps[0].ToolCalls[0].Result == nil {
-		return false
+		return ""
 	}
 	detail, _ := steps[0].ToolCalls[0].Result.Data[masteryAnswerRejected].(map[string]any)
-	return detail["reason"] == reason
+	reason, _ := detail["reason"].(string)
+	return reason
 }
 
 // rulingStep is one of the engine's own records as the turn keeps it — a

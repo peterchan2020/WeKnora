@@ -65,6 +65,11 @@ function endsOnMasteryCard(events: ChatMessage[]): boolean {
   for (let i = events.length - 1; i >= 0; i--) {
     const event = events[i]
     if (event.type !== 'tool_call') continue
+    // The status a turn closes with is the engine's own record of where the
+    // route stands, published after the tutor is done. It is not what the
+    // turn ended on: a card posted before it is still the turn's end, and the
+    // turn that finishes a route and then poses a question ends on that card.
+    if (event.tool_name === 'mastery_status') continue
     const displayType = MASTERY_CARD_DISPLAY_TYPES.get(String(event.tool_name))
     return !!displayType && event.success !== false && event.display_type === displayType
   }
@@ -564,6 +569,61 @@ export function useChatStreamHandler(options: UseChatStreamHandlerOptions) {
     Array.isArray(agentSteps) &&
     agentSteps.some((step) => (step as ChatMessage | undefined)?.truncated === true)
 
+  // A tutor's turn keeps the model's reasoning, and the words it wrote before
+  // the call that posed a question, for the next turn to be replayed from.
+  // Neither is the learner's to read back: the reasoning is where the question
+  // is designed, answer and all, and the words before the card gave the answer
+  // away in the dialogues. Live, neither is streamed — the engine reads a
+  // tutor's text before it reaches the learner and streams no thought of its
+  // own — and a turn is read back the same way here. The server projects what
+  // it hands over (see the messages API); a server that has not is covered by
+  // this, so an older conversation reads the same as a new one.
+  const MASTERY_TUTOR_AGENT_ID = 'builtin-mastery-tutor'
+  // Every tool of the tutor's is named mastery_*; an agent with them mounted
+  // is known by its work, and a turn that opened on a route by its opening.
+  const isTutorTurn = (item: ChatMessage): boolean => {
+    if (item.role !== 'assistant') return false
+    if (item.agent_id === MASTERY_TUTOR_AGENT_ID) return true
+    const steps = Array.isArray(item.agent_steps) ? item.agent_steps : []
+    return steps.some((step) => {
+      const calls = Array.isArray(step?.tool_calls) ? step.tool_calls : []
+      return step?.opening != null
+        || calls.some((call) => String(call?.name ?? '').startsWith('mastery_'))
+    })
+  }
+  // withoutThought is a thinking tool's record without what it was asked and
+  // what it wrote down; how many thoughts it took stays.
+  const withoutThought = (call: Record<string, unknown>): Record<string, unknown> => {
+    const omit = (data: unknown) => {
+      if (!data || typeof data !== 'object') return data
+      const { thought: _thought, ...rest } = data as Record<string, unknown>
+      return rest
+    }
+    const result = call.result && typeof call.result === 'object'
+      ? { ...(call.result as Record<string, unknown>), data: omit((call.result as Record<string, unknown>).data) }
+      : call.result
+    return { ...call, args: omit(call.args), result }
+  }
+  // learnerSteps is a tutor turn's steps as the learner reads them: no
+  // reasoning, no words before the call that posed a question, no thought of
+  // the thinking tool. The words the engine published as progress stay — they
+  // were read before they reached anyone.
+  const learnerSteps = (steps: unknown[]): unknown[] => steps.map((raw) => {
+    const step = (raw ?? {}) as Record<string, unknown>
+    const calls = Array.isArray(step.tool_calls) ? step.tool_calls as Record<string, unknown>[] : []
+    const beforeQuestion = calls.some((call) => call?.name === 'mastery_quiz')
+    const thought = typeof step.thought === 'string' ? step.thought : ''
+    const reasoning = typeof step.reasoning_content === 'string' ? step.reasoning_content : ''
+    const hideThought = beforeQuestion && thought.trim() !== ''
+    if (!hideThought && !reasoning.trim() && !calls.some((call) => call?.name === 'thinking')) return raw
+    return {
+      ...step,
+      thought: hideThought ? '' : thought,
+      reasoning_content: '',
+      tool_calls: calls.map((call) => (call?.name === 'thinking' ? withoutThought(call) : call)),
+    }
+  })
+
   // Steering splits presentation, not the collaboration group. Its current
   // snapshot appears only on the last assistant segment of the parent turn.
   const consolidateCollaborationStatus = () => {
@@ -773,8 +833,12 @@ export function useChatStreamHandler(options: UseChatStreamHandlerOptions) {
 
       if (item.agent_steps && Array.isArray(item.agent_steps) && item.agent_steps.length > 0) {
         item.isAgentMode = true
+        // A tutor's turn is rebuilt as the learner may read it.
+        const steps = isTutorTurn(item)
+          ? learnerSteps(item.agent_steps as unknown[])
+          : item.agent_steps as unknown[]
         const restoredEvents = reconstructEventStreamFromSteps(
-          item.agent_steps as unknown[],
+          steps,
           String(item.content || ''),
           Boolean(item.is_completed),
           Boolean(item.is_fallback),

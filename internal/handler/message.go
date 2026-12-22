@@ -250,6 +250,7 @@ func (h *MessageHandler) LoadMessages(c *gin.Context) {
 		)
 		h.citeStoredQuotes(ctx, messages)
 		h.attachPendingPrompts(ctx, sessionID, messages)
+		projectLearnerMessages(messages)
 		c.JSON(http.StatusOK, gin.H{
 			"success": true,
 			"data":    rewriter.RewriteMessagesResponse(ctx, messages),
@@ -292,6 +293,7 @@ func (h *MessageHandler) LoadMessages(c *gin.Context) {
 	)
 	h.citeStoredQuotes(ctx, messages)
 	h.attachPendingPrompts(ctx, sessionID, messages)
+	projectLearnerMessages(messages)
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
 		"data":    rewriter.RewriteMessagesResponse(ctx, messages),

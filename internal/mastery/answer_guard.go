@@ -86,12 +86,13 @@ func numberStatedAsResult(text, number string) bool {
 	return false
 }
 
-// StatesAnswer is whether text states any of the answers — in full, or, for
-// one that carries a unit or names a thing counted, as its number stated as a
-// result: "= 540" gives away "540 eggs" as surely as the words do. The wider
-// reading is for what the tutor writes; whether the learner's own message
-// already says an answer is read strictly (AnswerStated), so a number their
-// solution passes through on the way to a wrong result does not set it free.
+// StatesAnswer is whether text states any of the answers — in full, as said
+// again in other words (answerRestated), or, for one that carries a unit or
+// names a thing counted, as its number stated as a result: "= 540" gives away
+// "540 eggs" as surely as the words do. The wider reading is for what the
+// tutor writes; whether the learner's own message already says an answer is
+// read strictly (AnswerStated), so a number their solution passes through on
+// the way to a wrong result does not set it free.
 func StatesAnswer(text string, answers []string) bool {
 	for _, answer := range answers {
 		if AnswerStated(text, answer) {
@@ -101,8 +102,82 @@ func StatesAnswer(text string, answers []string) bool {
 			numberStatedAsResult(text, number) {
 			return true
 		}
+		if answerRestated(text, answer) {
+			return true
+		}
 	}
 	return false
+}
+
+// restatableRunes is how long an answer has to be, normalized, before it can
+// be said again in other words: a shorter one is given away only as written.
+const restatableRunes = 8
+
+// restatedShare is how much of an answer a sentence has to carry — read in
+// pairs of neighbouring characters — to say it again in other words. One
+// clause of an answer says it on its own only where it is carried nearly as
+// it is written: a clause is too short for its share to mean much.
+const (
+	restatedShare       = 0.6
+	clauseRestatedShare = 0.9
+)
+
+// clauseRestatableRunes is how long a clause has to be to be read on its own.
+const clauseRestatableRunes = 12
+
+// answerClauses are what an answer's clauses are set off by.
+var answerClauses = regexp.MustCompile(`[,，;；。：:！!？?\n（）()「」“”"]`)
+
+// answerRestated is whether text says an answer again in other words: enough
+// of the pairs of neighbouring characters of the answer — or of one clause of
+// it long enough to say something on its own — are read in the text. What the
+// dialogues showed was the option on the learner's card said again beside it
+// with a word changed, which reading the option in full caught none of. A
+// sentence that only names what the lesson is about carries too little of an
+// answer to count.
+func answerRestated(text, answer string) bool {
+	key := normalizeAnswer(answer)
+	if len([]rune(key)) < restatableRunes {
+		return false
+	}
+	said := neighbouringPairs(normalizeAnswer(text))
+	if carries(said, neighbouringPairs(key), restatedShare) {
+		return true
+	}
+	for _, clause := range answerClauses.Split(answer, -1) {
+		clause = normalizeAnswer(clause)
+		if len([]rune(clause)) < clauseRestatableRunes {
+			continue
+		}
+		if carries(said, neighbouringPairs(clause), clauseRestatedShare) {
+			return true
+		}
+	}
+	return false
+}
+
+// neighbouringPairs is every pair of neighbouring characters of a text.
+func neighbouringPairs(text string) map[string]bool {
+	runes := []rune(text)
+	pairs := make(map[string]bool, len(runes))
+	for at := 1; at < len(runes); at++ {
+		pairs[string(runes[at-1:at+1])] = true
+	}
+	return pairs
+}
+
+// carries is whether said reads at least share of an answer's pairs.
+func carries(said, answer map[string]bool, share float64) bool {
+	if len(answer) == 0 {
+		return false
+	}
+	read := 0
+	for pair := range answer {
+		if said[pair] {
+			read++
+		}
+	}
+	return float64(read) >= share*float64(len(answer))
 }
 
 // statesNumber is whether a number as written on its own occurs in text.
@@ -190,8 +265,18 @@ func UnearnedAnswers(tx InteractionTx) []string {
 // solution is the answer as much as the tutor's own words are. What else the
 // reply says stays where it stood. "", when the answer is all it said.
 func WithoutAnswer(text string, answers []string) string {
+	return withoutStated(text, answers, func(said, answer string) bool {
+		return StatesAnswer(said, []string{answer})
+	})
+}
+
+// withoutStated is WithoutAnswer for any reading of what it is to state an
+// answer: states is asked of each sentence (and each quoted line) and of each
+// answer in turn, so that a reading which knows more of an answer than its
+// words — the numbers a key names — reads the same text.
+func withoutStated(text string, answers []string, states func(said, answer string) bool) string {
 	said := PyStrip(text)
-	if !StatesAnswer(said, answers) {
+	if !statesAny(said, answers, states) {
 		return said
 	}
 	dropped := make([]bool, len(said))
@@ -205,7 +290,7 @@ func WithoutAnswer(text string, answers []string) string {
 		if end <= at {
 			end = len(said)
 		}
-		if strings.HasPrefix(strings.TrimSpace(said[at:end]), ">") && StatesAnswer(said[at:end], answers) {
+		if strings.HasPrefix(strings.TrimSpace(said[at:end]), ">") && statesAny(said[at:end], answers, states) {
 			drop(at, end)
 		}
 		at = end
@@ -214,7 +299,7 @@ func WithoutAnswer(text string, answers []string) string {
 	// line is no sentence of theirs, and was read line by line above.
 	body := ownWords(said)
 	for _, unit := range sentences(said) {
-		if StatesAnswer(body[unit.start:unit.end], answers) {
+		if statesAny(body[unit.start:unit.end], answers, states) {
 			drop(unit.start, unit.end)
 		}
 	}
@@ -254,6 +339,17 @@ func WithoutAnswer(text string, answers []string) string {
 // answerGap is the blank a dropped sentence leaves in the middle of a line,
 // where the words around it were on the same line.
 var answerGap = regexp.MustCompile(`(\S)[ \t]{3,}`)
+
+// statesAny reports whether said states any of the answers under the reading
+// states takes.
+func statesAny(said string, answers []string, states func(said, answer string) bool) bool {
+	for _, answer := range answers {
+		if states(said, answer) {
+			return true
+		}
+	}
+	return false
+}
 
 // answerHeldLines are what a reply that said nothing but the answer is
 // replaced with, in the two languages the prompt pack is written in.

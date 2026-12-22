@@ -62,23 +62,52 @@ func (p pathStore) Mutate(fn func(tx mastery.InteractionTx) error) error {
 // answer the exact grader settles never reaches a model. models names the
 // model and how it is asked, as the tutoring agent holds them.
 func (s *masteryService) judge(models types.MasteryModels) mastery.Judge {
-	var request mastery.JudgeRequest
-	var err error
+	request, resolve := s.judgeRequest(models)
 	return func(ctx context.Context, items []mastery.JudgeItem) (map[string]*mastery.Verdict, error) {
-		if request == nil && err == nil {
-			var model chat.Chat
-			if model, err = s.judgeModel(ctx, models.Judge()); err == nil {
-				call := models.JudgeCall(masteryJudgeCall)
-				request = func(ctx context.Context, instruction string, payload any) (any, error) {
-					return askJSON(ctx, model, instruction, payload, call)
-				}
-			}
-		}
-		if err != nil {
+		if err := resolve(ctx); err != nil {
 			return nil, err
 		}
 		return mastery.JudgeAnswers(ctx, request, items)
 	}
+}
+
+// reasoningJudge is the judge that rules on whether a right answer showed
+// independent understanding (see mastery/verification.go), over the same
+// model as judge. An error rules nothing.
+func (s *masteryService) reasoningJudge(models types.MasteryModels) mastery.ReasoningJudge {
+	request, resolve := s.judgeRequest(models)
+	return func(ctx context.Context, item mastery.JudgeItem) (*mastery.ReasoningVerdict, error) {
+		if err := resolve(ctx); err != nil {
+			return nil, err
+		}
+		return mastery.JudgeReasoning(ctx, request, item)
+	}
+}
+
+// judgeRequest is one bounded JSON request to the judge model, and what finds
+// that model when it is first needed: a judge looks for its model before it
+// rules, so that a workspace with no model to judge with is told so rather
+// than handed a ruling that was never made. A model that cannot be found is
+// looked for again on the next call, and reports the same error.
+func (s *masteryService) judgeRequest(models types.MasteryModels) (mastery.JudgeRequest, func(context.Context) error) {
+	var model chat.Chat
+	var call types.MasteryCall
+	var err error
+	resolve := func(ctx context.Context) error {
+		if model == nil && err == nil {
+			if model, err = s.judgeModel(ctx, models.Judge()); err == nil {
+				call = models.JudgeCall(masteryJudgeCall)
+			}
+		}
+		return err
+	}
+	request := func(ctx context.Context, instruction string, payload any) (any, error) {
+		if err := resolve(ctx); err != nil {
+			return nil, err
+		}
+		return askJSON(ctx, model, instruction, payload, call)
+	}
+	return request, resolve
 }
 
 // judgeModel is the chat model that judges or designs: the one named, else —

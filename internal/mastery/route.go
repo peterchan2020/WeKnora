@@ -180,7 +180,10 @@ func RouteModules(progress *LearningProgress) []map[string]any {
 	for _, module := range progress.Modules {
 		points := make([]map[string]any, 0, len(module.KnowledgePoints))
 		for _, knowledge := range module.KnowledgePoints {
-			point := map[string]any{"name": knowledge.Name, "type": string(knowledge.Type)}
+			point := map[string]any{
+				"name": progress.SafeName(knowledge.Name, progress.ObjectiveFallback()),
+				"type": string(knowledge.Type),
+			}
 			if requirement := knowledge.Requirement(); requirement != RequirementMaster {
 				point["requirement"] = string(requirement)
 			}
@@ -189,9 +192,12 @@ func RouteModules(progress *LearningProgress) []map[string]any {
 			}
 			points = append(points, point)
 		}
-		shown := map[string]any{"name": module.Name, "knowledge_points": points}
+		shown := map[string]any{
+			"name":             progress.SafeName(module.Name, progress.ModuleFallback()),
+			"knowledge_points": points,
+		}
 		if module.Objective != "" {
-			shown["objective"] = module.Objective
+			shown["objective"] = progress.SafeText(module.Objective)
 		}
 		modules = append(modules, shown)
 	}

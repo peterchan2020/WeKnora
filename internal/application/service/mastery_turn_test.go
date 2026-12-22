@@ -221,25 +221,22 @@ func TestOpenMasteryTurnHandsTheEngineTheAnswerReader(t *testing.T) {
 // goes: it records what the turn reported.
 type fakeMasteryLessonRecorder struct {
 	*fakeMasteryOpener
-	calls               int
-	kpID, session, turn string
-	taught              []bool
+	calls                                int
+	reply, asked, learner, session, turn string
 }
 
-func (f *fakeMasteryLessonRecorder) RecordLesson(_ context.Context, _ uint64, kpID, sessionID, turnID string,
-	taught bool,
+func (f *fakeMasteryLessonRecorder) RecordLessons(_ context.Context, _ uint64, reply, asked, learner, sessionID,
+	turnID string, _ types.MasteryModels,
 ) error {
 	f.calls++
-	f.kpID, f.session, f.turn = kpID, sessionID, turnID
-	f.taught = append(f.taught, taught)
+	f.reply, f.asked, f.learner, f.session, f.turn = reply, asked, learner, sessionID, turnID
 	return nil
 }
 
 // The engine is told how the turn reports its lesson: the mastery service
-// records what became of the objective the turn opened on as the one to
-// teach, told by the engine whether the reply was a lesson — with the session
-// and the turn it was. A turn that read no route when it opened reports
-// nothing.
+// records what the reply taught, with the objective the learner asked to be
+// taught when there is one — with the session and the turn it was. A turn
+// that read no route when it opened reports nothing.
 func TestOpenMasteryTurnHandsTheEngineTheLesson(t *testing.T) {
 	recorder := &fakeMasteryLessonRecorder{fakeMasteryOpener: &fakeMasteryOpener{
 		opening: &types.MasteryTurnOpening{Snapshot: "status", TeachOnly: "kp-overview"},
@@ -252,12 +249,13 @@ func TestOpenMasteryTurnHandsTheEngineTheLesson(t *testing.T) {
 	require.NotNil(t, engine.lesson)
 	require.Zero(t, recorder.calls, "nothing is recorded before the tutor is asked")
 
-	require.NoError(t, engine.lesson(tagTargetContext(), true))
-	require.NoError(t, engine.lesson(tagTargetContext(), false))
-	require.Equal(t, "kp-overview", recorder.kpID)
+	require.NoError(t, engine.lesson(tagTargetContext(), "这一项只需了解：全书分成五个部分。", "kp-overview", "继续"))
+	require.Equal(t, 1, recorder.calls)
+	require.Equal(t, "这一项只需了解：全书分成五个部分。", recorder.reply)
+	require.Equal(t, "kp-overview", recorder.asked)
+	require.Equal(t, "继续", recorder.learner)
 	require.Equal(t, "session-1", recorder.session)
 	require.Equal(t, "msg-1", recorder.turn, "a turn is the assistant message it writes")
-	require.Equal(t, []bool{true, false}, recorder.taught, "each report reaches the service as it was made")
 
 	// A turn on no path has no lesson to report: whatever the engine says of
 	// it reaches nothing. A turn whose route could not be read is handed no
@@ -268,7 +266,7 @@ func TestOpenMasteryTurnHandsTheEngineTheLesson(t *testing.T) {
 	svc.openMasteryTurn(tagTargetContext(), engine, tutorConfig(tools.ToolMasteryQuiz),
 		"session-1", "msg-2", nil, event.NewEventBus())
 	require.NotNil(t, engine.lesson)
-	require.NoError(t, engine.lesson(tagTargetContext(), true))
+	require.NoError(t, engine.lesson(tagTargetContext(), "这一项只需了解：全书分成五个部分。", "", "看一下学习进度"))
 	require.Zero(t, unbound.calls)
 
 	unread := &fakeMasteryLessonRecorder{fakeMasteryOpener: &fakeMasteryOpener{err: errors.New("the store is down")}}

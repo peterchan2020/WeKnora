@@ -156,6 +156,12 @@ func IsAssessedMastered(progress *LearningProgress, kp *KnowledgePoint) bool {
 	case RequirementFamiliar:
 		return IsTaught(progress, kp.ID)
 	}
+	// An objective whose last right answer did not show independent
+	// understanding is not mastered, whatever its score says, until an
+	// independent right answer clears it (see verification.go).
+	if VerificationPending(progress, kp.ID) != nil {
+		return false
+	}
 	required := map[string]bool{}
 	for _, task := range kp.RequiredVisualTasks {
 		required[task] = true
@@ -362,6 +368,39 @@ type NextStep struct {
 	// Method is how the objective is taught and checked, by its kind of
 	// knowledge and where the learner stands on it (see TeachingMethod).
 	Method *Method
+	// FamiliarRun are the objectives a reply may teach with this one, when it
+	// asks for nothing but teaching (see FamiliarRun). Empty on any other
+	// step.
+	FamiliarRun []FamiliarObjective
+	// AfterRun is the step that follows the run: what the reply goes on to
+	// once it has taught them. Nil when nothing is examined after the run, or
+	// when this step asks for more than teaching.
+	AfterRun *NextStep
+}
+
+// withFamiliarRun names, on a step that asks for nothing but teaching, the
+// objectives a reply may teach with it and what the reply goes on to after
+// them. Every other step is left as it is.
+func (n *NextStep) withFamiliarRun(progress *LearningProgress, modules []*LearningModule) *NextStep {
+	if n.Requirement != RequirementFamiliar {
+		return n
+	}
+	run := FamiliarRun(progress, n.KnowledgePointID)
+	if len(run) < 2 {
+		return n
+	}
+	n.FamiliarRun = run
+	n.Reason += " The objectives `familiar_run` lists ask for the same and nothing else, and nothing " +
+		"else stands between them: teach them in this same reply, one short section each. The turn " +
+		"records each one your reply teaches; one you leave out is taught next turn."
+	switch after := firstUnmasteredStep(progress, modules, run[len(run)-1].ID); {
+	case after == nil:
+		n.Reason += " That leaves nothing else on the route."
+	case after.Requirement != RequirementFamiliar:
+		n.AfterRun = after
+		n.Reason += " Then go on in this same reply to what `after_run` names, as its action asks."
+	}
+	return n
 }
 
 // ToDict renders the payload the tutor's tools and the dashboard consume.
@@ -404,6 +443,18 @@ func (n *NextStep) ToDict() map[string]any {
 	}
 	if method := n.Method.ToDict(); method != nil {
 		step["method"] = method
+	}
+	if len(n.FamiliarRun) > 1 {
+		run := make([]map[string]any, 0, len(n.FamiliarRun))
+		for _, objective := range n.FamiliarRun {
+			run = append(run, map[string]any{
+				"knowledge_point_id": objective.ID, "knowledge_point_name": objective.Name,
+			})
+		}
+		step["familiar_run"] = run
+	}
+	if n.AfterRun != nil {
+		step["after_run"] = n.AfterRun.ToDict()
 	}
 	return step
 }
@@ -481,7 +532,7 @@ func NextObjective(progress *LearningProgress, now float64, pendingSessionID str
 		step := &NextStep{
 			Action:           "answer_pending",
 			ModuleID:         pending.ModuleID,
-			ModuleName:       moduleName,
+			ModuleName:       progress.SafeName(moduleName, progress.ModuleFallback()),
 			KnowledgePointID: pending.KnowledgePointID,
 			Status:           "learning",
 			Reason:           "A posed question is awaiting the learner's answer; grade it with mastery_grade.",
@@ -493,7 +544,7 @@ func NextObjective(progress *LearningProgress, now float64, pendingSessionID str
 			step.ModuleID = moduleID
 		}
 		if kp != nil {
-			step.KnowledgePointName = kp.Name
+			step.KnowledgePointName = progress.SafeName(kp.Name, progress.ObjectiveFallback())
 			step.KnowledgePointType = string(kp.Type)
 			step.Status = ObjectiveStatus(progress, kp)
 			step.Gate = GateKind(kp)
@@ -522,9 +573,9 @@ func NextObjective(progress *LearningProgress, now float64, pendingSessionID str
 			step := &NextStep{
 				Action:             "review",
 				ModuleID:           moduleID,
-				ModuleName:         moduleName,
+				ModuleName:         progress.SafeName(moduleName, progress.ModuleFallback()),
 				KnowledgePointID:   kp.ID,
-				KnowledgePointName: kp.Name,
+				KnowledgePointName: progress.SafeName(kp.Name, progress.ObjectiveFallback()),
 				KnowledgePointType: string(kp.Type),
 				Status:             ObjectiveStatus(progress, kp),
 				Gate:               GateKind(kp),
@@ -541,19 +592,48 @@ func NextObjective(progress *LearningProgress, now float64, pendingSessionID str
 		}
 	}
 
-	var deferredFallback *NextStep
+	modules := orderedModules(progress)
+	if step := firstUnmasteredStep(progress, modules, ""); step != nil {
+		return step.withFamiliarRun(progress, modules)
+	}
+	return &NextStep{
+		Action: "complete",
+		Reason: "All objectives are mastered and no reviews are due.",
+	}
+}
+
+// orderedModules is the route's modules in the order the route runs them.
+func orderedModules(progress *LearningProgress) []*LearningModule {
 	modules := make([]*LearningModule, len(progress.Modules))
 	copy(modules, progress.Modules)
 	sort.SliceStable(modules, func(i, j int) bool {
 		return modules[i].Order < modules[j].Order
 	})
+	return modules
+}
+
+// firstUnmasteredStep is the first objective in route order, from the one
+// after afterID, that the route has yet to master: the step it is worked on
+// by, with what its prerequisites need first where they are gates. An
+// objective the learner set aside for later is passed over for one that is
+// not, and is the step only when nothing else is left. nil when the route
+// has nothing left to master after afterID.
+func firstUnmasteredStep(progress *LearningProgress, modules []*LearningModule, afterID string) *NextStep {
+	var deferredFallback *NextStep
+	passed := afterID == ""
 	for _, module := range modules {
 		for _, kp := range module.KnowledgePoints {
+			if !passed {
+				if kp.ID == afterID {
+					passed = true
+				}
+				continue
+			}
 			if IsMastered(progress, kp) {
 				continue
 			}
 			step := objectiveStep(progress, module, kp)
-			if _, isDeferred := deferred[kp.ID]; isDeferred {
+			if _, isDeferred := progress.DeferredObjectives[kp.ID]; isDeferred {
 				if deferredFallback == nil {
 					deferredFallback = step
 				}
@@ -569,13 +649,7 @@ func NextObjective(progress *LearningProgress, now float64, pendingSessionID str
 			return step
 		}
 	}
-	if deferredFallback != nil {
-		return deferredFallback
-	}
-	return &NextStep{
-		Action: "complete",
-		Reason: "All objectives are mastered and no reviews are due.",
-	}
+	return deferredFallback
 }
 
 // objectiveStep is one objective as the next thing to work on: its action and
@@ -605,6 +679,18 @@ func objectiveStep(progress *LearningProgress, module *LearningModule, kp *Knowl
 		}
 	case gate == "qualitative":
 		action = "assess"
+		if pending := VerificationPending(progress, kp.ID); pending != nil {
+			reason = "The last right answer did not show independent understanding (" + pending.Reason +
+				"): the score stands and the gate stays shut. Ask them to explain the idea in their own " +
+				"words, in a new situation, and record that with mastery_assess — a passed explanation " +
+				"is what clears it."
+		}
+	case VerificationPending(progress, kp.ID) != nil:
+		action = "verify"
+		reason = "The last right answer did not show independent understanding (" +
+			VerificationPending(progress, kp.ID).Reason + "): the score stands and the gate stays shut. " +
+			"Pose a verification question with mastery_quiz — the same objective in a new situation, " +
+			"with no answer given and none of its key steps worked through in your reply."
 	case requirement == RequirementUnderstand:
 		reason = "The learner only needs to understand this objective, and has not shown it yet: " +
 			"one right answer clears it."
@@ -612,9 +698,9 @@ func objectiveStep(progress *LearningProgress, module *LearningModule, kp *Knowl
 	step := &NextStep{
 		Action:             action,
 		ModuleID:           module.ID,
-		ModuleName:         module.Name,
+		ModuleName:         progress.SafeName(module.Name, progress.ModuleFallback()),
 		KnowledgePointID:   kp.ID,
-		KnowledgePointName: kp.Name,
+		KnowledgePointName: progress.SafeName(kp.Name, progress.ObjectiveFallback()),
 		KnowledgePointType: string(kp.Type),
 		Status:             status,
 		Gate:               gate,
@@ -653,7 +739,7 @@ func prerequisiteStep(progress *LearningProgress, kp *KnowledgePoint, modules []
 				continue
 			}
 			step := objectiveStep(progress, module, point)
-			step.UnblocksID, step.UnblocksName = kp.ID, kp.Name
+			step.UnblocksID, step.UnblocksName = kp.ID, progress.SafeName(kp.Name, progress.ObjectiveFallback())
 			if mastered {
 				step.Reason += " " + kp.Name + " has been missed twice running, and it stands on this: " +
 					"make it solid before going back to it."
@@ -772,7 +858,7 @@ func MapSummary(progress *LearningProgress, now float64) map[string]any {
 			_, isDeferred := progress.DeferredObjectives[kp.ID]
 			point := map[string]any{
 				"id":               kp.ID,
-				"name":             kp.Name,
+				"name":             progress.SafeName(kp.Name, progress.ObjectiveFallback()),
 				"type":             string(kp.Type),
 				"prerequisite_ids": copyStrings(kp.PrerequisiteIDs),
 				"topic_source_ids": copyStrings(kp.TopicSourceIDs),
@@ -785,6 +871,10 @@ func MapSummary(progress *LearningProgress, now float64) map[string]any {
 			if requirement := kp.Requirement(); requirement != RequirementMaster {
 				point["requirement"] = string(requirement)
 			}
+			if pending := VerificationPending(progress, kp.ID); pending != nil {
+				point["verification_pending"] = true
+				point["verification_reason"] = pending.Reason
+			}
 			if page := PageRefDict(kp.Page); page != nil {
 				point["page"] = page
 			}
@@ -792,8 +882,8 @@ func MapSummary(progress *LearningProgress, now float64) map[string]any {
 		}
 		modulesOut = append(modulesOut, map[string]any{
 			"id":               module.ID,
-			"name":             module.Name,
-			"objective":        module.Objective,
+			"name":             progress.SafeName(module.Name, progress.ModuleFallback()),
+			"objective":        progress.SafeText(module.Objective),
 			"order":            module.Order,
 			"mastered":         mastered,
 			"total":            len(module.KnowledgePoints) - countUnrequired(module),

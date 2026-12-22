@@ -873,15 +873,19 @@ func TestMasteryOpenTurnRefusesWhatItCannotRule(t *testing.T) {
 	require.Empty(t, opening.Steps)
 	require.Empty(t, opening.Seed)
 
-	// A card naming a question the path never held is refused, and the turn
-	// goes on: the tutor sorts out what the learner meant.
+	// A card naming a question the path never held is a card of a route the
+	// conversation has left: refused as stale, with that said, and the turn
+	// goes on — the tutor explains the card is stale.
 	opening, err = f.service.OpenTurn(f.ctx, 7, "s1", "turn-2",
 		&types.MasteryCardAnswer{QuestionID: "q-missing", Text: "4"}, nil, types.MasteryModels{}, nil)
 	require.NoError(t, err)
 	call := theRuling(t, opening)
 	require.False(t, call.Result.Success)
-	require.Equal(t, mastery.UnsubmittedAnswerRejection, call.Result.Error)
-	require.Empty(t, opening.Seed, "nothing was ruled on, so nothing is stated")
+	require.Equal(t, mastery.StaleCardRejection, call.Result.Error)
+	detail, ok := call.Result.Data["mastery_answer_rejected"].(map[string]any)
+	require.True(t, ok)
+	require.Equal(t, mastery.RejectionStaleCard, detail["reason"])
+	require.Equal(t, mastery.StaleCardSeed, opening.Seed)
 
 	// So is one the judge cannot rule on yet. The question stays open for the
 	// tutor's own call to ask the judge again — carrying the learner's answer,
@@ -891,8 +895,15 @@ func TestMasteryOpenTurnRefusesWhatItCannotRule(t *testing.T) {
 	opening, err = f.service.OpenTurn(f.ctx, 7, "s1", "turn-3",
 		&types.MasteryCardAnswer{QuestionID: "q-carry", Text: "because columns overflow"}, nil, types.MasteryModels{}, nil)
 	require.NoError(t, err)
-	require.False(t, theRuling(t, opening).Result.Success)
-	require.Empty(t, opening.Seed)
+	rejected := theRuling(t, opening)
+	require.False(t, rejected.Result.Success)
+	detail, ok = rejected.Result.Data["mastery_answer_rejected"].(map[string]any)
+	require.True(t, ok)
+	require.Equal(t, mastery.RejectionGradeUnavailable, detail["reason"],
+		"the card is told the answer was saved and may be sent again")
+	// The tutor is told to rule on it itself, the answer being on the question.
+	require.Equal(t, mastery.RejectionSeed(mastery.RejectionGradeUnavailable), opening.Seed)
+	require.Contains(t, opening.Seed, "call mastery_grade now")
 	require.Contains(t, opening.Snapshot, `"question_id":"q-carry"`)
 	kept := storedInteraction(t, f, "q-carry")
 	require.Equal(t, mastery.InteractionAnswered, kept.Status)

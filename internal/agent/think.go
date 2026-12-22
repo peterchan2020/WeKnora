@@ -384,6 +384,13 @@ func (e *AgentEngine) streamThinkingToEventBus(
 		if content == "" && !done {
 			return
 		}
+		// A tutor's reasoning is where the question is designed, answer and
+		// all: it reaches nobody. The learner sees the tools the tutor runs,
+		// and its text once it is read (see learnerStream). Nothing opens a
+		// thought stream, so nothing is left to close.
+		if e.learnerStream() {
+			return
+		}
 		emittedEventTypes["thought_chunk"]++
 		e.eventBus.Emit(ctx, event.Event{
 			ID:        thinkingID,
@@ -461,7 +468,7 @@ func (e *AgentEngine) streamThinkingToEventBus(
 							// The stream callback is the first place the model's
 							// arguments leave the engine; every subscriber gets
 							// them already without the mastery answer key.
-							Arguments: agenttools.SanitizeMasteryCallArgs(toolName, args),
+							Arguments: e.shownCallArgs(toolName, agenttools.SanitizeMasteryCallArgs(toolName, args)),
 							Iteration: iteration,
 						},
 					})
@@ -474,7 +481,7 @@ func (e *AgentEngine) streamThinkingToEventBus(
 						Data: event.AgentToolCallData{
 							ToolCallID: toolCallID,
 							ToolName:   toolName,
-							Arguments:  agenttools.SanitizeMasteryCallArgs(toolName, args),
+							Arguments:  e.shownCallArgs(toolName, agenttools.SanitizeMasteryCallArgs(toolName, args)),
 							Iteration:  iteration,
 						},
 					})
@@ -484,6 +491,11 @@ func (e *AgentEngine) streamThinkingToEventBus(
 			// Handle thinking tool's streaming thought content
 			if chunk.ResponseType == types.ResponseTypeThinking && chunk.Data != nil {
 				if source, _ := chunk.Data["source"].(string); source == "thinking_tool" {
+					// A thought the tutor thinks aloud here reaches nobody
+					// either (see learnerStream).
+					if e.learnerStream() {
+						return
+					}
 					toolCallID, _ := chunk.Data["tool_call_id"].(string)
 					eventID, exists := thinkingToolIDs[toolCallID]
 					if !exists {

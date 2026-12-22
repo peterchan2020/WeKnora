@@ -232,6 +232,16 @@ type KnowledgePoint struct {
 	// LearnerError is what the learner got wrong on the objective, as the
 	// design read their attempt. Empty unless Evidence is EvidenceFlawed.
 	LearnerError string `json:"learner_error,omitempty"`
+	// KeyAnswer is what a question on this objective comes to, as the design
+	// read it from the material: the handling to choose, the values it leaves,
+	// the conclusion to reach. It is the server's alone — never on a card,
+	// never in a route — and what every learner-facing text of the route is
+	// read against (see route_guard.go). Empty on a route designed before
+	// keys were kept, or one whose design had no answer to keep.
+	KeyAnswer string `json:"key_answer,omitempty"`
+	// GradingBasis is what makes an answer on this objective right, in a
+	// clause. Private like KeyAnswer.
+	GradingBasis string `json:"grading_basis,omitempty"`
 }
 
 // LearningModule groups knowledge points into one teaching block.
@@ -666,9 +676,19 @@ type PendingQuestion struct {
 	// AssistanceContext is the native registration identity; later teaching
 	// must not contaminate an unrelated question.
 	AssistanceContext map[string]string `json:"assistance_context"`
-	CreatedAt         float64           `json:"created_at"`
-	VisualContext     map[string]any    `json:"visual_context"`
-	AcceptedAnswers   []string          `json:"accepted_answers"`
+	// TeachingBefore is what the tutor wrote in the turn that posed the
+	// question, before the call: the lesson the card was put beside. It is
+	// the server's alone, kept so that the ruling can tell a question the
+	// tutor had already worked through from one the learner answered on
+	// their own (see verification.go).
+	TeachingBefore string `json:"teaching_before,omitempty"`
+	// KeySeen marks a question whose key the route the learner read already
+	// states (see QuestionKeySeen): answering it shows nothing they could
+	// not read off their own route, so it is never an independent attempt.
+	KeySeen         bool           `json:"key_seen,omitempty"`
+	CreatedAt       float64        `json:"created_at"`
+	VisualContext   map[string]any `json:"visual_context"`
+	AcceptedAnswers []string       `json:"accepted_answers"`
 	// Questions holds the leaves when this is a group; the parent owns
 	// lifecycle only, answer keys stay on its leaves.
 	Questions []*PendingQuestion `json:"questions"`
@@ -959,6 +979,13 @@ type LearningProgress struct {
 	// as mastered.
 	DeferredObjectives  map[string]*DeferredObjective `json:"deferred_objectives"`
 	ExplainedObjectives map[string]map[string]any     `json:"explained_objectives"`
+	// PendingVerifications are the objectives whose last right answer did
+	// not show independent understanding — the reason contradicted the key,
+	// the tutor had worked the question through before asking it, or the
+	// route the learner read already stated its key. Such an objective is
+	// not mastered whatever its score says, until an independent right
+	// answer clears it (see verification.go).
+	PendingVerifications map[string]*PendingVerification `json:"pending_verifications,omitempty"`
 	// PendingQuestion is the single outstanding question; grading reads its
 	// expected answer so the model never recalls it across turns.
 	PendingQuestion     *PendingQuestion  `json:"pending_question"`
@@ -1144,6 +1171,9 @@ func validateLoadedRecords(progress *LearningProgress) error {
 		return err
 	}
 	if err := nullValues("deferred_objectives", progress.DeferredObjectives); err != nil {
+		return err
+	}
+	if err := nullValues("pending_verifications", progress.PendingVerifications); err != nil {
 		return err
 	}
 	return nullValues("explained_objectives", progress.ExplainedObjectives)
@@ -1403,6 +1433,9 @@ func (p *LearningProgress) EnsureMaps() {
 	}
 	if p.DeferredObjectives == nil {
 		p.DeferredObjectives = map[string]*DeferredObjective{}
+	}
+	if p.PendingVerifications == nil {
+		p.PendingVerifications = map[string]*PendingVerification{}
 	}
 	if p.ExplainedObjectives == nil {
 		p.ExplainedObjectives = map[string]map[string]any{}

@@ -203,13 +203,16 @@ type MasteryService interface {
 	// openedWhole is whether the route was whole as the turn opened.
 	CloseTurn(ctx context.Context, tenantID uint64, sessionID, turnID string, openedWhole bool,
 	) (*types.AgentStep, error)
-	// RecordLesson keeps that the objective was taught, by the turn that
-	// opened on it as the one to teach and ended in a lesson — the only record
-	// an objective that asks for nothing but teaching has (see
-	// types.MasteryTurnOpening.TeachOnly). Nothing is kept for an objective
-	// that is examined, one already recorded, or a turn that taught nothing;
-	// kpID empty records nothing.
-	RecordLesson(ctx context.Context, tenantID uint64, kpID, sessionID, turnID string, taught bool) error
+	// RecordLessons keeps that the objectives a turn settled were taught —
+	// the only record an objective that asks for nothing but teaching has
+	// (see types.MasteryTurnOpening.TeachOnly). asked is the objective the
+	// learner asked the turn to teach: reply is its lesson, and nothing is
+	// asked of a model about it. The other objectives that ask for nothing
+	// but teaching and are not taught yet are read from reply and learner —
+	// the learner's own message — themselves. Nothing is kept for an
+	// objective that is examined or already recorded.
+	RecordLessons(ctx context.Context, tenantID uint64, reply, asked, learner, sessionID, turnID string,
+		models types.MasteryModels) error
 	// UnearnedAnswers is the final answers of the problems the session's route
 	// was cut from that the learner has yet to produce themselves (see
 	// types.MasteryAnswerReader). None on a session on no path.

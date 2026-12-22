@@ -844,7 +844,7 @@ import MasteryGradeCard from './MasteryGradeCard.vue';
 import MasteryStatusCard from './MasteryStatusCard.vue';
 import MasteryRouteCard from './MasteryRouteCard.vue';
 import MasteryRouteNotice from './MasteryRouteNotice.vue';
-import { masteryCardHostKey, masteryRouteCardOf, masteryRoutesOf, readMasteryGrade, readMasteryQuestion, readMasteryRouteFailure, readMasteryStatus } from '@/utils/masteryCards';
+import { masteryCardHostKey, masteryRouteCardOf, masteryRoutesOf, masteryRulingsOf, readMasteryGrade, readMasteryQuestion, readMasteryRouteFailure, readMasteryStatus } from '@/utils/masteryCards';
 import { isAssistantPageLink } from '@/utils/assistantPageLink';
 import AskUserCard from './AskUserCard.vue';
 import SecureFormCard from './SecureFormCard.vue';
@@ -2533,16 +2533,25 @@ const pinnedPageEdits = computed(() => {
 const showPageEditInStep = (event: any): boolean =>
   isPageEditEvent(event) && pinnedPageEdits.value.length === 0;
 
-// The mastery cards a tool call carries: the question it posed, the ruling it
-// published, or the path it reported. Null when the call carries none — which
-// is also what a call still running, or one that failed, carries.
-const masteryQuestionOf = (event: any): any => readMasteryQuestion(event);
-const masteryGradeOf = (event: any): any => readMasteryGrade(event);
-const masteryStatusOf = (event: any): any => readMasteryStatus(event);
-
 // A route is read across the conversation, not the message: which design it
 // is, whether a later one replaced it, and whether the learner started it.
 const masteryHost = inject(masteryCardHostKey, undefined);
+
+// The mastery cards a tool call carries: the question it posed, the ruling it
+// published, or the path it reported. Null when the call carries none — which
+// is also what a call still running, or one that failed, carries. A call that
+// only showed again a question the learner already has open carries none
+// either: one question is one card, and the card they have is the one to
+// answer.
+const masteryQuestionOf = (event: any): any => {
+  const question = readMasteryQuestion(event)
+  if (!question) return null
+  const callId = String(event?.tool_call_id ?? '').trim()
+  return masteryRulingsOf(masteryHost).repeatedQuestionCalls.has(callId) ? null : question
+};
+const masteryGradeOf = (event: any): any => readMasteryGrade(event);
+const masteryStatusOf = (event: any): any => readMasteryStatus(event);
+
 const masteryRouteOf = (event: any): any => masteryRouteCardOf(masteryRoutesOf(masteryHost), event);
 // A route that could not be designed or started carries no card of its own
 // making, so it is read off the failure itself.

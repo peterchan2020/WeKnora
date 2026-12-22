@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"runtime/debug"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -260,6 +261,7 @@ func (e *AgentEngine) executeToolCalls(
 	if len(response.ToolCalls) == 0 {
 		return nil
 	}
+	e.noteTeaching(response.Content)
 
 	round := iteration + 1
 	n := len(response.ToolCalls)
@@ -289,6 +291,25 @@ func (e *AgentEngine) executeToolCalls(
 		}
 	}
 	return nil
+}
+
+// noteTeaching keeps what the model wrote in a round that went on to call
+// tools: the words a question posed in this turn is put beside. mastery_quiz
+// keeps them on the question for the ruling to read (see
+// mastery/verification.go), so a question whose key steps the tutor had just
+// carried out in front of the learner is not taken for one they answered on
+// their own. It is the engine's own record of what the tutor wrote, and never
+// reaches the learner.
+func (e *AgentEngine) noteTeaching(text string) {
+	if strings.TrimSpace(text) == "" {
+		return
+	}
+	e.teaching = append(e.teaching, text)
+}
+
+// turnTeaching is what the tutor wrote in this turn before its tool calls.
+func (e *AgentEngine) turnTeaching() string {
+	return strings.Join(e.teaching, "\n\n")
 }
 
 // truncatedArgumentsError is handed to the model instead of a tool result when
@@ -431,7 +452,7 @@ func (e *AgentEngine) emitToolOutcome(
 			Success:    result.Success,
 			Duration:   toolCall.Duration,
 			Iteration:  iteration,
-			Data:       agenttools.SanitizeToolDataForClient(toolCall.Name, result.Data),
+			Data:       e.shownToolData(toolCall.Name, agenttools.SanitizeToolDataForClient(toolCall.Name, result.Data)),
 		},
 	})
 
@@ -445,7 +466,7 @@ func (e *AgentEngine) emitToolOutcome(
 			// Refused and panicked calls carry the provider's raw argument
 			// text; the mastery answer key is withheld from the action record
 			// the same way as from every other published copy.
-			ToolInput:  agenttools.SanitizeMasteryCallArgs(toolCall.Name, toolCall.ExecutionArgs()),
+			ToolInput:  e.shownCallArgs(toolCall.Name, agenttools.SanitizeMasteryCallArgs(toolCall.Name, toolCall.ExecutionArgs())),
 			ToolOutput: result.Output,
 			Success:    result.Success,
 			Error:      result.Error,
@@ -618,7 +639,7 @@ func (e *AgentEngine) runToolCallAnswered(
 		Data: event.AgentToolCallData{
 			ToolCallID: tc.ID,
 			ToolName:   executionName,
-			Arguments:  agenttools.SanitizeToolCallArgsForClient(executionName, executionArgs),
+			Arguments:  e.shownCallArgs(executionName, agenttools.SanitizeToolCallArgsForClient(executionName, executionArgs)),
 			Iteration:  iteration,
 			Hint:       toolHint,
 		},
@@ -679,6 +700,7 @@ func (e *AgentEngine) runToolCallAnswered(
 		ToolCallID:         tc.ID,
 		UserID:             principal.StorageID(),
 		UserQuery:          e.turnQuery(),
+		TutorText:          e.turnTeaching(),
 		// What the turn bound is the turn's own fact too: a route is designed
 		// off it, never off anything a model wrote.
 		MasteryMaterials: e.config.MasteryMaterials,

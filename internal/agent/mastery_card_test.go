@@ -26,13 +26,15 @@ import (
 const quizContractError = "expected_answer must be one of the options"
 
 // answerTrace is the answer stream as the stream handler keeps it: the text
-// of each answer event, and the ones a progress event retracted.
+// of each answer event, the ones a progress event retracted, and the text
+// each progress event published.
 type answerTrace struct {
 	mu        sync.Mutex
 	order     []string
 	text      map[string]string
 	done      []string
 	retracted map[string]bool
+	progress  []string
 }
 
 func newAnswerTrace(bus *event.EventBus) *answerTrace {
@@ -58,9 +60,16 @@ func newAnswerTrace(bus *event.EventBus) *answerTrace {
 		return nil
 	})
 	bus.On(event.EventAgentProgress, func(_ context.Context, evt event.Event) error {
+		data, ok := evt.Data.(event.AgentProgressData)
+		if !ok {
+			return nil
+		}
 		trace.mu.Lock()
 		defer trace.mu.Unlock()
 		trace.retracted[evt.ID] = true
+		if data.Content != "" {
+			trace.progress = append(trace.progress, data.Content)
+		}
 		return nil
 	})
 	return trace
@@ -79,7 +88,10 @@ func (a *answerTrace) answer() string {
 	return live.String()
 }
 
-// retracted is the text that left the answer area, in the order it did.
+// retracted is the text that left the answer area, in the order it did. A
+// tutor's round is held while it is written (see holdsAnswer), so on a tutor's
+// turn nothing streamed and nothing was retracted: what the round wrote went
+// straight to progress.
 func (a *answerTrace) retractedText() []string {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -90,6 +102,15 @@ func (a *answerTrace) retractedText() []string {
 		}
 	}
 	return gone
+}
+
+// progressText is what the turn published as its progress, in order: the
+// words of a round that went on to other work, read before they reached the
+// learner.
+func (a *answerTrace) progressText() []string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return append([]string(nil), a.progress...)
 }
 
 // closed reports how many answer streams were closed with a Done marker.
@@ -212,7 +233,8 @@ func TestMasteryQuizEndsTheTurnBesideOtherWork(t *testing.T) {
 	require.Equal(t, 1, *posted)
 	require.Len(t, model.calls, 1, "the other call's result is nothing the model needs back")
 	require.Empty(t, state.FinalAnswer)
-	require.Equal(t, []string{preamble}, trace.retractedText(), "the preamble leaves the answer area")
+	require.Empty(t, trace.retractedText(), "a held round streams nothing to retract")
+	require.Equal(t, []string{preamble}, trace.progressText(), "the preamble reaches the learner as progress")
 	require.Equal(t, preamble, state.RoundSteps[0].Progress, "and is kept as what it was")
 	require.Equal(t, preamble, state.RoundSteps[0].Thought)
 	require.Equal(t, 1, trace.closed())
@@ -304,7 +326,7 @@ func TestAnUndeliveredQuizSendsAProseReplyBack(t *testing.T) {
 			"the instruction is not written into the transcript")
 	}
 	require.True(t, said)
-	require.Equal(t, []string{prose}, trace.retractedText())
+	require.Equal(t, []string{prose}, trace.progressText())
 	require.Equal(t, prose, state.RoundSteps[1].Progress)
 	require.Equal(t, 1, trace.closed())
 	require.Empty(t, trace.answer())
@@ -335,7 +357,7 @@ func TestAnUndeliveredQuizIsSentBackOnlyOnce(t *testing.T) {
 	require.Equal(t, account, state.FinalAnswer)
 	require.Equal(t, 1, trace.closed())
 	require.Equal(t, account, trace.answer(), "only the final account is left in the answer area")
-	require.Equal(t, []string{first}, trace.retractedText())
+	require.Equal(t, []string{first}, trace.progressText())
 }
 
 // With no round left to send back to, what the model wrote stands.

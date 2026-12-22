@@ -225,6 +225,20 @@
                             {{ t('agentStream.mastery.route.adjust') }}
                         </button>
                     </div>
+                    <!-- A question the route holds open whose card is not on
+                         this page: the turn that posed it is not loaded, or
+                         its steps folded over it. It is said, and the card
+                         can be put back in front of the learner. -->
+                    <div v-if="masteryNeedsResume" class="mastery-dock" role="status">
+                        <span class="mastery-dock__lead">
+                            <t-icon name="help-circle" size="14px" />
+                            <span>{{ t('agentStream.mastery.pendingNotice') }}</span>
+                        </span>
+                        <button type="button" class="mastery-dock__btn is-primary" :disabled="masteryBusy"
+                            @click="resumeMasteryQuestion">
+                            {{ t('agentStream.mastery.pendingResume') }}
+                        </button>
+                    </div>
                     <div v-if="isAutomationSession" class="automation-session-notice" role="note">
                         <t-icon name="time" size="14px" />
                         <span>{{ t('automation.conversationNotice') }}</span>
@@ -322,6 +336,7 @@ import { persistedAssistantId, previewSteerMessage, discardSteerPreview, reconci
 import { resumeSuspendedRunKey } from '@/utils/suspendedRun';
 import {
     collectMasteryRulings, collectMasteryRoutes, masteryCardHostKey, masteryTagStateOf,
+    type MasteryCardSubmission,
 } from '@/utils/masteryCards';
 import { masteryDockState } from '@/utils/masteryDock';
 // The tutor a learning route belongs to: a route's card sends its actions to
@@ -2042,16 +2057,32 @@ provide(resumeSuspendedRunKey, resumeSuspendedRun);
 // A mastery card is answered by starting a turn: the answer — or the question
 // declined — is the message, and the engine rules on it before the tutor is
 // asked anything. The cards read every ruling the conversation holds, so the
-// card that asked shows the verdict although it arrived a turn later.
+// card that asked shows the verdict although it arrived a turn later. A
+// choice is answered by the option the learner confirmed; what they wrote is
+// their reason, shown in the chat as they wrote it and sent beside it.
 const masteryRulings = computed(() => collectMasteryRulings(messagesList));
 // The card the running turn answers — { questionId, kind: 'answer' | 'skip' } —
 // or null when the turn is about something else.
 const masteryPending = ref<{ questionId: string; kind: 'answer' | 'skip' } | null>(null);
 const masteryBusy = computed(() => isReplying.value || composerLocked.value);
-const submitMasteryAnswer = (questionId: string, text: string) => {
-    if (masteryBusy.value || !text?.trim()) return false;
+const submitMasteryAnswer = (questionId: string, answer: MasteryCardSubmission | string) => {
+    if (masteryBusy.value) return false;
+    const submission: MasteryCardSubmission = typeof answer === 'string' ? { text: answer } : answer;
+    const words = submission.text.trim();
+    const choice = submission.choiceLabel?.trim() || '';
+    if (!choice && !words) return false;
     masteryPending.value = { questionId, kind: 'answer' };
-    void sendMsg(text, '', [], [], [], { masteryAnswer: { question_id: questionId, text } });
+    void sendMsg(submission.shown || words, '', [], [], [], {
+        masteryAnswer: {
+            question_id: questionId,
+            // The confirmed label is what a choice is graded by, and what a
+            // server that knows no other field reads it off.
+            text: choice || words,
+            ...(choice ? { choice_label: choice } : {}),
+            ...(choice && words ? { rationale: words } : {}),
+            ...(submission.pathId ? { path_id: submission.pathId } : {}),
+        },
+    });
     return true;
 };
 const skipMasteryQuestion = (questionId: string) => {
@@ -2116,6 +2147,23 @@ const openMasteryPage = (knowledgeBaseId: string, slug: string) => {
         name: 'knowledgeBaseDetail', params: { kbId: knowledgeBaseId }, query: { tab: 'wiki', slug },
     }).href;
     window.open(href, '_blank', 'noopener,noreferrer');
+};
+// The route's latest word says a question is open, and none of the loaded
+// messages carries its card: the turn that posed it is on a page of history
+// that is not loaded. The learner is told so, and can have the card put back
+// in front of them — the engine re-presents the question it holds, verbatim,
+// so there is one card to answer and no second question.
+const masteryNeedsResume = computed(() => {
+    if (props.embeddedMode) return false;
+    const routes = masteryRoutes.value;
+    const next = routes.latest?.next;
+    if (next?.action !== 'answer_pending' || routes.statusSuperseded) return false;
+    const open = masteryRulings.value.openQuestionId;
+    return next.pendingQuestionId ? next.pendingQuestionId !== open : !open;
+});
+const resumeMasteryQuestion = () => {
+    if (masteryBusy.value) return;
+    sendMasteryTurn(t('agentStream.mastery.resumeMessage'), undefined);
 };
 provide(masteryCardHostKey, {
     rulings: masteryRulings,

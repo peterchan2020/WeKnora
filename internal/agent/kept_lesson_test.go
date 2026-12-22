@@ -43,7 +43,7 @@ func TestTheLessonASentBackRoundTaughtStandsOverTheQuestion(t *testing.T) {
 	require.Equal(t, answer, trace.answer())
 	// The round that replaced the lesson was held while it was written: nothing
 	// of it reached the learner before the lesson could stand over it.
-	require.Equal(t, []string{lessonAndCheck}, trace.retractedText())
+	require.Equal(t, []string{lessonAndCheck}, trace.progressText())
 	// The lesson is the answer now: left on its step, it would be said again in
 	// later turns and show again as a step on reload.
 	require.Len(t, state.RoundSteps, 2)

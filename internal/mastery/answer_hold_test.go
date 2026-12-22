@@ -6,6 +6,7 @@ package mastery
 import (
 	"context"
 	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -146,8 +147,87 @@ func TestAnAnswerWithAUnitIsGivenAwayByItsNumber(t *testing.T) {
 	require.False(t, AnswerStated(attempt, "15 trays"), "read as the learner's own message, it passes through")
 }
 
+// An option is given away by a paraphrase of it. What the dialogues showed was
+// the correct option said again beside its card with a word changed, which
+// reading it in full caught none of. Most of an answer — or of one clause of
+// it long enough to say something on its own — read in a sentence gives it
+// away; a sentence that only names what the lesson is about shares too little
+// of it to count.
+func TestAnOptionIsGivenAwayByAParaphraseOfIt(t *testing.T) {
+	key := QuestionAnswerKeys(&PendingQuestion{
+		QuestionType: "choice", ExpectedAnswer: "C",
+		Options: []*PendingOption{
+			{Label: "A", Body: "不必发任何语句，第二条报错时 MySQL 已自动回滚整个事务"},
+			{Label: "B", Body: "COMMIT，因为扣款那条已经成功，应当把这笔改动保存下来"},
+			{Label: "C", Body: "ROLLBACK，撤销 START TRANSACTION 之后的全部改动，让 X、Y 都回到转账前"},
+			{Label: "D", Body: "先 SAVEPOINT，再单独提交扣款那一步"},
+		},
+	})
+	require.Contains(t, key, "ROLLBACK，撤销 START TRANSACTION 之后的全部改动，让 X、Y 都回到转账前")
+
+	const preamble = "第一步那条 UPDATE 虽然成功，此刻仍是未提交的暂存改动；而 ROLLBACK 撤销的是 START TRANSACTION 之后的全部改动。最后一步发什么，你来拍板。"
+	require.Equal(t, "第一步那条 UPDATE 虽然成功，此刻仍是未提交的暂存改动； 最后一步发什么，你来拍板。",
+		strings.Join(strings.Fields(WithoutAnswer(preamble, key)), " "),
+		"what a real tutor wrote over the card")
+
+	// The lesson goes on naming what it is about; a sentence that carries most
+	// of the option does not, whatever else it names.
+	const lesson = "ROLLBACK 和 COMMIT 都作用于这一整批改动，而不是任何单条语句。"
+	require.Equal(t, lesson, WithoutAnswer(lesson, key))
+	const other = "COMMIT 会把扣款那一步永久写入：X 的 200 元白扣，Y 却一分没多。"
+	require.Equal(t, other, WithoutAnswer(other, key), "what it says of a wrong option is not the answer")
+
+	// One clause of an answer, said again nearly as it is written.
+	const answer = "The trays come to 15; the eggs to 540 in all, by 36 to a tray"
+	require.Equal(t, "This last step is yours.", WithoutAnswer("The eggs come to 540 in all, by 36 to a tray. This last step is yours.", []string{answer}))
+	require.Equal(t, "Each tray takes 36, and there are 15 trays.",
+		WithoutAnswer("Each tray takes 36, and there are 15 trays.", []string{answer}), "the numbers on the way name no result")
+}
+
+// A question the learner already has on their card is not put on a second
+// card: the call that would only show it again poses nothing and shows
+// nothing. A question posed in another conversation is put on the card here.
+func TestAQuestionAlreadyOnTheCardIsNotShownTwice(t *testing.T) {
+	store := requirementStore(testKp("kp", KnowledgeProcedure))
+	drawn := 0
+	source := ToolSource{
+		NewQuestionID: func() string {
+			drawn++
+			return fmt.Sprintf("0000000000000000000000000000%04d", drawn)
+		},
+		Randbelow: func(int) int { return 0 },
+	}
+	shown, err := QuizTool(store, ToolArgs{
+		"knowledge_point_id": "kp", "question": "Nadia has 4 boxes of 3 cans. How many cans?",
+		"expected_answer": "12", "_session_id": "s1", "_turn_id": "t1",
+	}, source)
+	require.NoError(t, err)
+	require.True(t, shown.Success, shown.Content)
+	require.Contains(t, shown.Metadata, QuestionCardKey, "the question is put on the learner's card")
+
+	again, err := QuizTool(store, ToolArgs{
+		"knowledge_point_id": "kp", "question": "Nadia has 4 boxes of 3 cans. How many cans?",
+		"expected_answer": "12", "_session_id": "s1", "_turn_id": "t2",
+	}, source)
+	require.NoError(t, err)
+	require.True(t, again.Success, again.Content)
+	require.Equal(t, "already_pending", again.Metadata["mastery_quiz"].(map[string]any)["status"])
+	require.NotContains(t, again.Metadata, QuestionCardKey, "one question is one card")
+	require.Contains(t, again.Content, "already on the learner's card")
+
+	// The same question, asked for in a conversation that has no card for it.
+	resumed, err := QuizTool(store, ToolArgs{
+		"pending_action": "resume", "resume_question_id": "00000000000000000000000000000001",
+		"_session_id": "s2", "_turn_id": "t3",
+	}, source)
+	require.NoError(t, err)
+	require.True(t, resumed.Success, resumed.Content)
+	require.Equal(t, "already_pending", resumed.Metadata["mastery_quiz"].(map[string]any)["status"])
+	require.Contains(t, resumed.Metadata, QuestionCardKey, "this conversation has no card for it yet")
+}
+
 // A question asked again on an objective is asked in a new situation; the
-// card still open is shown again as it is.
+// card still open is left as it is.
 func TestAQuestionAskedAgainHasToBeANewOne(t *testing.T) {
 	require.True(t, SameQuestion("Nadia has 4 boxes of 3 cans. How many cans?", "nadia has 7 boxes of 2 cans.  how many cans?"))
 	require.True(t, SameQuestion("每盒有４个，共几盒？", "每盒有9个，共几盒？"), "width and numbers aside, the same question")
@@ -175,7 +255,8 @@ func TestAQuestionAskedAgainHasToBeANewOne(t *testing.T) {
 	shown := pose(first)
 	require.True(t, shown.Success, shown.Content)
 
-	// The card is still open: the same call shows it again, and is no repeat.
+	// The card is still open: the same call poses nothing new, and is no
+	// repeat.
 	again := pose(first)
 	require.True(t, again.Success, again.Content)
 	require.Equal(t, "already_pending", again.Metadata["mastery_quiz"].(map[string]any)["status"])

@@ -51,6 +51,10 @@ type ToolOutcome struct {
 	// other tool and for an assessment that was refused before any explanation
 	// was submitted. See notices.go.
 	AssessmentOutcome string
+	// Rejection is why a mastery_grade call ruled on nothing, as a card's
+	// reply reads it (see RejectionStaleCard): the question it named is no
+	// longer the one open. Empty for every other outcome.
+	Rejection string
 }
 
 // ToolArgs are a tool call's arguments as the model wrote them, plus what the
@@ -112,8 +116,12 @@ func lifecycleFailure(err error) (*ToolOutcome, bool) {
 		stale     *StaleInteractionError
 	)
 	switch {
-	case errors.As(err, &lifecycle), errors.As(err, &pending), errors.As(err, &stale):
-		return toolFailure(err.Error()), true
+	case errors.As(err, &pending), errors.As(err, &stale):
+		// Nothing is open under that name: a reply sent from a card is told
+		// so by its reason (see CommitCardReply and turn.go).
+		return &ToolOutcome{Content: err.Error(), Rejection: RejectionStaleCard}, true
+	case errors.As(err, &lifecycle):
+		return &ToolOutcome{Content: err.Error(), Rejection: lifecycle.Rejection}, true
 	}
 	return nil, false
 }
@@ -234,6 +242,11 @@ func QuizTool(store SemanticStore, args ToolArgs, source ToolSource) (*ToolOutco
 			Difficulty:       NormalizeDifficulty(args["difficulty"]),
 			VisualContext:    map[string]any{},
 			AcceptedAnswers:  []string{},
+			// What the tutor wrote in this turn before the call: the lesson
+			// the card is put beside, for the ruling to read (see
+			// verification.go). The engine hands it in; a model that wrote
+			// one has it read for nothing.
+			TeachingBefore: clampRunes(PyStrip(argText(args, "_teaching")), TeachingBeforeRunes),
 		}
 		if err := store.Mutate(func(tx InteractionTx) error {
 			kp, moduleID, _ := FindKnowledgePoint(tx.Progress(), kpID)
@@ -301,7 +314,8 @@ func QuizTool(store SemanticStore, args ToolArgs, source ToolSource) (*ToolOutco
 		kp, _, _ := FindKnowledgePoint(progress, posed.KnowledgePointID)
 		objectiveName := ""
 		if kp != nil {
-			objectiveName, qualitativePractice = kp.Name, qualitativeTypes[kp.Type]
+			objectiveName, qualitativePractice = progress.SafeName(kp.Name, progress.ObjectiveFallback()),
+				qualitativeTypes[kp.Type]
 		}
 		card = BuildQuestionCard(posed, objectiveName, AttemptNumber(progress, posed.KnowledgePointID))
 		payload = map[string]any{
@@ -322,10 +336,20 @@ func QuizTool(store SemanticStore, args ToolArgs, source ToolSource) (*ToolOutco
 	if !created {
 		payload["status"] = "already_pending"
 	}
+	// A question the learner already has on their card in this conversation
+	// is not shown again: one question is one card, and a second card for it
+	// is a second thing to answer, each on its own. A question posed in
+	// another conversation is shown here — this conversation has no card for
+	// it yet.
+	shown := created || !showingOpen(interaction, sessionID)
+	metadata := map[string]any{"mastery_quiz": payload}
+	if shown {
+		metadata[QuestionCardKey] = card
+	}
 	return &ToolOutcome{
 		Success:  true,
-		Content:  quizNotice(created, echoedOptions, qualitativePractice),
-		Metadata: map[string]any{"mastery_quiz": payload, QuestionCardKey: card},
+		Content:  quizNotice(created, shown, echoedOptions, qualitativePractice),
+		Metadata: metadata,
 	}, nil
 }
 
@@ -354,19 +378,28 @@ func pendingOptions(options []OptionPair) []*PendingOption {
 }
 
 // quizNotice is what the model reads after a question was put on the card.
-func quizNotice(created, echoedOptions, qualitativePractice bool) string {
+func quizNotice(created, shown, echoedOptions, qualitativePractice bool) string {
 	var notice string
-	if created {
+	switch {
+	case created:
 		notice = "The question is on the learner's answer card and this turn ends here. " +
 			"Their answer arrives as the next message; grade it then with mastery_grade."
-	} else {
-		// The engine holds one open question per path, so a second call
-		// re-presents the existing card instead of posing anything new. Said
+	case shown:
+		// The engine holds one open question per path, and this conversation
+		// has not shown it: the open question is put on the card here, and
+		// nothing new is posed.
+		notice = "No new question was posed: the question the path holds open was put on the " +
+			"learner's card in this conversation. Its parameters were ignored. The turn ends " +
+			"here — their answer arrives as the next message."
+	default:
+		// The engine holds one open question per path, and the learner already
+		// has its card: a second call poses nothing and shows nothing. Said
 		// plainly: a model that had already posed one this round could not
 		// tell that its extra call did nothing, and kept making it.
-		notice = "No new question was posed: the learner already has an open question on " +
-			"their card, and this call re-presented that same one. Its parameters were " +
-			"ignored. The turn ends here — their answer arrives as the next message. " +
+		notice = "No new question was posed: the question the path holds open is already on " +
+			"the learner's card, and this call added nothing to it — a question is one card, " +
+			"and calling again does not bring it back. Its parameters were ignored. The turn " +
+			"ends here — their answer arrives as the next message. " +
 			"Posing a question ends the turn, so do not call any further tools after " +
 			"mastery_quiz in the same round; nothing you plan after it will run."
 	}
@@ -400,6 +433,17 @@ func quizNotice(created, echoedOptions, qualitativePractice bool) string {
 // text the model authored: a model call outside a card turn must not credit
 // mastery for its own words.
 func GradeTool(ctx context.Context, store SemanticStore, args ToolArgs, judge Judge,
+) (*ToolOutcome, error) {
+	return GradeToolWithReasoning(ctx, store, args, judge, nil)
+}
+
+// GradeToolWithReasoning is GradeTool with the judge that rules on whether a
+// right answer showed independent understanding (see verification.go). The
+// reason the learner wrote beside a confirmed option travels as
+// _rationale: never graded as the answer, read for what it says of their
+// understanding.
+func GradeToolWithReasoning(ctx context.Context, store SemanticStore, args ToolArgs, judge Judge,
+	reasoningJudge ReasoningJudge,
 ) (*ToolOutcome, error) {
 	sessionID, turnID := argText(args, "_session_id"), argText(args, "_turn_id")
 	submittedID := strings.TrimSpace(argText(args, "question_id"))
@@ -463,26 +507,29 @@ func GradeTool(ctx context.Context, store SemanticStore, args ToolArgs, judge Ju
 		}
 		key := pending.ExpectedAnswer
 		expected = &key
-		if pending.QuestionType == "choice" &&
-			(interaction == nil || interaction.Status != InteractionGraded) {
-			// The persisted options are the key a choice resolves to.
+		if pending.QuestionType == "choice" {
+			// The persisted options are the key a choice resolves to, and the
+			// text behind the labels the card shows — on a verdict replayed to
+			// a reply sent twice as much as on a fresh one.
 			choiceOptions = pending.ChoiceMap()
-			if resolvedKey := ResolveAnswer(pending.ExpectedAnswer, choiceOptions); resolvedKey != "" {
-				key = resolvedKey
-			}
-			resolved := ResolveChoiceSubmission(answer, choiceOptions)
-			if resolved == "" {
-				if HasOptionBodies(choiceOptions) {
-					// Grading is a permanent, deterministic record. An answer
-					// that maps onto no single option is unreadable, not wrong.
-					refusal = unreadableChoiceResult(answer, choiceOptions)
-					return nil
+			if interaction == nil || interaction.Status != InteractionGraded {
+				if resolvedKey := ResolveAnswer(pending.ExpectedAnswer, choiceOptions); resolvedKey != "" {
+					key = resolvedKey
 				}
-				// A question with no recoverable bodies: the raw reply is the
-				// only thing there is to compare.
-				resolved = answer
+				resolved := ResolveChoiceSubmission(answer, choiceOptions)
+				if resolved == "" {
+					if HasOptionBodies(choiceOptions) {
+						// Grading is a permanent, deterministic record. An answer
+						// that maps onto no single option is unreadable, not wrong.
+						refusal = unreadableChoiceResult(answer, choiceOptions)
+						return nil
+					}
+					// A question with no recoverable bodies: the raw reply is the
+					// only thing there is to compare.
+					resolved = answer
+				}
+				answerForGrading = &resolved
 			}
-			answerForGrading = &resolved
 		}
 		return nil
 	}); err != nil {
@@ -495,19 +542,22 @@ func GradeTool(ctx context.Context, store SemanticStore, args ToolArgs, judge Ju
 		return refusal, nil
 	}
 
-	interaction, replayed, err := GradeInteractionSemantic(ctx, store, GradeInteractionParams{
+	interaction, replayed, err := GradeInteractionSemanticJudged(ctx, store, GradeInteractionParams{
 		Answer: answer, QuestionID: submittedID, AnswerForGrading: answerForGrading,
 		ExpectedAnswer: expected, ResolvedChoiceOptions: choiceOptions, Scheduler: scheduler,
-		SessionID: sessionID, TurnID: turnID,
-	}, judge)
+		SessionID: sessionID, TurnID: turnID, Rationale: argText(args, "_rationale"),
+	}, judge, reasoningJudge)
 	if err != nil {
 		if outcome, refused := lifecycleFailure(err); refused {
 			// The common way here is grading something the turn already ruled
 			// on: an answer sent from a card is graded before the tutor
 			// starts, and a graded question is no longer the open one.
-			return toolFailure(outcome.Content + " — if the learner answered on their card, the " +
-				"engine graded it when this turn began and the verdict is in your briefing " +
-				"above. Give them feedback and carry on; do not grade it again."), nil
+			return &ToolOutcome{
+				Content: outcome.Content + " — if the learner answered on their card, the " +
+					"engine graded it when this turn began and the verdict is in your briefing " +
+					"above. Give them feedback and carry on; do not grade it again.",
+				Rejection: outcome.Rejection,
+			}, nil
 		}
 		return nil, err
 	}
@@ -552,6 +602,12 @@ func GradeToolPayload(progress *LearningProgress, now float64, interaction *Inte
 	nextMove := "going on the same objective — teach the gap this attempt exposed, and " +
 		"when you pose the next question with mastery_quiz put that call last, since it ends the turn."
 	switch {
+	case result["verification_required"] == true:
+		nextMove = "going on the same objective — the answer was right, but it does not show that they " +
+			"can do this on their own, so the gate stays shut. Pose a verification question with " +
+			"mastery_quiz: the same objective in a NEW situation (other numbers, another case), with no " +
+			"answer and no hint in your reply, and without working its key steps through first. That " +
+			"call ends the turn, so put it last."
 	case mastered:
 		nextMove = "going: this objective is mastered, so continue with mastery_status.next."
 	case gate == "qualitative":
@@ -603,18 +659,22 @@ func GradeToolPayload(progress *LearningProgress, now float64, interaction *Inte
 		"mastered": mastered,
 		"next":     NextObjective(progress, now, "").ToDict(),
 		"result": BuildGradeResult(GradeResultParams{
-			QuestionID:         pending.QuestionID,
-			IsCorrect:          resultBoolPtr(result, "is_correct"),
-			LearnerAnswer:      learnerAnswer,
-			CorrectLabel:       key,
-			ChoiceOptions:      choiceOptions,
-			Explanation:        explanation,
-			Result:             resultText,
-			Final:              resultBoolDefault(result, "final", true),
-			NeedsClarification: resultBoolDefault(result, "needs_clarification", false),
-			Feedback:           pyStr(result["feedback"]),
-			Confidence:         resultFloatPtr(result, "confidence"),
-			Independent:        resultBoolPtr(result, "independent"),
+			QuestionID:           pending.QuestionID,
+			IsCorrect:            resultBoolPtr(result, "is_correct"),
+			LearnerAnswer:        learnerAnswer,
+			CorrectLabel:         key,
+			ChoiceOptions:        choiceOptions,
+			Explanation:          explanation,
+			Result:               resultText,
+			Final:                resultBoolDefault(result, "final", true),
+			NeedsClarification:   resultBoolDefault(result, "needs_clarification", false),
+			Feedback:             pyStr(result["feedback"]),
+			Confidence:           resultFloatPtr(result, "confidence"),
+			Independent:          resultBoolPtr(result, "independent"),
+			Reasoning:            pyStr(result["reasoning"]),
+			ReasoningFeedback:    pyStr(result["reasoning_feedback"]),
+			VerificationRequired: result["verification_required"] == true,
+			VerificationReason:   pyStr(result["verification_reason"]),
 		}),
 		// A graded card is not an answer to the learner. The verdict and the
 		// explanation are now on it, so a model that stops here leaves the

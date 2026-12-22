@@ -595,12 +595,17 @@ type MasteryClosing func(ctx context.Context, openedWhole bool) (*AgentStep, err
 // reading its replies for the answers it opened with, and none other.
 type MasteryAnswerReader func(ctx context.Context) ([]string, error)
 
-// MasteryLesson is told, as a turn on a mastery path ends, whether its reply
-// was a lesson: taught is whether the answer the learner got explains enough
-// to stand as teaching. It is asked only of a turn that opened on an objective
-// to teach and nothing else (see MasteryTurnOpening.TeachOnly). An error never
-// sinks the turn — the tutor's answer stands — so it is logged.
-type MasteryLesson func(ctx context.Context, taught bool) error
+// MasteryLesson is told, as a turn on a mastery path ends, what the turn
+// was: reply — the reply the learner read; asked — the objective the turn
+// opened on as the one to teach, when the learner asked for that lesson and
+// nothing else (see MasteryTurnOpening.TeachOnly), else ""; and learner —
+// the message the learner opened the turn with. The reply stands as the
+// lesson of the objective asked for; what the turn settled of the other
+// objectives that ask for nothing but teaching — what the reply taught, what
+// the learner showed they know in their own words — is for the path to read.
+// An error never sinks the turn — the tutor's answer stands — so it is
+// logged.
+type MasteryLesson func(ctx context.Context, reply, asked, learner string) error
 
 // MasteryQuoteReader reads stored chunks by id: the ones of them that are
 // still there to be read, with their text. A turn on a mastery path asks it

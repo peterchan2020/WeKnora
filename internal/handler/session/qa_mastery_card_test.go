@@ -41,3 +41,33 @@ func TestQARequestCarriesTheMasteryCard(t *testing.T) {
 	require.Equal(t, "q-sum", sent.MasteryAnswer.QuestionID)
 	require.Equal(t, "q-carry", sent.MasterySkip.QuestionID)
 }
+
+// A choice confirmed on the card rides with the confirmed label, the learner's
+// reason and the route the card was read on; a server that knows none of the
+// three still reads the choice off text, which carries the label.
+func TestQARequestCarriesAConfirmedChoice(t *testing.T) {
+	confirmed := &types.MasteryCardAnswer{
+		QuestionID: "q-tx", Text: "B", ChoiceLabel: "b", Rationale: " A ends with 600, B with 150. ", PathID: " path-1 ",
+	}
+	body, err := json.Marshal(CreateKnowledgeQARequest{Query: "B", MasteryAnswer: confirmed})
+	require.NoError(t, err)
+	require.Contains(t, string(body), `"mastery_answer":{"question_id":"q-tx","text":"B",`+
+		`"choice_label":"b","rationale":" A ends with 600, B with 150. ","path_id":" path-1 "}`)
+
+	normalized := confirmed.Normalize()
+	require.Equal(t, &types.MasteryCardAnswer{
+		QuestionID: "q-tx", Text: "B", ChoiceLabel: "B", Rationale: "A ends with 600, B with 150.", PathID: "path-1",
+	}, normalized, "the label is read as the card spells it")
+
+	rc := &qaRequestContext{
+		sessionID: "session", session: &types.Session{ID: "session"},
+		assistantMessage: &types.Message{ID: "answer"}, masteryAnswer: confirmed,
+	}
+	require.Equal(t, confirmed, rc.buildQARequest().MasteryAnswer, "the service takes it as it came")
+
+	// An option confirmed with nothing written is an answer; a blank field is
+	// an absent one, and neither words nor an option is nothing.
+	require.NotNil(t, (&types.MasteryCardAnswer{QuestionID: "q-tx", ChoiceLabel: "B"}).Normalize())
+	require.Nil(t, (&types.MasteryCardAnswer{QuestionID: "q-tx"}).Normalize())
+	require.Nil(t, (&types.MasteryCardAnswer{QuestionID: " ", Text: "B"}).Normalize())
+}

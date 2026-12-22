@@ -578,14 +578,172 @@ func requireToolOutcome(t *testing.T, path string, recorded, result map[string]a
 	}
 	metadata, _ := reported["metadata"].(map[string]any)
 	got, _ := result["metadata"].(map[string]any)
+	if quiz, ok := got["mastery_quiz"].(map[string]any); ok && quiz["status"] == "already_pending" {
+		if _, sent := got[QuestionCardKey]; !sent {
+			// This build sends no second card for a question the learner
+			// already has on their card in this conversation; upstream
+			// re-presents it.
+			metadata = withoutKeys(metadata, QuestionCardKey)
+		}
+	}
 	require.Len(t, got, len(metadata), path+" payloads")
 	for key, value := range metadata {
-		if key == "mastery_status" {
+		actual := toComparableDocument(t, got[key])
+		switch key {
+		case "mastery_status":
 			// No learner profile and no visual tasks in this build.
 			value = withoutProfile(value)
+		case "mastery_repair_question":
+			value, actual = repairAsCompared(t, value, actual)
 		}
-		requireJSONEqual(t, path+"."+key, value, toComparableDocument(t, got[key]))
+		requireJSONEqual(t, path+"."+key, value, actual)
 	}
+}
+
+// withoutKeys is a document without the named keys.
+func withoutKeys(document map[string]any, dropped ...string) map[string]any {
+	kept := map[string]any{}
+	for key, value := range document {
+		skip := false
+		for _, name := range dropped {
+			if key == name {
+				skip = true
+				break
+			}
+		}
+		if !skip {
+			kept[key] = value
+		}
+	}
+	return kept
+}
+
+// repairAsCompared reads a repair's reported payload as the two builds agree
+// on it. This build sends the corrected explanation with the repair, and
+// whether a stored reply was re-graded; the feedback of a re-grade is read
+// off the corrected standard, which upstream leaves as the old key's; and a
+// question nobody answered is reported with no verdict at all, where upstream
+// reports the reason as the feedback of an incorrect answer.
+func repairAsCompared(t *testing.T, expected, actual any) (any, any) {
+	t.Helper()
+	recorded, isRecorded := expected.(map[string]any)
+	repair, isActual := actual.(map[string]any)
+	if !isRecorded || !isActual {
+		return expected, actual
+	}
+	recorded = withoutKeys(recorded, "explanation", "feedback")
+	actual = withoutKeys(repair, "explanation", "regraded", "feedback")
+	if repair["action"] != "correct" {
+		return recorded, actual
+	}
+	if regraded, _ := repair["regraded"].(bool); !regraded {
+		require.Contains(t, repair["instruction"], "still open",
+			"a question nobody answered is still open")
+		recorded = withoutKeys(recorded, "result", "instruction")
+		actual = withoutKeys(repair, "explanation", "regraded", "feedback", "result", "instruction")
+	}
+	return recorded, actual
+}
+
+// isCorrectionStep reports a step that corrects a question's answer key.
+func isCorrectionStep(step map[string]any) bool {
+	kwargs, ok := step["kwargs"].(map[string]any)
+	return ok && step["tool"] == "mastery_repair_question" && kwargs["action"] == "correct"
+}
+
+// keyDecided are the fields of a verdict the answer key decides, which a
+// re-grade settles again.
+var keyDecided = []string{"result", "is_correct", "feedback", "missing", "reference_answer",
+	"confidence", "final", "needs_clarification"}
+
+// correctionStateAsCompared reads the state a correction leaves as the two
+// builds agree on it. What the key decides — the verdict, its feedback, the
+// gap it found, the reference answer, and the standard on the card — is
+// settled again by the re-grade, and is this build's own; a question nobody
+// answered is left with no verdict at all.
+func correctionStateAsCompared(state any) any {
+	document, ok := state.(map[string]any)
+	if !ok {
+		return state
+	}
+	compared := map[string]any{}
+	for key, value := range document {
+		compared[key] = value
+	}
+	if progress, ok := document["progress"].(map[string]any); ok {
+		if pending, ok := progress["pending_question"].(map[string]any); ok {
+			kept := map[string]any{}
+			for key, value := range progress {
+				kept[key] = value
+			}
+			kept["pending_question"] = withoutKeys(pending, "explanation")
+			compared["progress"] = kept
+		}
+	}
+	rows, ok := document["interactions"].([]any)
+	if !ok {
+		return compared
+	}
+	keptRows := make([]any, 0, len(rows))
+	for _, raw := range rows {
+		row, ok := raw.(map[string]any)
+		if !ok {
+			keptRows = append(keptRows, raw)
+			continue
+		}
+		kept := map[string]any{}
+		for key, value := range row {
+			kept[key] = value
+		}
+		if result, ok := row["result"].(map[string]any); ok {
+			kept["result"] = withoutKeys(result, keyDecided...)
+		}
+		if question, ok := row["question"].(map[string]any); ok {
+			kept["question"] = withoutKeys(question, "explanation")
+		}
+		keptRows = append(keptRows, kept)
+	}
+	compared["interactions"] = keptRows
+	return compared
+}
+
+// correctionEventsAsCompared reads the events a correction emits as the two
+// builds agree on them: the verdict before the correction is the one this
+// build's own last re-grade left, where upstream's is its own.
+func correctionEventsAsCompared(events any) any {
+	rows, ok := events.([]any)
+	if !ok {
+		return events
+	}
+	kept := make([]any, 0, len(rows))
+	for _, raw := range rows {
+		event, ok := raw.(map[string]any)
+		if !ok {
+			kept = append(kept, raw)
+			continue
+		}
+		payload, ok := event["payload"].(map[string]any)
+		if !ok {
+			kept = append(kept, raw)
+			continue
+		}
+		previous, ok := payload["previous_result"].(map[string]any)
+		if !ok {
+			kept = append(kept, raw)
+			continue
+		}
+		clone, keptPayload := map[string]any{}, map[string]any{}
+		for key, value := range event {
+			clone[key] = value
+		}
+		for key, value := range payload {
+			keptPayload[key] = value
+		}
+		keptPayload["previous_result"] = withoutKeys(previous, keyDecided...)
+		clone["payload"] = keptPayload
+		kept = append(kept, clone)
+	}
+	return kept
 }
 
 // withoutProfile drops the status fields this build does not carry.
@@ -690,8 +848,12 @@ func replayLifecycleFixture(t *testing.T, fixture map[string]any) {
 					requireJSONEqual(t, path+".result", expected, toComparableDocument(t, result))
 				}
 				if step["op"] != "given" {
-					requireJSONEqual(t, path+".events", recorded["events"],
-						toComparableDocument(t, store.events[seen:]))
+					expectedEvents, actualEvents := recorded["events"], toComparableDocument(t, store.events[seen:])
+					if isCorrectionStep(step) {
+						expectedEvents = correctionEventsAsCompared(expectedEvents)
+						actualEvents = correctionEventsAsCompared(actualEvents)
+					}
+					requireJSONEqual(t, path+".events", expectedEvents, actualEvents)
 				}
 				current := toComparableDocument(t, store.state())
 				switch {
@@ -703,7 +865,12 @@ func replayLifecycleFixture(t *testing.T, fixture map[string]any) {
 							mismatches[0])
 					}
 				default:
-					requireJSONEqual(t, path+".state", recorded["state"], current)
+					expectedState, actualState := recorded["state"], current
+					if isCorrectionStep(step) {
+						expectedState = correctionStateAsCompared(expectedState)
+						actualState = correctionStateAsCompared(actualState)
+					}
+					requireJSONEqual(t, path+".state", expectedState, actualState)
 				}
 				previous = current
 			}

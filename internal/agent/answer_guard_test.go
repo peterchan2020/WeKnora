@@ -187,7 +187,9 @@ func TestTheTurnThatDesignsTheRouteReadsItsWordsAgainstItsAnswers(t *testing.T) 
 	require.Equal(t, clean, state.FinalAnswer)
 	require.Equal(t, clean, seen.text())
 	require.Empty(t, engine.hiddenAnswers)
-	require.False(t, engine.holdsAnswer())
+	// A tutor's round is held whatever the route holds back: any round may pose
+	// a question, and its key is known only once it has (see holdsAnswer).
+	require.True(t, engine.holdsAnswer())
 }
 
 // A note of progress that states the answer is shown nowhere either, and is
@@ -235,11 +237,15 @@ func TestARouteThatCannotBeReadHoldsNothingBack(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, engine.answersRead)
 	require.Empty(t, engine.hiddenAnswers)
-	require.False(t, engine.holdsAnswer())
+	// A tutor's round is held whatever the route holds back: any round may pose
+	// a question, and its key is known only once it has (see holdsAnswer).
+	require.True(t, engine.holdsAnswer())
 }
 
-// Only a tutor's turn is read for it. Another agent's reply is its own, and a
-// tutor's reply on a route that holds nothing back streams as it always did.
+// Only a tutor's turn is read for it. Another agent's reply is its own; a
+// tutor's is held whatever the route holds back — any round may pose a
+// question — and, on a route with no answer to hold, reaches the learner as
+// it was written.
 func TestOnlyATutorsTurnIsReadForTheAnswer(t *testing.T) {
 	model := &mockChat{responses: []mockResponse{modelRound(gaveAway)}}
 	engine := newTestEngine(t, model)
@@ -253,7 +259,7 @@ func TestOnlyATutorsTurnIsReadForTheAnswer(t *testing.T) {
 	require.Equal(t, gaveAway, state.FinalAnswer)
 
 	model, engine, _ = announcingTutorEngine(t, modelRound(gaveAway))
-	require.False(t, engine.holdsAnswer(), "a route with no answer to hold back streams as before")
+	require.True(t, engine.holdsAnswer(), "a tutor's round is held, with or without an answer to hold back")
 	state, err = engine.Execute(context.Background(), "sess-1", "msg-1", "How many cans?", nil, nil)
 	require.NoError(t, err)
 	require.Len(t, model.calls, 1)

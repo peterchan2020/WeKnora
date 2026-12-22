@@ -237,6 +237,11 @@ func ReplaceModules(progress *LearningProgress, modules []*LearningModule) {
 			delete(progress.DeferredObjectives, key)
 		}
 	}
+	for key := range progress.PendingVerifications {
+		if !newKpIDs[key] {
+			delete(progress.PendingVerifications, key)
+		}
+	}
 	for key := range progress.ExplainedObjectives {
 		if !newKpIDs[key] {
 			delete(progress.ExplainedObjectives, key)
@@ -719,6 +724,12 @@ func RecordQualitativeInMemory(progress *LearningProgress, kpID string, passed b
 	progress.EnsureMaps()
 	progress.QualitativeMastery[kpID] = passed
 	delete(progress.DeferredObjectives, kpID)
+	// An explanation that passed is the learner's own understanding, shown in
+	// their own words: it clears whatever a right answer on a card had left
+	// waiting to be verified.
+	if passed {
+		delete(progress.PendingVerifications, kpID)
+	}
 	current := progress.MasteryLevels[kpID]
 	if passed {
 		progress.MasteryLevels[kpID] = math.Max(current, 1.0)

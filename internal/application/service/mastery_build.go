@@ -247,18 +247,25 @@ func masteryPathView(path *types.MasteryPath, progress *mastery.LearningProgress
 		sources = []types.MasterySource{}
 	}
 	view := &types.MasteryPathView{
-		ID: path.ID, Name: path.Name, Goal: path.Goal, Description: path.Description,
-		Status: path.Status, KnowledgeBaseID: path.KnowledgeBaseID, Sources: sources,
+		ID: path.ID, Name: path.Name, Goal: path.Goal, Status: path.Status,
+		KnowledgeBaseID: path.KnowledgeBaseID, Sources: sources,
 		Modules: []types.MasteryModuleView{}, Revision: path.Revision,
 		CreatedAt: path.CreatedAt, UpdatedAt: path.UpdatedAt,
 	}
 	if progress == nil {
+		view.Description = path.Description
 		return view
 	}
+	// What the learner reads of a route is read against the keys it keeps
+	// private, here as everywhere: a stored text that states one is shown
+	// without the sentences that say it (see mastery.SafeText).
+	view.Description = progress.SafeText(path.Description)
 	for _, module := range progress.Modules {
 		shown := types.MasteryModuleView{
-			ID: module.ID, Name: module.Name, Order: module.Order, Objective: module.Objective,
-			Layer: module.Layer, Stage: module.Stage, StageGoal: module.StageGoal,
+			ID: module.ID, Name: progress.SafeName(module.Name, progress.ModuleFallback()),
+			Order: module.Order, Objective: progress.SafeText(module.Objective),
+			Layer: module.Layer, Stage: progress.SafeText(module.Stage),
+			StageGoal:       progress.SafeText(module.StageGoal),
 			KnowledgePoints: []types.MasteryObjectiveView{},
 		}
 		seen := map[string]bool{}
@@ -266,7 +273,8 @@ func masteryPathView(path *types.MasteryPath, progress *mastery.LearningProgress
 			// As it was before objectives had pages: nothing is added to an
 			// objective that needs none first.
 			objective := types.MasteryObjectiveView{
-				ID: point.ID, Name: point.Name, Type: string(point.Type),
+				ID: point.ID, Name: progress.SafeName(point.Name, progress.ObjectiveFallback()),
+				Type:          string(point.Type),
 				Evidence:      point.Evidence,
 				Prerequisites: append([]string(nil), point.PrerequisiteIDs...),
 			}
@@ -275,7 +283,7 @@ func masteryPathView(path *types.MasteryPath, progress *mastery.LearningProgress
 			}
 			if point.Page != nil {
 				objective.Page = &types.MasteryObjectivePage{
-					Slug: point.Page.Slug, Title: point.Page.Title, Idea: point.Page.Idea,
+					Slug: point.Page.Slug, Title: point.Page.Title, Idea: progress.SafeText(point.Page.Idea),
 				}
 				if !seen[point.Page.Slug] {
 					seen[point.Page.Slug] = true

@@ -236,6 +236,20 @@ func WorkingBrief(payload map[string]any, progress *LearningProgress, now float6
 		if id := asString(next["knowledge_point_id"]); id != "" {
 			selected[id] = true
 		}
+		// What a reply is asked to teach with the next objective, and what it
+		// goes on to after them.
+		for _, item := range asList(next["familiar_run"]) {
+			if entry, ok := item.(map[string]any); ok {
+				if id := asString(entry["knowledge_point_id"]); id != "" {
+					selected[id] = true
+				}
+			}
+		}
+		if after, ok := next["after_run"].(map[string]any); ok {
+			if id := asString(after["knowledge_point_id"]); id != "" {
+				selected[id] = true
+			}
+		}
 	}
 	if focusID != "" {
 		selected[focusID] = true

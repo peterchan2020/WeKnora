@@ -55,7 +55,7 @@ func TestAReplyInAnotherLanguageIsSentBack(t *testing.T) {
 			"the instruction is not written into the transcript")
 	}
 	require.Equal(t, repliedInEnglish, state.FinalAnswer)
-	require.Equal(t, []string{repliedInChinese}, trace.retractedText())
+	require.Equal(t, []string{repliedInChinese}, trace.progressText())
 	require.Equal(t, repliedInChinese, state.RoundSteps[0].Progress)
 }
 

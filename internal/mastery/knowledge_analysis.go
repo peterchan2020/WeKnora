@@ -179,7 +179,13 @@ func readAnalysis(pathID string, materials OutlineMaterials, reply string) (*Des
 		return nil, &OutlineError{Message: "The learner's attempt is wrong and no objective says which step " +
 			`they got wrong: give that step "evidence": "flawed", and say what they did in its "error"`}
 	}
-	if analysis.WorkedAnswer != "" && routeStatesAnswer(modules, description, analysis.WorkedAnswer) {
+	// A route that states the problem's answer where the learner reads it is
+	// handed back, as it always was (see route_guard.go for what is read).
+	var held []string
+	if answer := PyStrip(analysis.WorkedAnswer); answer != "" {
+		held = []string{answer}
+	}
+	if leaks := RouteLeaks(modules, description, held); len(leaks) > 0 {
 		return nil, &OutlineError{Message: "A name, an objective or the description states the problem's final " +
 			"answer, which the learner reads on the route's card before solving the problem. Name what the " +
 			"learner has to be able to do, not what it comes to."}
@@ -318,25 +324,6 @@ func anyEvidence(modules []*LearningModule, evidence string) bool {
 	for _, module := range modules {
 		for _, kp := range module.KnowledgePoints {
 			if kp.Evidence == evidence {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-// routeStatesAnswer reports whether a route says the problem's answer where
-// the learner reads it: in a name, an objective or a description.
-func routeStatesAnswer(modules []*LearningModule, description, answer string) bool {
-	if AnswerStated(description, answer) {
-		return true
-	}
-	for _, module := range modules {
-		if AnswerStated(module.Name, answer) || AnswerStated(module.Objective, answer) {
-			return true
-		}
-		for _, kp := range module.KnowledgePoints {
-			if AnswerStated(kp.Name, answer) {
 				return true
 			}
 		}

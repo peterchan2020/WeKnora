@@ -87,19 +87,37 @@ type QuestionOrigin struct {
 // token instead of asking the model to recover the pairing from prose.
 type MasteryCardAnswer struct {
 	QuestionID string `json:"question_id"`
-	Text       string `json:"text"`
+	// Text is what is graded: the learner's own words on a question with no
+	// options, and on a choice question the option label they confirmed — as
+	// a server that knows none of the fields below reads a choice.
+	Text string `json:"text"`
+	// ChoiceLabel is the option the learner confirmed on a choice question,
+	// the label as the card shows it. A choice is graded by it and by nothing
+	// inferred from the learner's words.
+	ChoiceLabel string `json:"choice_label,omitempty"`
+	// Rationale is why the learner chose as they did, in their own words. It
+	// is not graded: it reaches the tutor with the ruling, and the card keeps
+	// it.
+	Rationale string `json:"rationale,omitempty"`
+	// PathID is the route the card was read on. It is a check on the answer —
+	// a card of a route the conversation has left is stale — and never a way
+	// to point the turn at another route.
+	PathID string `json:"path_id,omitempty"`
 }
 
 // Normalize is the answer as the engine takes it: trimmed, and nil when it
-// names no question or carries no text — a blank field is an absent one.
+// names no question or carries neither words nor a confirmed option — a blank
+// field is an absent one. A confirmed option is an answer on its own.
 func (a *MasteryCardAnswer) Normalize() *MasteryCardAnswer {
 	if a == nil {
 		return nil
 	}
 	answer := &MasteryCardAnswer{
 		QuestionID: strings.TrimSpace(a.QuestionID), Text: strings.TrimSpace(a.Text),
+		ChoiceLabel: strings.ToUpper(strings.TrimSpace(a.ChoiceLabel)),
+		Rationale:   strings.TrimSpace(a.Rationale), PathID: strings.TrimSpace(a.PathID),
 	}
-	if answer.QuestionID == "" || answer.Text == "" {
+	if answer.QuestionID == "" || (answer.Text == "" && answer.ChoiceLabel == "") {
 		return nil
 	}
 	return answer

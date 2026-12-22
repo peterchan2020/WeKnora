@@ -26,6 +26,12 @@
     border-left-color: var(--td-error-color);
   }
 
+  // Right, and still waiting: the answer's score stands but the gate is shut
+  // until an independent one clears it. A warning rule, not a green one.
+  &.is-verify {
+    border-left-color: var(--td-warning-color);
+  }
+
   // Closed, but nothing was judged: a dashed rule says "set aside" where a
   // solid one would claim a verdict that was never made.
   &.is-set-aside {

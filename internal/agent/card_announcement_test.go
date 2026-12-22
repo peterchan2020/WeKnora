@@ -56,7 +56,8 @@ func TestAnAnnouncedCardSendsTheReplyBack(t *testing.T) {
 	}
 	require.Equal(t, leadIn, state.FinalAnswer)
 	require.Equal(t, 1, countTotalToolCalls(state.RoundSteps))
-	require.Equal(t, []string{first}, trace.retractedText(), "the announcement leaves the answer area")
+	require.Empty(t, trace.retractedText(), "a held round streams nothing to retract")
+	require.Equal(t, []string{first}, trace.progressText(), "the announcement reaches the learner as progress")
 	require.Equal(t, first, state.RoundSteps[0].Progress, "and stays on the record as what was written")
 	require.Equal(t, 1, trace.closed())
 }
@@ -77,7 +78,7 @@ func TestAnAnnouncedCardIsSentBackOnlyOnce(t *testing.T) {
 	answer := "Sorry — the card didn't go out.\n\n" + mastery.CardUnavailableNotice("en")
 	require.Equal(t, answer, state.FinalAnswer)
 	require.Equal(t, answer, trace.answer(), "the answer area holds the answer as it was settled")
-	require.Equal(t, []string{first, again}, trace.retractedText())
+	require.Equal(t, []string{first, again}, trace.progressText())
 	require.Equal(t, again, state.RoundSteps[1].Progress, "what the tutor wrote is kept as it was")
 	require.Empty(t, state.RoundSteps[1].Thought, "and is a step on the record, not the answer")
 	require.Equal(t, 1, trace.closed(), "the answer the learner reads is closed once")
@@ -190,7 +191,7 @@ func TestARouteStillPromisedAfterTheSendBackIsNotLeftStanding(t *testing.T) {
 	answer := lesson + "\n\n" + mastery.RouteUnavailableNotice("en")
 	require.Equal(t, answer, state.FinalAnswer)
 	require.Equal(t, answer, trace.answer(), "the answer area holds the answer as it was settled")
-	require.Equal(t, []string{promised, promised}, trace.retractedText())
+	require.Equal(t, []string{promised, promised}, trace.progressText())
 	require.Equal(t, promised, state.RoundSteps[1].Progress, "what the tutor wrote is kept as it was")
 	require.Equal(t, 1, trace.closed())
 	require.NotContains(t, answer, "question card", "what did not go out was a route, not a question")
@@ -222,5 +223,5 @@ func TestACardAnnouncedAfterAHeldBackQuizIsSentBackAndPosted(t *testing.T) {
 	require.Empty(t, model.opts[1].RuntimeNotice, "the held-back call is told so by its own result")
 	require.Contains(t, model.opts[2].RuntimeNotice, `"type":"card_announced"`)
 	require.Equal(t, lesson, state.FinalAnswer)
-	require.Equal(t, []string{lesson}, trace.retractedText())
+	require.Equal(t, []string{lesson}, trace.progressText())
 }

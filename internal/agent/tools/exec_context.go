@@ -22,6 +22,11 @@ type ToolExecContext struct {
 	// wrote it. A tool that must act on what the user actually said — never on
 	// a version a model authored — reads it here.
 	UserQuery string
+	// TutorText is what the tutor wrote in this turn before the call, as the
+	// model wrote it. mastery_quiz keeps it on the question it poses, for the
+	// ruling to tell a question the tutor had already worked through from one
+	// the learner answered on their own. It is never shown to the learner.
+	TutorText string
 	// MasteryMaterials is what this turn bound to the conversation — knowledge
 	// bases and documents named with @, the text of uploads — as
 	// mastery_design_path designs a route off it. Nil when the turn bound

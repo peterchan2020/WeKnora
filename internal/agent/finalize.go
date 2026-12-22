@@ -205,7 +205,14 @@ func (e *AgentEngine) streamFinalAnswerToEventBus(
 		// Nothing of it was streamed: the answer is emitted once, as it may
 		// be read — without the sentences that state an answer the learner
 		// has yet to earn (see answer_guard.go).
-		fullAnswer, terminalContent, tail = e.readableText(fullAnswer), "", ""
+		fullAnswer = e.readableText(fullAnswer)
+		if fullAnswer != "" {
+			_ = e.eventBus.Emit(ctx, event.Event{
+				ID: answerID, Type: event.EventAgentFinalAnswer, SessionID: sessionID,
+				Data: event.AgentFinalAnswerData{Content: fullAnswer, Truncated: truncated},
+			})
+		}
+		terminalContent, tail = "", ""
 	}
 	_ = e.eventBus.Emit(ctx, event.Event{
 		ID: answerID, Type: event.EventAgentFinalAnswer, SessionID: sessionID,
@@ -320,11 +327,11 @@ func (e *AgentEngine) synthesizeFinalAnswer(
 func (e *AgentEngine) emitCompletionEvent(
 	ctx context.Context, state *types.AgentState, sessionID, messageID string, startTime time.Time,
 ) {
-	// The lesson a turn that opened on an objective only to be taught gave
-	// is recorded first; the status the turn leaves the route on — its last
-	// word on it — is read after it, and travels with the record.
-	e.recordMasteryLesson(ctx, state)
-	e.recordClosingStatus(ctx, state, sessionID)
+	// The lesson a turn's reply gave is recorded first; the status the turn
+	// leaves the route on — its last word on it — is read after it, and
+	// travels with the record.
+	lessonReported := e.recordMasteryLesson(ctx, state)
+	e.recordClosingStatus(ctx, state, sessionID, lessonReported)
 	// Every passage of their material the reply quotes leads back to where it
 	// stands in it. The chunks read back for that are sources of the reply no
 	// tool of the turn returned, so they reach the client before the reply

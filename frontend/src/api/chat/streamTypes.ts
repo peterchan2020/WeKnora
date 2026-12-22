@@ -946,6 +946,9 @@ export interface ChatMessage {
   assistant_message_id?: string
   request_id?: string
   role?: 'user' | 'assistant' | string
+  /** The agent that made this assistant turn; the built-in tutor's is
+   * "builtin-mastery-tutor". */
+  agent_id?: string
   content?: string
   created_at?: string
   channel?: string

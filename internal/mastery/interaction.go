@@ -121,6 +121,9 @@ func NewInteraction(pathID string, question *PendingQuestion, sessionID, turnID 
 // InteractionError is an invalid durable question lifecycle transition.
 type InteractionError struct {
 	Message string
+	// Rejection is how a card's reply reads the error (see turn.go): empty
+	// when it is none of the reasons a card knows.
+	Rejection string
 }
 
 func (e *InteractionError) Error() string { return e.Message }
@@ -366,6 +369,13 @@ func RegisterQuestion(tx InteractionTx, pending *PendingQuestion, params Registe
 	pending.AssistanceContext = map[string]string{"session_id": params.SessionID, "turn_id": params.TurnID}
 	pending.CreatedAt = tx.Now()
 	ApplySourceAssistance(progress, pending)
+	// A question whose key the route the learner read already states shows
+	// nothing they could not read off their own route: it is practice with
+	// the answer in view, never an independent attempt (see QuestionKeySeen).
+	if QuestionKeySeen(progress, pending) {
+		pending.KeySeen = true
+		pending.AssistanceUsed = true
+	}
 
 	if active != nil {
 		active.Status = InteractionAbandoned
@@ -603,12 +613,19 @@ type Assessment struct {
 	Objectives map[string]string
 	// Verdicts holds a receipt per question id.
 	Verdicts map[string]map[string]any
+	// Reasoning is what the judge made of a right answer's independence,
+	// nil when nothing about it was ruled on (see verification.go).
+	Reasoning *ReasoningVerdict
 }
 
 // GradeInteractionParams is how one interaction is graded.
 type GradeInteractionParams struct {
 	Answer     string
 	QuestionID string
+	// Rationale is what the learner wrote beside the option they confirmed.
+	// It is never graded as the answer: it is what the ruling reads for
+	// whether a right answer showed understanding (see verification.go).
+	Rationale string
 	// AnswerForGrading is the answer to compare when it differs from the one
 	// shown (a choice resolved to its label for a legacy question).
 	AnswerForGrading *string
@@ -704,6 +721,13 @@ func GradeInteraction(tx InteractionTx, params GradeInteractionParams) (*Interac
 		"independent":        QuestionIndependent(pending),
 	}
 	for key, value := range receipt {
+		result[key] = value
+	}
+	var reasoning *ReasoningVerdict
+	if params.Assessment != nil {
+		reasoning = params.Assessment.Reasoning
+	}
+	for key, value := range ApplyVerification(tx.Progress(), pending, isCorrect, final, reasoning, tx.Now()) {
 		result[key] = value
 	}
 	interaction.Result = result

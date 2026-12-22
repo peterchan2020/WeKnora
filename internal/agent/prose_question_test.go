@@ -59,7 +59,7 @@ func TestAQuestionAskedInProseIsSentBack(t *testing.T) {
 			"the instruction is not written into the transcript")
 	}
 	require.Equal(t, lesson, state.FinalAnswer)
-	require.Equal(t, []string{proseQuestion}, trace.retractedText())
+	require.Equal(t, []string{proseQuestion}, trace.progressText())
 	require.Equal(t, proseQuestion, state.RoundSteps[0].Progress)
 	require.Equal(t, lesson, trace.answer(), "only the lesson is left in the answer area")
 }

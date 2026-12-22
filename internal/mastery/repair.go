@@ -156,6 +156,10 @@ type RepairParams struct {
 	Action string
 	// ExpectedAnswer is the corrected answer key, for a correction.
 	ExpectedAnswer string
+	// Explanation is the corrected standard explanation shown on the card,
+	// for a correction. One written for the old key contradicts the corrected
+	// one, so a correction replaces it with this, or with nothing.
+	Explanation string
 	// Reason is why the question or its key is being repaired.
 	Reason    string
 	SessionID string
@@ -373,14 +377,18 @@ func RepairQuestionIn(tx InteractionTx, params RepairParams, assessment *RepairA
 		repairedCorrect = nil
 	} else {
 		newExpected = PyStrip(params.ExpectedAnswer)
+		newExplanation := clampRunes(PyStrip(params.Explanation), 2000)
 		if question != nil {
 			question.ExpectedAnswer = newExpected
+			question.Explanation = newExplanation
 		}
 		if interaction != nil {
 			interaction.Question.ExpectedAnswer = newExpected
+			interaction.Question.Explanation = newExplanation
 		}
 		if progress.PendingQuestion != nil && progress.PendingQuestion.QuestionID == resolvedID {
 			progress.PendingQuestion.ExpectedAnswer = newExpected
+			progress.PendingQuestion.Explanation = newExplanation
 		}
 		for _, attempt := range attempts {
 			if attempt.Voided {
@@ -457,9 +465,27 @@ func RepairQuestionIn(tx InteractionTx, params RepairParams, assessment *RepairA
 				receipt = assessment.Receipt
 				repairedCorrect = receipt["is_correct"]
 			}
-			interaction.Result = mergedMaps(interaction.Result, map[string]any{
-				"is_correct": repairedCorrect, "corrected": true, "reason": note,
-			}, receipt)
+			// The re-grade settles again what the key decides: what the old
+			// verdict said of the old key — a gap that is no longer a gap, a
+			// feedback written to it, a reference answer for it — does not
+			// stand beside it. What was said of the learner's own answer, and
+			// not of the key, is kept. A question nobody answered has no
+			// verdict to correct, and is left with none.
+			kept := map[string]any{}
+			for key, value := range interaction.Result {
+				switch key {
+				case "result", "is_correct", "feedback", "missing", "reference_answer", "confidence",
+					"final", "needs_clarification":
+				default:
+					kept[key] = value
+				}
+			}
+			interaction.Result = mergedMaps(kept, map[string]any{"corrected": true, "reason": note})
+			if userAnswer != "" {
+				interaction.Result = mergedMaps(kept, receipt, map[string]any{
+					"is_correct": repairedCorrect, "corrected": true, "reason": note,
+				})
+			}
 			if err := tx.PutInteraction(interaction); err != nil {
 				return nil, err
 			}
@@ -495,7 +521,8 @@ func RepairQuestionIn(tx InteractionTx, params RepairParams, assessment *RepairA
 		"reason": note, "previous_expected": previousExpected, "expected_answer": newExpected,
 		"previous_is_correct": previousIsCorrect, "is_correct": repairedCorrect,
 		"result": "", "feedback": "", "user_answer": userAnswer, "question_type": questionType,
-		"prompt": "", "options": map[string]string{}, "explanation": "", "difficulty": "",
+		"regraded": userAnswer != "",
+		"prompt":   "", "options": map[string]string{}, "explanation": "", "difficulty": "",
 		"session_id": sessionID, "turn_id": turnID,
 	}
 	if interaction != nil {
@@ -562,6 +589,9 @@ func assessCorrection(ctx context.Context, store SemanticStore, params *RepairPa
 	if question.ExpectedAnswer != interaction.Question.ExpectedAnswer {
 		question.AcceptedAnswers = []string{}
 	}
+	// The explanation on the card was written for the key being corrected:
+	// it goes with the correction, which brings its own or none.
+	question.Explanation = clampRunes(PyStrip(params.Explanation), 2000)
 	if question.ExpectedAnswer == "" {
 		return nil, "", &InteractionError{Message: "Correcting a question requires its answer key."}
 	}
@@ -646,7 +676,8 @@ func RepairTool(ctx context.Context, store SemanticStore, args ToolArgs, judge J
 ) (*ToolOutcome, error) {
 	params := RepairParams{
 		QuestionID: argText(args, "question_id"), Action: argText(args, "action"),
-		ExpectedAnswer: argText(args, "expected_answer"), Reason: argText(args, "reason"),
+		ExpectedAnswer: argText(args, "expected_answer"), Explanation: argText(args, "explanation"),
+		Reason:    argText(args, "reason"),
 		SessionID: argText(args, "_session_id"), TurnID: argText(args, "_turn_id"),
 	}
 	action := strings.ToLower(PyStrip(params.Action))
@@ -704,10 +735,15 @@ func RepairToolPayload(progress *LearningProgress, now float64, details map[stri
 	if kp != nil {
 		mastery, mastered = PyRound(DisplayMastery(progress, kp), 3), IsMastered(progress, kp)
 	}
+	regraded, _ := details["regraded"].(bool)
 	instruction := "The answer key was corrected and the stored reply was re-graded. " +
 		"Continue from mastery_status.next."
-	if details["action"] == "void" {
+	switch {
+	case details["action"] == "void":
 		instruction = "The invalid question no longer counts as learner error. Continue from mastery_status.next."
+	case !regraded:
+		instruction = "The answer key was corrected. No reply was stored on this question, so nothing was " +
+			"re-graded and it is still open for the learner's answer. Continue from mastery_status.next."
 	}
 	return map[string]any{
 		"status":             "repaired",
@@ -718,8 +754,10 @@ func RepairToolPayload(progress *LearningProgress, now float64, details map[stri
 		"knowledge_point_id": details["knowledge_point_id"],
 		"path_revision":      progress.Version,
 		"is_correct":         details["is_correct"],
+		"regraded":           details["regraded"],
 		"mastery":            mastery,
 		"mastered":           mastered,
+		"explanation":        details["explanation"],
 		"next":               NextObjective(progress, now, "").ToDict(),
 		"instruction":        instruction,
 	}

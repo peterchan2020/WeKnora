@@ -74,6 +74,123 @@ const StaleCardRejection = "This question was already completed. This reply was 
 // not be submitted at all.
 const UnsubmittedAnswerRejection = "These answers could not be submitted. Please review or retry."
 
+// Why a card's reply was not graded, as the card reads it. A rejection is not
+// a verdict: nothing reached the gate, the attempt count and mastery stand as
+// they were, and the card is left answerable. The reason says what the learner
+// can do about it, and whether trying again is theirs to do.
+const (
+	// RejectionStaleCard: the question was completed before this reply came.
+	RejectionStaleCard = "stale_card"
+	// RejectionChoiceConfirmationRequired: a choice question was answered in
+	// words that name no single option. Nothing is graded and nothing is
+	// inferred — an account named A is not option A. The learner confirms an
+	// option on the same card, their words kept beside it.
+	RejectionChoiceConfirmationRequired = "choice_confirmation_required"
+	// RejectionInvalidChoice: the option the learner confirmed is not one the
+	// question offers — a card read on another revision of the question.
+	RejectionInvalidChoice = "invalid_choice"
+	// RejectionSaveFailed: the reply could not be written on the question.
+	// Nothing was graded; the same reply may be sent again.
+	RejectionSaveFailed = "save_failed"
+	// RejectionGradeUnavailable: the reply was written on the question but
+	// could not be ruled on — the judge was unreachable. Nothing is graded;
+	// the same reply may be sent again.
+	RejectionGradeUnavailable = "grade_unavailable"
+)
+
+// RejectionMessage is what the card is told of a rejection by its reason.
+func RejectionMessage(reason string) string {
+	switch reason {
+	case RejectionStaleCard:
+		return StaleCardRejection
+	case RejectionChoiceConfirmationRequired:
+		return "These words name no single option, so nothing was graded. " +
+			"Confirm the option you choose on this card; what you wrote stays as your reason."
+	case RejectionInvalidChoice:
+		return "The option confirmed is not one this question offers, so nothing was graded. " +
+			"Pick one of the options shown."
+	case RejectionSaveFailed:
+		return "These answers could not be saved, so nothing was graded. Please try again."
+	case RejectionGradeUnavailable:
+		return "These answers were saved but could not be graded just now. Please try again."
+	}
+	return UnsubmittedAnswerRejection
+}
+
+// RejectionSeed is what the tutor is told of a reply its card rejected, by the
+// rejection's reason: empty for a stale card, which has its own seed
+// (StaleCardSeed), and for a reason it does not know. What is left for the
+// tutor is the same in each: the reply was no answer, the card is still open
+// on the learner's screen and asking for one — said to the tutor plainly, for
+// a tutor told only to stay quiet about the question took it for missing and
+// asked the learner to answer in chat — and no verdict may be spoken over it.
+func RejectionSeed(reason string) string {
+	switch reason {
+	case RejectionChoiceConfirmationRequired:
+		return "[Mastery] The learner wrote on their answer card, but their words name no " +
+			"single option of the choice question, so NOTHING was graded and no attempt was " +
+			"counted. The card is still open on their screen with its question and options, " +
+			"asking them to confirm an option; their words stay on it as their reason. Say " +
+			"in a sentence that what they wrote named no option and that they tap the option " +
+			"they mean on the card. Do not call mastery_grade or mastery_quiz for this reply, " +
+			"do not pose the question again, do not say the card is missing or ask them to " +
+			"answer in chat, and do not state or hint at the correct option. If they asked " +
+			"something, answer it with a hint at most, and briefly."
+	case RejectionInvalidChoice:
+		return "[Mastery] The learner confirmed an option their card does not offer, so " +
+			"NOTHING was graded and no attempt was counted. The card is still open on their " +
+			"screen, asking them to pick one of its options; say so in a sentence. Do not " +
+			"call mastery_grade or mastery_quiz for this reply, and do not state or hint at " +
+			"the correct option."
+	case RejectionSaveFailed:
+		return "[Mastery] The learner answered on their card, but the answer could not be " +
+			"recorded, so NOTHING was graded and no attempt was counted. The card is still " +
+			"open on their screen, asking them to send the answer again; say so in a " +
+			"sentence. Do not call mastery_grade or mastery_quiz for this reply, and do not " +
+			"state or hint at the answer."
+	case RejectionGradeUnavailable:
+		return "[Mastery] The learner answered on their card; the answer is recorded, but the " +
+			"engine could not rule on it just now, so NOTHING is graded and no attempt is " +
+			"counted. The question is still open: call mastery_grade now to have the judge " +
+			"rule on it. If that fails too, tell the learner the answer could not be graded " +
+			"and ask them to send it again on the card. Do not state or hint at the answer."
+	}
+	return ""
+}
+
+// ReplayedGradeSeed is what the tutor is told, beside the ruling it already
+// had, when the card's reply was one the engine had ruled on before — a
+// second tab, a double tap, a retry after a timeout: the ruling the card
+// shows is the one it already had, and nothing was graded this time. Without
+// it the tutor reads the stored verdict as a fresh one and teaches the
+// question again.
+func ReplayedGradeSeed(grade map[string]any) string {
+	result, _ := grade["result"].(map[string]any)
+	seed := "[Mastery] This reply was sent again after the engine had already ruled on it — a second " +
+		"tab, a double tap or a retry — so NOTHING was graded this time and no attempt was counted: " +
+		"the ruling above is the one their card already showed (" + seedVerdict(result, grade) + "). " +
+		"Say in a sentence that the card was already answered and that the result they have is the " +
+		"one that counts. Do not teach this question again and do not pose it again; if a question " +
+		"is already open on their card, leave it."
+	if result["verification_required"] == true {
+		seed += " " + VerificationSeed(asString(result["verification_reason"]), asString(result["reasoning_feedback"]))
+	}
+	return seed
+}
+
+// RationaleSeed is what the tutor is told of the reason the learner gave with
+// a confirmed choice: their own words, which the card keeps beside the pick.
+// Empty for no reason.
+func RationaleSeed(rationale string) string {
+	rationale = PyStrip(rationale)
+	if rationale == "" {
+		return ""
+	}
+	return "The learner confirmed this option on the card and wrote, in their own words: \"" +
+		clampRunes(rationale, 2000) + "\". Their reason was not graded: say whether it holds " +
+		"before you go on."
+}
+
 // GradeSeed is what the tutor is told about the answer the engine graded
 // before it was asked anything. grade is mastery_grade's payload (see
 // GradeToolPayload).
@@ -105,6 +222,12 @@ func GradeSeed(grade map[string]any) string {
 	lines = append(lines, "The engine already graded this reply; do not call mastery_grade. "+
 		"The card shows the saved final result. Do not repeat the answer key or grade this "+
 		"reply again.")
+	if result["verification_required"] == true {
+		// The answer was right and its score stands, but the gate stays shut
+		// until an independent right answer clears it (see verification.go).
+		lines = append(lines, VerificationSeed(asString(result["verification_reason"]),
+			asString(result["reasoning_feedback"])))
+	}
 	if grade["mastered"] == true {
 		lines = append(lines, "This cleared the objective's gate. Say what the attempt showed, "+
 			"then continue with mastery_status.next.")
